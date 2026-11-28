@@ -161,7 +161,7 @@ tool fires its error-log and lifecycle-event queries concurrently for the same r
 The Anthropic/SDK agent path runs the Claude Code CLI as a subprocess, communicating via stdin/stdout using the MCP
 protocol. Several failure modes can cause MCP tool calls to fail with "Stream closed" errors:
 
-1. **60-second stdin timeout** (fixed in `claude-agent-sdk>=0.1.51`) — the SDK closed stdin after 60s even when MCP
+1. **60-second stdin timeout** (fixed in `claude-agent-sdk` 0.1.51) — the SDK closed stdin after 60s even when MCP
    servers required the bidirectional pipe to stay open. Multi-tool agent loops easily exceed 60s.
 2. **CLI inactivity timer** (open bug, `anthropics/claude-agent-sdk-typescript#114`) — the CLI's `lastActivityTime` is
    not reset when MCP server responses arrive. After ~15s of perceived inactivity, subsequent MCP calls are rejected.
@@ -170,7 +170,8 @@ protocol. Several failure modes can cause MCP tool calls to fail with "Stream cl
 
 Mitigations applied:
 
-- **SDK version floor** — `claude-agent-sdk>=0.1.51` in `pyproject.toml` to include the stdin timeout fix.
+- **SDK version floor** — `claude-agent-sdk>=0.2.121` in `pyproject.toml`. That includes the stdin timeout fix, the
+  0.2.127 fix for premature stdin closure, and the 0.2.121 `resume` flag-injection fix.
 - **`CLAUDE_CODE_STREAM_CLOSE_TIMEOUT=3600000`** — set in the CLI subprocess environment (`build_sdk_options()`) to
   override the CLI's inactivity timer to 1 hour, working around bug #2.
 - **SSE heartbeat events** — the `/ask/stream` endpoint wraps the agent event stream with `_with_heartbeats()`, which

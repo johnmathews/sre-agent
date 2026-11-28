@@ -348,3 +348,67 @@ async def test_review_unparseable_log_has_no_model_text(caplog: pytest.LogCaptur
     text = caplog.text
     assert "not parseable" in text and "len=" in text and "fenced=True" in text
     assert "SECRETVALUE" not in text and "ignore previous" not in text
+
+
+# ---------------------------------------------------------------------------
+# Security fixes (W2): the model's flag, with a deterministic backstop on advisory ids
+# ---------------------------------------------------------------------------
+
+
+def test_an_answer_without_security_parses_as_not_security() -> None:
+    r = parse_review('{"verdict": "upgrade", "summary": "s"}')
+    assert r is not None and r.security is False
+    assert review_mod.is_security(r) is False
+
+
+def test_an_answer_with_security_true_is_a_security_fix() -> None:
+    r = parse_review('{"verdict": "upgrade", "summary": "s", "security": true}')
+    assert r is not None and r.security is True
+    assert review_mod.is_security(r) is True
+
+
+@pytest.mark.parametrize("value", ['"yes"', '"maybe"', "1", "null", "[]"])
+def test_a_security_value_that_is_not_a_boolean_is_false_and_the_review_still_parses(value: str) -> None:
+    r = parse_review(f'{{"verdict": "upgrade", "summary": "s", "security": {value}}}')
+    assert r is not None and r.security is False
+
+
+@pytest.mark.parametrize(
+    ("changes", "links", "expected"),
+    [
+        ([], ["https://github.com/traefik/traefik/security/advisories/GHSA-3rh5-223h-cpwr"], True),  # GHSA link only
+        (["Fixes CVE-2026-12345 in the TLS stack"], [], True),  # a CVE in a change line only
+        (["fixes cve-2026-1234 (lower case)"], [], True),
+        (["Faster startup"], ["https://github.com/org/app/releases/tag/v1.2.4"], False),  # neither
+        (["CVE-26-1 is not a CVE id"], [], False),
+    ],
+)
+def test_is_security_backstop_on_advisory_ids(changes: list[str], links: list[str], expected: bool) -> None:  # noqa: FBT001
+    r = Review(verdict="upgrade", summary="s", relevant_changes=changes, links=links)
+    assert review_mod.is_security(r) is expected
+
+
+def test_the_traefik_review_of_2026_11_28_is_a_security_fix() -> None:
+    from tests.upgrades_fixtures import TRAEFIK_261128
+
+    stored = Review.model_validate(TRAEFIK_261128)  # stored before the field existed: no "security" key
+    assert stored.security is False
+    assert review_mod.is_security(stored) is True  # its three GHSA advisories
+
+
+def test_the_prompt_asks_for_the_security_flag() -> None:
+    prompt = build_prompt(_cand(), {})
+    assert '"security": true|false' in prompt
+    assert "true only when this update fixes a published security vulnerability (CVE or GHSA) in this image" in prompt
+
+
+def test_the_prompt_asks_for_short_risks_and_changes() -> None:
+    prompt = build_prompt(_cand(), {})
+    assert "Write each risk and each relevant change as one short phrase of at most 12 words" in prompt
+
+
+async def test_the_security_flag_survives_the_major_version_rule() -> None:
+    p, _ = _stub_llm('{"verdict": "upgrade", "summary": "fine", "security": true}')
+    with p:
+        r = await review_mod.review(_cand("1.2.3", "2.0.0"))
+    assert r.verdict == "needs_you" and r.security is True

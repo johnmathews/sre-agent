@@ -9,6 +9,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # A client name as it appears in logs and metric labels (MCP_CLIENT_NAMES).
 CLIENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
+# UPGRADE_ADVISOR_DIGEST_WEEKDAY values, in date.weekday() order (Monday is 0).
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 def parse_client_names(raw: str) -> dict[str, str]:
@@ -128,6 +130,11 @@ class Settings(BaseSettings):
     upgrade_advisor_db_path: str = ""
     upgrade_advisor_cron: str = ""
     upgrade_advisor_min_age_hours: int = 72
+    # How long an emailed approve link stays valid: 8 days, so a weekly digest's link outlives the week.
+    upgrade_advisor_batch_ttl_hours: int = 192
+    # The weekly digest's day (mon..sun, in USER_TIMEZONE). The advisor still runs daily; on other days it emails only
+    # a new security fix. src/upgrades/job.py plan_email.
+    upgrade_advisor_digest_weekday: str = "mon"
     upgrade_advisor_public_base_url: str = ""
     upgrade_advisor_verify_delay_seconds: int = 300
     upgrade_advisor_wud_username: str = ""
@@ -149,6 +156,12 @@ class Settings(BaseSettings):
     pushover_app_token: str = ""  # the explainer's own Pushover application token
     pushover_user_key: str = ""  # the Pushover user (or group) key to notify
 
+    # Image digest (src/digests/): one push for Grafana's three image rules, through the Pushover app above, with
+    # its state in INCIDENT_DB_PATH. Cron in USER_TIMEZONE; empty = off. Skipped (with a warning) unless Grafana,
+    # Pushover and INCIDENT_DB_PATH are set.
+    image_digest_cron: str = "0 10 * * 1,4"
+    image_digest_dashboard_url: str = ""  # the Image Freshness dashboard the push links to; empty = no link
+
     # Cloudflare Access check on /mcp (src/api/mcp_identity.py). The team domain is CF_ACCESS_TEAM_DOMAIN.
     # off: no check. log: verify and name the client, never reject. enforce: reject a request without a valid JWT.
     mcp_access_mode: Literal["off", "log", "enforce"] = "log"
@@ -164,6 +177,22 @@ class Settings(BaseSettings):
         """The approve link carries a bearer token, so it must be https."""
         if value and not value.startswith("https://"):
             raise ValueError("UPGRADE_ADVISOR_PUBLIC_BASE_URL must start with https://")
+        return value
+
+    @field_validator("upgrade_advisor_digest_weekday")
+    @classmethod
+    def _validate_digest_weekday(cls, value: str) -> str:
+        """A three-letter English day name, case-insensitive (stored lower-case)."""
+        day = value.strip().lower()
+        if day not in WEEKDAYS:
+            raise ValueError(f"UPGRADE_ADVISOR_DIGEST_WEEKDAY must be one of {', '.join(WEEKDAYS)}")
+        return day
+
+    @field_validator("upgrade_advisor_batch_ttl_hours")
+    @classmethod
+    def _validate_batch_ttl(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("UPGRADE_ADVISOR_BATCH_TTL_HOURS must be at least 1")
         return value
 
     @field_validator("mcp_client_names")

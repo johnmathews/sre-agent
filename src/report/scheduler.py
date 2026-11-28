@@ -1,7 +1,6 @@
-"""APScheduler integration for scheduled report generation.
+"""APScheduler integration for the background jobs: the weekly report, the Upgrade Advisor and the image digest.
 
-Uses AsyncIOScheduler with CronTrigger to run weekly reports on a
-configurable schedule.  No-ops gracefully if no cron expression is configured.
+Uses AsyncIOScheduler with CronTrigger, each cron in ``USER_TIMEZONE``. No-ops gracefully if no job is usable.
 """
 
 import asyncio
@@ -13,7 +12,14 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler  # type: ignore[impo
 from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped]
 
 from src.config import get_settings
-from src.observability.metrics import REPORT_DURATION, REPORTS_TOTAL, UPGRADE_LAST_SUCCESS, UPGRADE_RUNS_TOTAL
+from src.observability.metrics import (
+    IMAGE_DIGEST_LAST_SUCCESS,
+    IMAGE_DIGEST_RUNS_TOTAL,
+    REPORT_DURATION,
+    REPORTS_TOTAL,
+    UPGRADE_LAST_SUCCESS,
+    UPGRADE_RUNS_TOTAL,
+)
 from src.report.email import is_email_configured, send_report_email
 from src.report.generator import generate_report
 
@@ -79,10 +85,39 @@ def _seed_advisor_last_success(db_path: str) -> None:
         UPGRADE_LAST_SUCCESS.set(last.timestamp())
 
 
+async def _scheduled_image_digest_job() -> None:
+    """Run the image digest; an unexpected exception is logged and counted, never raised into the scheduler."""
+    try:
+        from src.digests.job import run_image_digest  # lazy, see _scheduled_advisor_job
+
+        await run_image_digest()
+    except Exception:
+        IMAGE_DIGEST_RUNS_TOTAL.labels(status="error").inc()
+        logger.exception("Scheduled image digest run failed")
+
+
+def _seed_image_digest_last_success(db_path: str) -> None:
+    """Set the image digest's last-success gauge from its stored state, so a restart does not reset it to 0."""
+    from src.digests import store  # lazy, see _scheduled_advisor_job
+
+    try:
+        conn = store.connect(db_path)
+        try:
+            state = store.get_state(conn)
+        finally:
+            conn.close()
+    except Exception:
+        logger.exception("Could not read the image digest's last successful run time; the gauge starts at 0")
+        return
+    if state is not None and state.checked_at is not None:
+        IMAGE_DIGEST_LAST_SUCCESS.set(state.checked_at.timestamp())
+
+
 def start_scheduler() -> None:
-    """Start the APScheduler if the report and/or advisor cron expression is configured."""
+    """Start the APScheduler if the report, advisor or image digest cron expression is usable."""
     global _scheduler  # noqa: PLW0603
 
+    from src.digests.job import is_image_digest_configured  # lazy, see _scheduled_advisor_job
     from src.upgrades.config import is_advisor_configured  # lazy, see _scheduled_advisor_job
 
     settings = get_settings()
@@ -92,8 +127,16 @@ def start_scheduler() -> None:
     advisor_enabled = bool(advisor_cron) and is_advisor_configured()
     if advisor_cron and not advisor_enabled:
         logger.warning("UPGRADE_ADVISOR_CRON is set but the advisor is not fully configured; job not scheduled")
-    if not settings.report_schedule_cron and not advisor_enabled:
-        logger.info("Scheduler disabled (REPORT_SCHEDULE_CRON and UPGRADE_ADVISOR_CRON not usable)")
+    digest_cron = settings.image_digest_cron
+    digest_enabled = bool(digest_cron) and is_image_digest_configured()
+    if digest_cron and not digest_enabled:
+        logger.warning(
+            "IMAGE_DIGEST_CRON is set but Grafana, Pushover or INCIDENT_DB_PATH is not configured; job not scheduled"
+        )
+    if digest_enabled:
+        _seed_image_digest_last_success(settings.incident_db_path)
+    if not settings.report_schedule_cron and not advisor_enabled and not digest_enabled:
+        logger.info("Scheduler disabled (REPORT_SCHEDULE_CRON, UPGRADE_ADVISOR_CRON and IMAGE_DIGEST_CRON not usable)")
         return
 
     _scheduler = AsyncIOScheduler()
@@ -115,6 +158,15 @@ def start_scheduler() -> None:
             replace_existing=True,
         )
         logger.info("Upgrade advisor job scheduled with cron: %s (%s)", advisor_cron, settings.user_timezone)
+    if digest_enabled:
+        _scheduler.add_job(
+            _scheduled_image_digest_job,
+            trigger=CronTrigger.from_crontab(digest_cron, timezone=settings.user_timezone),
+            id="image_digest",
+            name="Image digest",
+            replace_existing=True,
+        )
+        logger.info("Image digest job scheduled with cron: %s (%s)", digest_cron, settings.user_timezone)
     _scheduler.start()
 
 

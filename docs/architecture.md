@@ -14,8 +14,8 @@ surfaces, all in one FastAPI process:
 2. **Chat agent at `/ask` and `/ask/stream`**, used by the web UI in `web/` ([docs/web/](web/architecture.md)) and
    the CLI. An LLM picks the tools and writes the answer. `tests/test_web_contract.py` checks the UI's types against
    these endpoints.
-3. **Background jobs:** the weekly reliability report, the Upgrade Advisor and the incident explainer (a Gatus
-   webhook).
+3. **Background jobs:** the weekly reliability report, the Upgrade Advisor, the incident explainer (a Gatus
+   webhook) and the [image digest](#image-digest).
 
 One registry, `TOOL_SPECS` in `src/agent/tool_registry.py`, builds the tools for `/mcp` and for the agent, so both see
 the same names, descriptions and input schemas. [tool-reference.md](tool-reference.md) documents each tool.
@@ -114,7 +114,7 @@ HomeLab SRE Assistant
   |
   +-- Gatus API (optional — incident explainer: failing check results, GATUS_URL)
   |
-  +-- Pushover API (optional — incident explainer: the explanation push)
+  +-- Pushover API (optional — incident explainer: the explanation push; the image digest)
   |
   +-- Cloudflare Access (optional — signing keys for the /mcp JWT check and upgrade approvals)
   |
@@ -122,7 +122,8 @@ HomeLab SRE Assistant
 ```
 
 Required: LLM API (OpenAI or Anthropic), Prometheus, Grafana. Optional: TrueNAS, Loki, Proxmox VE, PBS (tools are
-conditionally registered based on config); Gatus and Pushover serve only the incident explainer. Local: Chroma vector
+conditionally registered based on config); Gatus serves only the incident explainer, Pushover the incident explainer
+and the image digest. Local: Chroma vector
 store (kept current by the server; see [RAG Retrieval](#rag-retrieval)).
 
 ## Request Lifecycle
@@ -706,7 +707,8 @@ src/memory/
 
 ## Upgrade Advisor
 
-A daily job inside `sre-agent` that reviews pending third-party image updates, emails a recommendation and, on
+A daily job inside `sre-agent` that reviews pending third-party image updates, emails a weekly digest (and an urgent
+email for a new security fix) and, on
 approval, deploys and verifies them. Optional: it runs only when the config path, DB path, WUD credentials and public
 base URL are set (and `UPGRADE_ADVISOR_CRON` for the schedule). Approvals additionally need `CF_ACCESS_TEAM_DOMAIN`,
 `CF_ACCESS_AUD` and `UPGRADE_ADVISOR_APPROVER_EMAILS`; without them every approval is refused, and startup logs one
@@ -716,14 +718,15 @@ warning naming the missing settings. Code: `src/upgrades/`, approval endpoint `s
 ### What runs when
 
 - **Daily (cron, user timezone):** verify pending deploys, read What's Up Docker (WUD) for each allowlisted
-  container, gate and review each pending update, save verdicts, create one batch, send one email.
+  container, gate and review each pending update (reusing a recent review), save verdicts, then decide the email
+  (below): a weekly digest, an urgent email or none. Only what the email carries is batched.
 - **On approval (POST):** background, sequential deploys through WUD's API; each is verified
   `UPGRADE_ADVISOR_VERIFY_DELAY_SECONDS` (default 300) after its WUD trigger returned (the row's `settled_at`; a
   trigger can take up to 600 s), and by the next daily run if the process restarted.
 - **On startup** (advisor configured): `verify_pending()` once in the background, and the last-success gauge is
   seeded from the store (`advisor_state`), so a restart neither forgets pending deploys nor resets the gauge.
-- **Dry run:** `make advisor` / `python -m src.upgrades --dry-run`. Prints the result; sends no email, creates no
-  batch or verdict rows, skips verification. It does record first-seen times, which start the minimum-age clock.
+- **Dry run:** `make advisor` / `python -m src.upgrades --dry-run`. Prints which email a real run would send and
+  its content; sends no email, creates no batch or verdict rows, marks nothing as emailed, skips verification. It does record first-seen times, which start the minimum-age clock.
 
 ### Verdict rules (code decides, the model only advises)
 
@@ -739,9 +742,16 @@ warning naming the missing settings. Code: `src/upgrades/`, approval endpoint `s
 - Forced `needs_you`: a major version (or a `0.x` minor) change, a candidate not newer than the running version, an
   unknown running version, a failed review, and an ambiguous or unparseable model answer (anything but exactly one
   JSON object).
-- Otherwise the model (no tools) returns `upgrade`, `hold` or `needs_you` with relevant changes, risks and https
-  links. Release notes, issues and operator context files are fenced as untrusted data with a per-prompt nonce.
-- One batch per run holds the `upgrade` and `needs_you` verdicts; its single-use link lives 48 h.
+- Otherwise the model (no tools) returns `upgrade`, `hold` or `needs_you` with relevant changes, risks, https
+  links and a `security` flag (true only for a fix of a published CVE or GHSA vulnerability). `is_security` also
+  counts a review as a security fix when a link or relevant change names a `CVE-YYYY-N` or `GHSA-` id; reviews
+  stored before the flag existed read as `false`. Release notes, issues and operator context files are fenced as untrusted data with a per-prompt nonce.
+- A stored review is reused, without a model call or a new row, while the same (container, running digest,
+  candidate digest) is pending, the review is under 7 days old, it is a model review (not a gate hold or a failed
+  review) and no other verdict of the container is newer. At 7 days the model is asked again: the same verdict
+  refreshes the row in place (its emailed link stays valid), a different one is a new row and supersedes it.
+- One batch per run holds the `upgrade` and `needs_you` verdicts not already in a batch; its single-use link lives
+  `UPGRADE_ADVISOR_BATCH_TTL_HOURS` (default 192 h, 8 days).
 
 ### Approval and deploy
 
@@ -760,7 +770,7 @@ generic denied page, so unauthenticated callers never learn the config state), t
    renders the review page. Superseded items are unticked and labelled.
 3. `POST /upgrades/batches/{id}` (the review page's Approve form, action `../{id}`) deploys. Order: bounded form,
    `check_batch`, ids, `validate_selection`, `consume_batch`, record decisions, start the background deploys, answer
-   at once ("approved by X; deploying N") with the same what-happens-next note as the daily email (`AFTER_APPROVAL`).
+   at once ("approved by X; deploying N") with the same what-happens-next note as the advisor email (`AFTER_APPROVAL`).
 
 Per ticked item a deploy happens only if it is still the newest verdict of its container (any newer verdict,
 including a hold, supersedes it), WUD still offers exactly the reviewed digest, and that digest is not already
@@ -785,13 +795,47 @@ outcome, email and metric happen once. When the trigger was not confirmed (`trig
 and the email says to approve again, without restore advice. A failure or digest mismatch emails at once with the
 latest PBS backup time (`pbs_latest_backup_time`) as the recovery step.
 
-The daily email is sent when there is anything to say:
+The advisor runs daily but emails only when `plan_email` (`src/upgrades/job.py`) says so:
 
-- Sections: Recommended, Needs you, Held, Errors and "Results of approved upgrades (last 24 hours)".
-- Under the approve link, `AFTER_APPROVAL` lists what follows an approval: deploy, check a few minutes later, email
-  immediately on failure, results in the next email.
+- **Weekly digest** on `UPGRADE_ADVISOR_DIGEST_WEEKDAY` (default `mon`, in `USER_TIMEZONE`), only when there is
+  something to do: an item to approve or decide, or a container that could not be reviewed. Held items and deploy
+  results go in a digest but never cause one. It batches every undecided item; one already in a batch (an urgent
+  email's, or a send that failed) is cloned into a new row, so the digest's link carries it and the older link is
+  superseded.
+- **Urgent email** at once for an item to approve or decide that `is_security` marks and whose candidate has not
+  been emailed yet. It shows and batches only those items. A digest day that is also urgent sends one digest.
+- **Nothing** otherwise. A candidate the approver left unticked (a `decisions` row with `approved = 0`) is never
+  emailed again; a new candidate digest starts afresh.
+- After a successful send the carried verdicts get `notified_at` and `email_state.last_sent_at` is set. (When the
+  column was added, verdicts already in a batch got their batch's time: the old daily email carried every batch.) A digest
+  that fails to send is owed (`email_state.digest_overdue_since`) and goes out on the next run with something to
+  do; an urgent one is simply retried, as its verdicts were never marked.
+- Deploy results cover the time since the last sent email (the last 7 days before the first one).
+- Failed or mismatched deploys and a run that cannot start still email at once (`verify.py`, `render_abort`).
+- Subjects: "Upgrades this week: 1 to approve, 1 to decide" (zero parts left out; "1 couldn't be reviewed" counts
+  errors), or for an urgent email "Security fix: traefik v3.8.0 needs your decision" / "... is ready to approve"
+  ("Security fixes: 2 upgrades need you" for several). `send_report_email` puts `[SRE]` in front of every SRE
+  agent email's subject (advisor, failed deploy, weekly report), and the From name is "SRE agent".
+- Risks and relevant changes are asked of the model as short phrases (at most 12 words), and the summary as one
+  sentence, so the card stays short; the renderer still cuts each risk at 160 characters.
+- Layout (`src/upgrades/email.py`): one "Review and approve" button, then the three `AFTER_APPROVAL` lines as small
+  text (deploy, check a few minutes later, email immediately on failure, results in the next email). Then the
+  sections "To approve", "To decide", "Couldn't review", "Deployed since the last email" and "Waiting", each left
+  out when empty.
+- Each actionable item is one short card: the container, `running → candidate` (from the verdict, "unknown" when
+  missing), a "Security fix" tag when `is_security` marks it, the model's summary cut to its first sentence and 200
+  characters, at most 3 risks ("+N more on the review page" after them) and one line of at most 5 links labelled
+  from their URL: "Release notes" (with the tag when there are several), "Migration guide", one "N advisories" for
+  all GHSA links, "Issue #N", else the host. Only http(s) links are shown. The relevant changes and the full review
+  stay on the approve page. In the plain-text part the links line carries `[n]` numbers that resolve in a "Links"
+  list at the end.
+- Waiting is one line per app from the structured hold: "too new, eligible Tue 1 Dec" (date in `USER_TIMEZONE`),
+  "no release yet", "tag change, digest-only policy", or the first sentence of the model's hold.
 - The results section shows each outcome in plain words ("upgraded and verified", "upgrade failed", ...). The store,
   logs and metrics keep the raw codes.
+- Every advisor email (digest, urgent, could-not-run, failed deploy) ends with `advisor_sent_by()`: "Sent by the
+  SRE agent's Upgrade Advisor (sre-agent on the infra VM). Weekly digest on Mondays; security fixes and failed
+  deploys are emailed at once.", naming the configured `UPGRADE_ADVISOR_DIGEST_WEEKDAY`.
 - Each entry names one container. An upgrade moves that container to a newer image.
 
 Failures that stop a run (unreadable allowlist, store or batch failure after the reviews, email not sent,
@@ -838,7 +882,8 @@ auto-deploying WUD can use a second, advise-only trigger. `wud_url` may be a bar
 ### Configuration
 
 `UPGRADE_ADVISOR_CONFIG_PATH` (allowlist YAML), `UPGRADE_ADVISOR_DB_PATH` (SQLite), `UPGRADE_ADVISOR_CRON`,
-`UPGRADE_ADVISOR_MIN_AGE_HOURS` (72), `UPGRADE_ADVISOR_PUBLIC_BASE_URL` (https, e.g. `https://sre.example.com/api`),
+`UPGRADE_ADVISOR_MIN_AGE_HOURS` (72), `UPGRADE_ADVISOR_BATCH_TTL_HOURS` (192), `UPGRADE_ADVISOR_DIGEST_WEEKDAY`
+(`mon`), `UPGRADE_ADVISOR_PUBLIC_BASE_URL` (https, e.g. `https://sre.example.com/api`),
 `UPGRADE_ADVISOR_VERIFY_DELAY_SECONDS` (300), `UPGRADE_ADVISOR_WUD_USERNAME`, `UPGRADE_ADVISOR_WUD_PASSWORD`,
 `CF_ACCESS_TEAM_DOMAIN` (e.g. `team.example.cloudflareaccess.com`), `CF_ACCESS_AUD`,
 `UPGRADE_ADVISOR_APPROVER_EMAILS` (comma-separated, e.g. `admin@example.com`), optional
@@ -863,6 +908,30 @@ outage without sending. Optional: the endpoint answers 503 until `INCIDENT_WEBHO
 set, and startup logs one warning naming the missing settings. Code: `src/incidents/`, endpoint
 `src/api/incidents.py`. Counters `sre_assistant_incident_events_total{event, outcome}` and
 `sre_assistant_incident_explanations_total{outcome}`. Details: [incident-explainer.md](incident-explainer.md).
+
+## Image digest
+
+One Pushover push for Grafana's three image rules ("Container image stale", "App update available", "NanoClaw update
+available"), so that Grafana does not push them itself. `src/digests/`, scheduled in `src/report/scheduler.py` on
+`IMAGE_DIGEST_CRON` (default `0 10 * * 1,4`, Mondays and Thursdays at 10:00 in `USER_TIMEZONE`; empty = off).
+
+- `images.py` reads the rules API (`/api/prometheus/grafana/api/v1/rules`, the `grafana_alerts` client), matches the
+  rules on uid (name as the fallback) and keeps their `Alerting` instances. The rules API reports evaluation state
+  whatever Grafana does with the notifications, so muting the rules' own delivery does not hide them. Containers on
+  the Upgrade Advisor allowlist are left out (they get a reviewed recommendation instead); an unreadable allowlist
+  filters nothing and logs a warning. Days behind come from the rendered `summary` annotation.
+- `job.py` sends only when something is firing and either the set changed since the last digest or the last one is
+  7 or more days old. The set is a SHA-256 of the sorted identifying labels (Grafana's `__` internals and the folder
+  left out), so growing days behind is not a change. State: one row in table `image_digest_state`, in the
+  `INCIDENT_DB_PATH` file (`store.py`), written only after Pushover accepted the push.
+- `message.py` builds the push: title like `Images: 9 behind, 1 update, NanoClaw 2026.11.0`, one line per item
+  (stale images oldest first), at most 1024 characters with `+N more on the dashboard` when cut, a link to the Image
+  Freshness dashboard, and the `src/provenance.py` source line last, never cut.
+- Sent through the incident explainer's Pushover app (`src/incidents/pushover.py`). Not scheduled, with a warning,
+  unless Grafana, Pushover and `INCIDENT_DB_PATH` are set.
+- `make image-digest` (`python -m src.digests --dry-run`) prints the decision and the push; it sends and records
+  nothing. Metrics: `sre_assistant_image_digest_runs_total{status}` (sent, skipped, error) and
+  `sre_assistant_image_digest_last_success_timestamp` (seeded from the store at startup).
 
 ## Configuration
 

@@ -72,6 +72,7 @@ make chat          # Interactive CLI REPL for the agent
 make report        # Generate weekly reliability report to stdout
 make eval          # Run the eval cases (real LLM calls, costs money)
 make advisor       # Upgrade Advisor dry run (no email, no batch, no deploy)
+make image-digest  # Image digest dry run: prints the Pushover digest it would send, records nothing
 make hooks         # Install git pre-commit + pre-push hooks (works from a worktree; installs into the shared hooks dir)
 uv run pytest tests/test_foo.py::test_bar  # Run a single test
 

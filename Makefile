@@ -1,4 +1,4 @@
-.PHONY: install dev lint format typecheck test test-e2e check serve ingest chat hooks eval report advisor smoke docker-build docker-up docker-down web-install web-dev web-lint web-check web-image
+.PHONY: install dev lint format typecheck test test-e2e check serve ingest chat hooks eval report advisor image-digest smoke docker-build docker-up docker-down web-install web-dev web-lint web-check web-image
 
 install:
 	uv sync
@@ -43,6 +43,10 @@ report:
 
 advisor:
 	uv run python -m src.upgrades --dry-run
+
+# Image digest dry run: read Grafana, print the push it would send; sends and records nothing.
+image-digest:
+	uv run python -m src.digests --dry-run
 
 hooks:
 	bash scripts/install-hooks.sh

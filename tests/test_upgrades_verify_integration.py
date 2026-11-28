@@ -157,6 +157,24 @@ async def test_digest_mismatch_emails_at_once(mock_settings: Any, email: MagicMo
 
 @pytest.mark.integration
 @respx.mock
+async def test_failure_email_says_what_sent_it(mock_settings: Any, email: MagicMock) -> None:
+    import html
+
+    from src.upgrades.email import advisor_sent_by
+
+    mock_settings.upgrade_advisor_digest_weekday = "mon"
+    did = _seed(mock_settings)
+    _wud(OLD)
+    await verify_deploy(did)
+    text, html_body, _ = email.call_args.args
+    line = advisor_sent_by()
+    assert line.startswith("Sent by the SRE agent's Upgrade Advisor")
+    assert text.rstrip().endswith(line)
+    assert html.escape(line) in html_body
+
+
+@pytest.mark.integration
+@respx.mock
 async def test_interrupted_deploy_still_on_the_old_image_is_not_deployed_without_restore_advice(
     mock_settings: Any, email: MagicMock
 ) -> None:

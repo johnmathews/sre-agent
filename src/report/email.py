@@ -10,8 +10,10 @@ import logging
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formataddr
 
 from src.config import get_settings
+from src.provenance import SRE_AGENT, SUBJECT_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ def send_report_email(
         return False
 
     if subject is None:
-        subject = "SRE Assistant — Weekly Reliability Report"
+        subject = "SRE agent — Weekly Reliability Report"
 
     if html_report:
         msg = MIMEMultipart("alternative")
@@ -60,8 +62,9 @@ def send_report_email(
         msg = MIMEMultipart()
         msg.attach(MIMEText(markdown_report, "plain", "utf-8"))
 
-    msg["Subject"] = subject
-    msg["From"] = settings.smtp_username
+    # Every SRE agent email says who sent it in the subject too.
+    msg["Subject"] = subject if subject.startswith(SUBJECT_PREFIX) else f"{SUBJECT_PREFIX} {subject}"
+    msg["From"] = formataddr((SRE_AGENT, settings.smtp_username))
     msg["To"] = settings.report_recipient_email
 
     try:

@@ -555,11 +555,19 @@ _scheduled_advisor_job()  (APScheduler, UPGRADE_ADVISOR_CRON; exceptions logged 
          store.first_seen()                 # starts the min-age clock (also on dry run)
          releases.release_for_digest() x2, releases_between(), regression_issues()
          review.gate()                      # unreleased build / too new -> hold
+         store.verdict_for()                # same digests, model review < 7 days old, still newest -> reuse it
          review.review()                    # code rules, else model; fails closed to needs_you
-         store.save_verdict()               # not on dry run
-       store.create_batch(upgrade + needs_you ids, 48 h) -> approve URL .../batches/{id}#token=...
-       # a failure after the loop (store, batch, deploys_since) -> abort email, error run
-       email.render() -> send_report_email  # not sent -> error run ("EmailNotSent")
+         store.refresh_verdict() | store.save_verdict()  # same verdict as the stale one: in place; not on dry run
+       drop declined candidates (store.declined)
+       plan_email(summary, today in USER_TIMEZONE, already-emailed containers) -> digest | urgent | none
+       digest: batch every undecided item; urgent: only the new security items (store.clone_verdict if batched)
+       store.create_batch(ids, UPGRADE_ADVISOR_BATCH_TTL_HOURS) -> approve URL .../batches/{id}#token=...
+       store.deploys_since(last sent email, else 7 days)
+       # a failure after the loop (store, plan, batch, deploys_since) -> abort email, error run
+       email.render() -> send_report_email  # only when the plan is not "none"; not sent -> error run ("EmailNotSent")
+       # render: one card per item to approve/decide, then couldn't review, deployed since the last email, waiting;
+       # ends with advisor_sent_by() (also in render_abort and verify._send_failure_email)
+       sent: store.mark_notified + record_email_sent; a digest not sent: store.set_digest_overdue
        runs_total{success}, last_success_timestamp, store.set_last_success()  # not on dry run
 ```
 
@@ -597,6 +605,26 @@ verify_deploy(id)   # after the delay, or from verify_pending()
   -> Loki error burst vs baseline?     (burst -> failed; Loki unavailable -> warning only)
   -> finish_deploy() compare-and-set   (loser discards: no second email or metric)
   -> deploys_total{outcome}; failed / mismatch -> email with latest PBS backup time
+```
+
+## Image Digest Flow
+
+```
+_scheduled_image_digest_job()  (APScheduler, IMAGE_DIGEST_CRON; exceptions logged + image_digest_runs_total{error})
+  -> run_image_digest()                    # src/digests/job.py; dry run: python -m src.digests --dry-run
+       INCIDENT_DB_PATH empty -> error run (a dry run decides without it)
+       images.collect()
+         grafana_alerts._grafana_get(RULES_PATH)   # failure -> error run, nothing sent
+         parse_firing()                     # the 3 rules by uid (name fallback), Alerting instances only
+         advised_containers()               # advisor allowlist; unreadable -> filter nothing, warn
+       fingerprint(items)                   # sha256 of sorted identifying labels (no __*, no grafana_folder)
+       store.get_state()                    # table image_digest_state in the incidents DB
+       decide()                             # nothing firing / first / set changed / >= 7 days -> send, else skip
+       message.compose()                    # <= 1024 chars, "+N more", source line last
+       dry run -> return decision + push    # sends and records nothing
+       skip    -> store.record_checked(), runs_total{skipped}, last_success_timestamp
+       send    -> incidents.pushover.send()  # not ok -> error run, nothing recorded (tried again next run)
+               -> store.record_sent(), runs_total{sent}, last_success_timestamp
 ```
 
 ## Health Check Flow

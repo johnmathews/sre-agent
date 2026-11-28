@@ -803,6 +803,49 @@ async def test_a_later_hold_supersedes_an_earlier_link(
 
 
 @pytest.mark.integration
+async def test_a_second_advisor_run_leaves_the_first_link_working(
+    client: httpx.AsyncClient, mock_settings: Any, fake_wud: FakeWud, verify_mock: AsyncMock
+) -> None:
+    """The next day's run reuses the review (no new verdict row), so the link emailed first is not superseded."""
+    from src.upgrades.job import run_advisor
+    from src.upgrades.releases import Release
+    from src.upgrades.review import Review
+
+    now = datetime.now(UTC)
+    first_day = now - timedelta(days=1)
+    mock_settings.upgrade_advisor_digest_weekday = first_day.strftime("%a").lower()  # the first run is a digest
+    fake_wud.state = {"prometheus": (OLD, NEW), "openwebui": (OLD, OLD), "grafana": (OLD, OLD)}
+    conn = _conn(mock_settings)
+    store.first_seen(conn, "prometheus", NEW, now - timedelta(days=5))
+    conn.close()
+
+    def rel(tag: str, version: tuple[int, ...]) -> Release:
+        return Release(tag=tag, version=version, published_at=now - timedelta(days=10), body="", url="https://x.test")
+
+    async def for_digest(c: Any, digest: str, rels: list[Release]) -> Release:
+        return rel("v3.1.1", (3, 1, 1)) if digest == NEW else rel("v3.1.0", (3, 1, 0))
+
+    with (
+        patch("src.upgrades.job.releases.list_releases", AsyncMock(return_value=[])),
+        patch("src.upgrades.job.releases.release_for_digest", AsyncMock(side_effect=for_digest)),
+        patch("src.upgrades.job.releases.regression_issues", AsyncMock(return_value=[])),
+        patch("src.upgrades.job.review.review", AsyncMock(return_value=Review(verdict="upgrade", summary="ok"))),
+        patch("src.upgrades.job.verify.verify_pending", AsyncMock(return_value=[])),
+        patch("src.upgrades.job.is_email_configured", return_value=True),
+        patch("src.upgrades.job.send_report_email", return_value=True),
+    ):
+        first = await run_advisor(now=first_day)
+        await run_advisor(now=now)
+    assert first.approve_url is not None and first.batch_id is not None
+    token = first.approve_url.split("#token=", 1)[1]
+    resp = await _view(client, first.batch_id, token)
+    assert resp.status_code == 200
+    assert "superseded by a newer email" not in resp.text
+    [vid] = [i.verdict_id for i in first.items]
+    assert f'<input type="checkbox" name="verdict_id" value="{vid}" checked>' in resp.text
+
+
+@pytest.mark.integration
 async def test_post_skips_when_already_running(
     client: httpx.AsyncClient, mock_settings: Any, fake_wud: FakeWud, verify_mock: AsyncMock
 ) -> None:

@@ -315,6 +315,21 @@ INCIDENT_EXPLANATIONS_TOTAL = Counter(
 )
 
 # ---------------------------------------------------------------------------
+# Image digest metrics (src/digests/)
+# ---------------------------------------------------------------------------
+
+IMAGE_DIGEST_RUNS_TOTAL = Counter(
+    "sre_assistant_image_digest_runs_total",
+    "Scheduled image digest runs by status (sent, skipped, error)",
+    labelnames=["status"],
+)
+
+IMAGE_DIGEST_LAST_SUCCESS = Gauge(
+    "sre_assistant_image_digest_last_success_timestamp",
+    "Unix timestamp of the last image digest run that finished without an error (sent or skipped)",
+)
+
+# ---------------------------------------------------------------------------
 # Cost pricing (USD per token) — GPT-4o-mini as default
 # ---------------------------------------------------------------------------
 

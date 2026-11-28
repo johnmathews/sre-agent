@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS verdicts (
     summary           TEXT NOT NULL,
     details           TEXT NOT NULL,
     created_at        TEXT NOT NULL,
-    batch_id          TEXT
+    batch_id          TEXT,
+    notified_at       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_verdicts_candidate ON verdicts(container, candidate_digest);
 CREATE INDEX IF NOT EXISTS idx_verdicts_batch ON verdicts(batch_id);
@@ -89,6 +90,12 @@ CREATE TABLE IF NOT EXISTS advisor_state (
     last_success_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deploys_outcome ON deploys(outcome);
+
+CREATE TABLE IF NOT EXISTS email_state (
+    id                   INTEGER PRIMARY KEY CHECK (id = 1),
+    last_sent_at         TEXT,
+    digest_overdue_since TEXT
+);
 """
 
 ConsumeResult = Literal["ok", "invalid", "used", "expired"]
@@ -125,6 +132,17 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
     if "settled_at" not in deploy_columns:  # added 2026-10-27: when the WUD trigger ended
         with conn:
             conn.execute("ALTER TABLE deploys ADD COLUMN settled_at TEXT")
+    verdict_columns = {row["name"] for row in conn.execute("PRAGMA table_info(verdicts)")}
+    if "notified_at" not in verdict_columns:  # added 2026-11-28: when an email carrying the verdict was sent
+        with conn:
+            conn.execute("ALTER TABLE verdicts ADD COLUMN notified_at TEXT")
+            # Until now every batch was made for the email sent straight after, so a batched verdict was emailed
+            # when its batch was made. Without this the first run after the upgrade would re-send a pending
+            # security fix as "urgent".
+            conn.execute(
+                "UPDATE verdicts SET notified_at ="
+                " (SELECT created_at FROM batches WHERE batches.id = verdicts.batch_id) WHERE batch_id IS NOT NULL"
+            )
 
 
 def _to_str(value: datetime) -> str:
@@ -225,6 +243,8 @@ def _row_to_verdict(row: sqlite3.Row) -> VerdictRecord:
         details=json.loads(row["details"]),
         created_at=_from_str(row["created_at"]),
         batch_id=row["batch_id"],
+        # A read-only reader (connect_readonly runs no migration) may open a store from before the column.
+        notified_at=_from_str(row["notified_at"]) if "notified_at" in row.keys() and row["notified_at"] else None,  # noqa: SIM118
     )
 
 
@@ -235,6 +255,63 @@ def latest_verdict(conn: sqlite3.Connection, container: str, digest: str) -> Ver
         (container, digest),
     ).fetchone()
     return _row_to_verdict(row) if row else None
+
+
+def verdict_for(
+    conn: sqlite3.Connection, container: str, running_digest: str, candidate_digest: str
+) -> VerdictRecord | None:
+    """Most recent verdict for exactly this (container, running digest, candidate digest), or None.
+
+    An unreadable newest row is logged and yields None, so the caller reviews again rather than reuse it.
+    """
+    row = conn.execute(
+        "SELECT * FROM verdicts WHERE container = ? AND running_digest = ? AND candidate_digest = ?"
+        " ORDER BY id DESC LIMIT 1",
+        (container, running_digest, candidate_digest),
+    ).fetchone()
+    if row is None:
+        return None
+    parsed = _parse_rows([row], _row_to_verdict, "verdict")
+    return parsed[0] if parsed else None
+
+
+def clone_verdict(conn: sqlite3.Connection, verdict_id: int) -> int:
+    """Copy a verdict into a new row with no batch (so it can join a new email's batch); returns the new id.
+
+    The copy keeps ``created_at``, the time of the review, so the review's age still counts from when it was made.
+    Being the newest row of its container, the copy supersedes the approve link that carried the original.
+    Raises LookupError if the id is unknown.
+    """
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO verdicts (container, running_digest, candidate_digest, running_version, candidate_version,"
+            " verdict, summary, details, created_at) SELECT container, running_digest, candidate_digest,"
+            " running_version, candidate_version, verdict, summary, details, created_at FROM verdicts WHERE id = ?",
+            (verdict_id,),
+        )
+    if cur.rowcount != 1 or cur.lastrowid is None:
+        msg = f"no verdict with id {verdict_id}"
+        raise LookupError(msg)
+    return cur.lastrowid
+
+
+def refresh_verdict(
+    conn: sqlite3.Connection, verdict_id: int, *, summary: str, details: dict[str, object], now: datetime
+) -> None:
+    """Replace a verdict's review text and review time in place, keeping its id, batch and decision.
+
+    For a re-review that reached the same verdict: a new row would supersede the approve link already emailed.
+    Raises LookupError if the id is unknown.
+    """
+    created_at = _to_str(now)
+    with conn:
+        cur = conn.execute(
+            "UPDATE verdicts SET summary = ?, details = ?, created_at = ? WHERE id = ?",
+            (summary, json.dumps(details), created_at, verdict_id),
+        )
+    if cur.rowcount != 1:
+        msg = f"no verdict with id {verdict_id}"
+        raise LookupError(msg)
 
 
 def latest_verdict_for_container(conn: sqlite3.Connection, container: str) -> VerdictRecord | None:
@@ -515,6 +592,74 @@ def deploys_since(conn: sqlite3.Connection, since: datetime) -> list[DeployRecor
     return _parse_rows(rows, _row_to_deploy, "deploy")
 
 
+def mark_notified(conn: sqlite3.Connection, verdict_ids: list[int], now: datetime) -> None:
+    """Record that an email carrying these verdicts was sent (call only after the send succeeded)."""
+    at = _to_str(now)
+    with conn:
+        conn.executemany("UPDATE verdicts SET notified_at = ? WHERE id = ?", [(at, vid) for vid in verdict_ids])
+
+
+def was_notified(conn: sqlite3.Connection, container: str, candidate_digest: str) -> bool:
+    """True when any verdict for this container's candidate digest has been emailed (clones included)."""
+    row = conn.execute(
+        "SELECT 1 FROM verdicts WHERE container = ? AND candidate_digest = ? AND notified_at IS NOT NULL LIMIT 1",
+        (container, candidate_digest),
+    ).fetchone()
+    return row is not None
+
+
+def declined(conn: sqlite3.Connection, container: str, candidate_digest: str) -> bool:
+    """True when the approver left a verdict for this container's candidate digest unticked (``approved = 0``).
+
+    Such a candidate is never emailed again; a new candidate digest starts afresh.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM decisions d JOIN verdicts v ON v.id = d.verdict_id"
+        " WHERE v.container = ? AND v.candidate_digest = ? AND d.approved = 0 LIMIT 1",
+        (container, candidate_digest),
+    ).fetchone()
+    return row is not None
+
+
+def _email_state(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    row: sqlite3.Row | None = conn.execute(
+        "SELECT last_sent_at, digest_overdue_since FROM email_state WHERE id = 1"
+    ).fetchone()
+    return row
+
+
+def last_email_sent(conn: sqlite3.Connection) -> datetime | None:
+    """When the last digest or urgent advisor email was sent, or None if none has been."""
+    row = _email_state(conn)
+    return _from_str(row["last_sent_at"]) if row and row["last_sent_at"] else None
+
+
+def digest_overdue_since(conn: sqlite3.Connection) -> datetime | None:
+    """When a digest first failed to send and none has been sent since, or None."""
+    row = _email_state(conn)
+    return _from_str(row["digest_overdue_since"]) if row and row["digest_overdue_since"] else None
+
+
+def record_email_sent(conn: sqlite3.Connection, at: datetime, *, digest: bool) -> None:
+    """Record a sent digest or urgent email; a digest also settles an overdue one."""
+    value = _to_str(at)
+    with conn:
+        conn.execute("INSERT OR IGNORE INTO email_state (id) VALUES (1)")
+        conn.execute("UPDATE email_state SET last_sent_at = ? WHERE id = 1", (value,))
+        if digest:
+            conn.execute("UPDATE email_state SET digest_overdue_since = NULL WHERE id = 1")
+
+
+def set_digest_overdue(conn: sqlite3.Connection, at: datetime) -> None:
+    """Record that a digest could not be sent, so the next run sends it; a first failure time is kept."""
+    value = _to_str(at)
+    with conn:
+        conn.execute("INSERT OR IGNORE INTO email_state (id) VALUES (1)")
+        conn.execute(
+            "UPDATE email_state SET digest_overdue_since = COALESCE(digest_overdue_since, ?) WHERE id = 1", (value,)
+        )
+
+
 def get_last_success(conn: sqlite3.Connection) -> datetime | None:
     """When the last real (non-dry) advisor run completed, or None if none has."""
     row = conn.execute("SELECT last_success_at FROM advisor_state WHERE id = 1").fetchone()
@@ -536,12 +681,15 @@ __all__ = [
     "ConsumeResult",
     "assert_batch_members",
     "check_batch",
+    "clone_verdict",
     "connect",
     "connect_readonly",
     "consume_batch",
     "create_batch",
+    "declined",
     "deploys_for_verdicts",
     "deploys_since",
+    "digest_overdue_since",
     "finish_deploy",
     "first_seen",
     "get_batch",
@@ -549,15 +697,22 @@ __all__ = [
     "get_deploy",
     "get_last_success",
     "get_verdict",
+    "last_email_sent",
     "latest_verdict",
     "latest_verdict_for_container",
     "latest_verdicts",
+    "mark_notified",
     "pending_verifications",
     "record_decision",
+    "record_email_sent",
+    "refresh_verdict",
     "save_deploy",
     "save_verdict",
+    "set_digest_overdue",
     "set_last_success",
     "settle_trigger",
     "triggering_deploys",
     "update_deploy",
+    "verdict_for",
+    "was_notified",
 ]

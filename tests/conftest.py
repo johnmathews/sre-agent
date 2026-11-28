@@ -116,6 +116,8 @@ def mock_settings() -> Generator[Any]:
             "upgrade_advisor_db_path": "",
             "upgrade_advisor_cron": "",
             "upgrade_advisor_min_age_hours": 72,
+            "upgrade_advisor_batch_ttl_hours": 192,
+            "upgrade_advisor_digest_weekday": "mon",
             "upgrade_advisor_public_base_url": "",
             "upgrade_advisor_verify_delay_seconds": 300,
             "upgrade_advisor_wud_username": "",
@@ -133,6 +135,9 @@ def mock_settings() -> Generator[Any]:
             "gatus_public_url": "https://status.example.com",
             "pushover_app_token": "a-fake-pushover-app-token",
             "pushover_user_key": "u-fake-pushover-user-key",
+            # Image digest (off by default: an empty cron schedules nothing)
+            "image_digest_cron": "",
+            "image_digest_dashboard_url": "https://grafana.example.com/d/image-freshness",
             # Cloudflare Access check on /mcp (no AUD = nothing to verify against)
             "mcp_access_mode": "log",
             "mcp_cf_access_aud": "",
@@ -170,6 +175,7 @@ def mock_settings() -> Generator[Any]:
         "src.upgrades.wud.get_settings",
         "src.upgrades.releases.get_settings",
         "src.upgrades.verify.get_settings",
+        "src.upgrades.email.get_settings",
         "src.upgrades.job.get_settings",
         "src.upgrades.access.get_settings",
         "src.upgrades.deploy.get_settings",
@@ -182,6 +188,8 @@ def mock_settings() -> Generator[Any]:
         "src.incidents.pushover.get_settings",
         "src.incidents.job.get_settings",
         "src.incidents.__main__.get_settings",
+        "src.digests.images.get_settings",
+        "src.digests.job.get_settings",
     ]
     with ExitStack() as stack:
         for site in patch_sites:

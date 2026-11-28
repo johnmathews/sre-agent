@@ -392,8 +392,8 @@ Beyond the tools:
 - **Weekly reliability report**, on demand or on a schedule.
 - **Incident explainer:** after a Gatus outage resolves, it collects evidence and sends a Pushover message saying why
   the service went down and how it came back. Off unless configured. See [docs/incident-explainer.md](docs/incident-explainer.md).
-- **Upgrade Advisor:** a daily review of pending image updates for an allowlist of containers, emailed with one
-  single-use approval link. Approved updates deploy through WUD then get verified. Off unless configured.
+- **Upgrade Advisor:** a daily review of pending image updates for an allowlist of containers. It emails a weekly
+  digest when something needs you, and at once for a new security fix, each with one short card per app and one single-use approval link. Approved updates deploy through WUD then get verified. Off unless configured.
 
 ---
 

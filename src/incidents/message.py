@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from src.incidents.models import EvidenceBundle, Source
 from src.incidents.verdict import Verdict
+from src.provenance import SRE_AGENT
 
 MAX_TITLE_CHARS = 250
 MAX_MESSAGE_CHARS = 1024
@@ -27,6 +28,8 @@ MAX_FALLBACK_FACTS = 4
 # A cut evidence line shorter than this is dropped instead.
 MIN_CLIPPED_LINE = 20
 URL_TITLE = "Gatus history"
+# The last line of every push, never cut: it says what sent it.
+SOURCE_LINE = f"— {SRE_AGENT} incident explainer"
 BULLET = "• "
 # Sources whose lines become fallback facts, in this order; the Gatus error line comes after them.
 FALLBACK_SOURCES = ("docker_events", "restarts", "proxmox_tasks", "deploys")
@@ -114,9 +117,11 @@ def _url(bundle: EvidenceBundle, gatus_public_url: str) -> tuple[str | None, str
 
 
 def _assemble(head: list[str], middle: list[str], tail: list[str]) -> str:
-    """Join the lines, dropping (or cutting) ``middle`` lines from the end until the text fits the limit."""
+    """Join the lines, dropping (or cutting) ``middle`` lines from the end until the text fits the limit. The
+    ``SOURCE_LINE`` always ends the message, whatever else has to be cut."""
+    limit = MAX_MESSAGE_CHARS - len(SOURCE_LINE) - 1
     fixed = "\n".join(head + tail)
-    room = MAX_MESSAGE_CHARS - len(fixed)
+    room = limit - len(fixed)
     kept: list[str] = []
     for line in middle:
         cost = len(line) + 1
@@ -127,7 +132,7 @@ def _assemble(head: list[str], middle: list[str], tail: list[str]) -> str:
         if room - 1 >= MIN_CLIPPED_LINE:
             kept.append(_clip(line, room - 1))
         break
-    return "\n".join(head + kept + tail)[:MAX_MESSAGE_CHARS]
+    return "\n".join(head + kept + tail)[:limit] + "\n" + SOURCE_LINE
 
 
 def compose(bundle: EvidenceBundle, verdict: Verdict, *, timezone: str, gatus_public_url: str) -> Push:
@@ -187,6 +192,7 @@ def compose_fallback(bundle: EvidenceBundle, reason: str, *, timezone: str, gatu
 __all__ = [
     "MAX_MESSAGE_CHARS",
     "MAX_TITLE_CHARS",
+    "SOURCE_LINE",
     "Push",
     "compose",
     "compose_fallback",

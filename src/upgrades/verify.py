@@ -15,6 +15,7 @@ from src.observability.metrics import UPGRADE_DEPLOYS_TOTAL
 from src.report.email import is_email_configured, send_report_email
 from src.upgrades import store
 from src.upgrades.config import AdvisedContainer, load_allowlist
+from src.upgrades.email import advisor_sent_by, footer_html
 from src.upgrades.http import ResponseTooLarge, bounded_request
 from src.upgrades.models import DeployOutcome, DeployRecord, VerdictRecord
 from src.upgrades.registry import DIGEST_RE
@@ -165,15 +166,17 @@ async def _send_failure_email(  # noqa: PLR0913
         label = "Upgrade FAILED" if outcome == "failed" else "Upgrade digest mismatch"
         subject = f"{label}: {name} on {host}"
         action = await _latest_backup(pbs_guest)
+    footer = advisor_sent_by()
     text = (
         f"{subject}\n\nContainer: {name}\nHost: {host}\nCandidate version: {version or 'unknown'}\n"
-        f"Outcome: {outcome}\nDetail: {detail}\n\nRecommended action: {action}.\n"
+        f"Outcome: {outcome}\nDetail: {detail}\n\nRecommended action: {action}.\n\n--\n{footer}\n"
     )
     e = html.escape
     body = (
         f"<h2>{e(subject)}</h2><ul><li>Container: {e(name)}</li><li>Host: {e(host)}</li>"
         f"<li>Candidate version: {e(version or 'unknown')}</li><li>Outcome: {e(outcome)}</li>"
         f"<li>Detail: {e(detail)}</li></ul><p>Recommended action: {e(action)}.</p>"
+        f"{footer_html(footer)}"
     )
     if not is_email_configured():
         logger.error("Email not configured; NOT sent. %s", text.replace("\n", " | "))

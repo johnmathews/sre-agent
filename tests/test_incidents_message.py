@@ -7,6 +7,7 @@ import pytest
 from src.incidents.message import (
     MAX_MESSAGE_CHARS,
     MAX_TITLE_CHARS,
+    SOURCE_LINE,
     Push,
     compose,
     compose_fallback,
@@ -37,6 +38,7 @@ def test_compose_normal_push() -> None:
         "• 11:09:30 start",
     ]
     assert lines[7] == "Missing: deploys (Loki timed out after 10 s)"
+    assert lines[8] == "— SRE agent incident explainer"
     assert push.url == "https://status.example.com/endpoints/apps_wiki"
     assert push.url_title == "Gatus history"
 
@@ -113,7 +115,8 @@ def test_huge_bundle_and_verdict_fit_and_keep_first_lines() -> None:
     assert lines[1] == "Cause: " + "c" * 200
     assert lines[2] == "How it came back: " + "h" * 200
     assert lines[3] == "Confidence: high"
-    assert lines[-1].startswith("Missing: src0 (")
+    assert lines[-2].startswith("Missing: src0 (")
+    assert lines[-1] == SOURCE_LINE
 
 
 def test_evidence_is_dropped_before_anything_else() -> None:
@@ -124,7 +127,17 @@ def test_evidence_is_dropped_before_anything_else() -> None:
     bullets = [line for line in _lines(push) if line.startswith("•")]
     assert bullets[:2] == ["• " + "e" * 120] * 2
     assert bullets[-1].endswith("…") and len(bullets[-1]) < 122  # the last one is cut to fit
-    assert _lines(push)[-1].startswith("Missing: ")
+    assert _lines(push)[-2].startswith("Missing: ")
+
+
+def test_source_line_survives_a_head_longer_than_the_limit() -> None:
+    sources = [Source(name=f"s{i}", status="unavailable", detail="d" * 40) for i in range(200)]
+    verdict = make_verdict(cause="c" * 900, how="h" * 900)
+    push = compose(make_bundle(sources=sources), verdict, timezone=AMS, gatus_public_url=PUBLIC)
+    assert len(push.message) <= MAX_MESSAGE_CHARS
+    assert push.message.endswith("\n" + SOURCE_LINE)
+    fallback = compose_fallback(make_bundle(sources=sources), "r" * 900, timezone=AMS, gatus_public_url=PUBLIC)
+    assert fallback.message.endswith("\n" + SOURCE_LINE)
 
 
 def test_fallback_body_order() -> None:
@@ -155,6 +168,7 @@ def test_fallback_body_order() -> None:
         "• 11:05:00 wud updated wiki",
         "• error: connection refused",
         "Missing: logins (Loki down)",
+        SOURCE_LINE,
     ]
 
 

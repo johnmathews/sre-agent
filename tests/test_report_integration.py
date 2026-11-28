@@ -447,6 +447,19 @@ class TestSendReportEmail:
         mock_server.send_message.assert_called_once()
         sent_msg = mock_server.send_message.call_args[0][0]
         assert sent_msg.get_content_type() == "multipart/alternative"
+        assert sent_msg["From"] == "SRE agent <test@test.com>"
+        assert sent_msg["Subject"] == "[SRE] SRE agent — Weekly Reliability Report"
+
+    def test_subject_gets_the_sre_prefix_once(self, mock_settings: Any) -> None:
+        """Every SRE agent email's subject starts with [SRE], and an already-prefixed one is not doubled."""
+        with patch("src.report.email.smtplib.SMTP") as mock_smtp_cls:
+            mock_server = MagicMock()
+            mock_smtp_cls.return_value.__enter__ = MagicMock(return_value=mock_server)
+            mock_smtp_cls.return_value.__exit__ = MagicMock(return_value=False)
+            assert send_report_email("x", "<p>x</p>", "Upgrades this week: 1 to approve")
+            assert send_report_email("x", "<p>x</p>", "[SRE] Security fix: traefik")
+        subjects = [c[0][0]["Subject"] for c in mock_server.send_message.call_args_list]
+        assert subjects == ["[SRE] Upgrades this week: 1 to approve", "[SRE] Security fix: traefik"]
 
     def test_send_success_plain_only(self, mock_settings: Any) -> None:
         """Plain-text fallback when no HTML provided."""

@@ -561,3 +561,196 @@ def test_latest_verdicts_one_per_container_newest_first(conn: sqlite3.Connection
 
 def test_latest_verdicts_empty_store(conn: sqlite3.Connection) -> None:
     assert store.latest_verdicts(conn) == []
+
+
+def _save(
+    conn: sqlite3.Connection,
+    *,
+    container: str = "traefik",
+    running: str = "sha256:old",
+    candidate: str = "sha256:new",
+    verdict: str = "needs_you",
+    summary: str = "minor bump",
+    details: dict[str, object] | None = None,
+    now: datetime = T0,
+) -> int:
+    return store.save_verdict(
+        conn,
+        container=container,
+        running_digest=running,
+        candidate_digest=candidate,
+        running_version="v3.7.19",
+        candidate_version="v3.8.0",
+        verdict=verdict,  # type: ignore[arg-type]
+        summary=summary,
+        details=details if details is not None else {"verdict": verdict, "summary": summary},
+        now=now,
+    )
+
+
+def test_verdict_for_is_the_newest_row_of_the_exact_digest_pair(conn: sqlite3.Connection) -> None:
+    first = _save(conn)
+    newest = _save(conn, now=T0 + timedelta(days=1))
+    _save(conn, running="sha256:other")  # another running digest
+    _save(conn, candidate="sha256:newer")  # another candidate digest
+    _save(conn, container="loki")  # another container
+    found = store.verdict_for(conn, "traefik", "sha256:old", "sha256:new")
+    assert found is not None and found.id == newest != first
+    assert store.verdict_for(conn, "traefik", "sha256:old", "sha256:none") is None
+
+
+def test_verdict_for_an_unreadable_row_is_none(conn: sqlite3.Connection, caplog: pytest.LogCaptureFixture) -> None:
+    vid = _save(conn)
+    with conn:
+        conn.execute("UPDATE verdicts SET created_at = 'not a date' WHERE id = ?", (vid,))
+    with caplog.at_level(logging.ERROR):
+        assert store.verdict_for(conn, "traefik", "sha256:old", "sha256:new") is None
+    assert f"id={vid}" in caplog.text
+
+
+def test_clone_verdict_copies_the_review_into_a_new_unbatched_row(conn: sqlite3.Connection) -> None:
+    vid = _save(conn, details={"verdict": "needs_you", "summary": "minor bump", "links": ["https://x"]})
+    store.create_batch(conn, [vid], T0, timedelta(days=8))
+    clone = store.clone_verdict(conn, vid)
+    assert clone != vid
+    original, copy = store.get_verdict(conn, vid), store.get_verdict(conn, clone)
+    assert original is not None and copy is not None
+    assert original.batch_id is not None and copy.batch_id is None
+    assert copy.model_dump(exclude={"id", "batch_id"}) == original.model_dump(exclude={"id", "batch_id"})
+    assert copy.created_at == T0  # the review's own time, so its age still counts from the review
+    # the clone is now the newest verdict of the container: the older link is superseded by the newer email
+    latest = store.latest_verdict_for_container(conn, "traefik")
+    assert latest is not None and latest.id == clone
+    store.create_batch(conn, [clone], T0 + timedelta(days=5), timedelta(days=8))  # a clone can join a new batch
+
+
+def test_clone_verdict_unknown_id_raises(conn: sqlite3.Connection) -> None:
+    with pytest.raises(LookupError, match="no verdict with id 99"):
+        store.clone_verdict(conn, 99)
+
+
+def test_refresh_verdict_rewrites_the_review_in_place(conn: sqlite3.Connection) -> None:
+    vid = _save(conn)
+    bid, _ = store.create_batch(conn, [vid], T0, timedelta(days=8))
+    later = T0 + timedelta(days=7)
+    store.refresh_verdict(conn, vid, summary="still a minor bump", details={"verdict": "needs_you"}, now=later)
+    v = store.get_verdict(conn, vid)
+    assert v is not None
+    expected = ("still a minor bump", {"verdict": "needs_you"}, later, bid)
+    assert (v.summary, v.details, v.created_at, v.batch_id) == expected
+    assert conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0] == 1
+
+
+def test_refresh_verdict_unknown_id_raises(conn: sqlite3.Connection) -> None:
+    with pytest.raises(LookupError, match="no verdict with id 7"):
+        store.refresh_verdict(conn, 7, summary="s", details={}, now=T0)
+
+
+def test_a_batch_made_with_the_advisor_ttl_expires_eight_days_later(conn: sqlite3.Connection) -> None:
+    bid, token = store.create_batch(conn, [_save(conn)], T0, timedelta(hours=192))
+    batch = store.get_batch(conn, bid)
+    assert batch is not None and batch.expires_at == T0 + timedelta(days=8)
+    assert store.check_batch(conn, bid, token, T0 + timedelta(days=7, hours=23)) == "ok"
+    assert store.check_batch(conn, bid, token, T0 + timedelta(days=8)) == "expired"
+
+
+# ---------------------------------------------------------------------------
+# What has been emailed (W3)
+# ---------------------------------------------------------------------------
+
+_OLD_VERDICTS_SQL = (
+    "CREATE TABLE verdicts (id INTEGER PRIMARY KEY AUTOINCREMENT, container TEXT NOT NULL,"
+    " running_digest TEXT NOT NULL, candidate_digest TEXT NOT NULL, running_version TEXT, candidate_version TEXT,"
+    " verdict TEXT NOT NULL CHECK (verdict IN ('upgrade','hold','needs_you')), summary TEXT NOT NULL,"
+    " details TEXT NOT NULL, created_at TEXT NOT NULL, batch_id TEXT);"
+    "INSERT INTO verdicts (container, running_digest, candidate_digest, running_version, candidate_version, verdict,"
+    " summary, details, created_at, batch_id) VALUES ('traefik', 'sha256:old', 'sha256:new', 'v3.7.19', 'v3.8.0',"
+    " 'needs_you', 's', '{}', '2026-10-26T06:00:00.000000+00:00', 'b1');"
+    "INSERT INTO verdicts (container, running_digest, candidate_digest, running_version, candidate_version, verdict,"
+    " summary, details, created_at, batch_id) VALUES ('loki', 'sha256:old', 'sha256:new', NULL, NULL,"
+    " 'hold', 'too new', '{}', '2026-10-26T06:00:00.000000+00:00', NULL);"
+    "CREATE TABLE batches (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_at TEXT NOT NULL,"
+    " expires_at TEXT NOT NULL, used_at TEXT);"
+    "INSERT INTO batches VALUES ('b1', 'h', '2026-10-26T06:00:01.000000+00:00', '2026-10-28T06:00:01.000000+00:00',"
+    " NULL);"
+)
+
+
+def test_connect_adds_notified_at_to_an_existing_store(tmp_path: Path) -> None:
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.executescript(_OLD_VERDICTS_SQL)
+    old.commit()
+    old.close()
+    for _ in range(2):  # idempotent: the second connect finds the column already there
+        conn = store.connect(path)
+        v = store.get_verdict(conn, 1)
+        assert v is not None and v.batch_id == "b1" and v.created_at == T0
+        # Before this column every batch was made for an email, so a batched verdict was emailed when its batch was
+        # made: the backfill keeps the first run after the upgrade from re-sending it as "urgent".
+        assert v.notified_at == T0 + timedelta(seconds=1)
+        held = store.get_verdict(conn, 2)
+        assert held is not None and held.notified_at is None
+        conn.close()
+    conn = store.connect(path)
+    assert store.was_notified(conn, "traefik", "sha256:new")
+    assert not store.was_notified(conn, "loki", "sha256:new")
+    conn.close()
+
+
+def test_a_read_only_reader_of_a_store_without_notified_at_still_reads_verdicts(tmp_path: Path) -> None:
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.executescript(_OLD_VERDICTS_SQL)
+    old.commit()
+    old.close()
+    conn = store.connect_readonly(path)  # the upgrade_status tool: no migration runs
+    try:
+        verdicts = store.latest_verdicts(conn)
+    finally:
+        conn.close()
+    assert {v.container for v in verdicts} == {"traefik", "loki"}
+    assert all(v.notified_at is None for v in verdicts)
+
+
+def test_mark_notified_and_was_notified_go_by_container_and_candidate(conn: sqlite3.Connection) -> None:
+    vid = _save(conn)
+    _save(conn, container="loki")
+    assert not store.was_notified(conn, "traefik", "sha256:new")
+    store.mark_notified(conn, [vid], T0 + timedelta(hours=1))
+    v = store.get_verdict(conn, vid)
+    assert v is not None and v.notified_at == T0 + timedelta(hours=1)
+    assert store.was_notified(conn, "traefik", "sha256:new")
+    assert not store.was_notified(conn, "traefik", "sha256:newer")
+    assert not store.was_notified(conn, "loki", "sha256:new")
+    clone = store.clone_verdict(conn, vid)
+    copy = store.get_verdict(conn, clone)
+    assert copy is not None and copy.notified_at is None  # a clone has not been emailed yet
+    assert store.was_notified(conn, "traefik", "sha256:new")  # but its candidate has
+    store.mark_notified(conn, [], T0)  # nothing to mark is fine
+
+
+def test_declined_is_a_rejection_of_any_verdict_for_that_candidate(conn: sqlite3.Connection) -> None:
+    first = _save(conn)
+    clone = store.clone_verdict(conn, first)
+    other = _save(conn, container="loki")
+    assert not store.declined(conn, "traefik", "sha256:new")
+    store.record_decision(conn, other, True, T0)  # noqa: FBT003 - approved, not declined
+    assert not store.declined(conn, "loki", "sha256:new")
+    store.record_decision(conn, clone, False, T0)  # noqa: FBT003
+    assert store.declined(conn, "traefik", "sha256:new")
+    assert not store.declined(conn, "traefik", "sha256:newer")
+
+
+def test_email_state_records_the_last_email_and_an_overdue_digest(conn: sqlite3.Connection) -> None:
+    assert store.last_email_sent(conn) is None
+    assert store.digest_overdue_since(conn) is None
+    store.set_digest_overdue(conn, T0)
+    store.set_digest_overdue(conn, T0 + timedelta(days=1))  # the first failure is kept
+    assert store.digest_overdue_since(conn) == T0
+    store.record_email_sent(conn, T0 + timedelta(days=1), digest=False)
+    assert store.last_email_sent(conn) == T0 + timedelta(days=1)
+    assert store.digest_overdue_since(conn) == T0  # an urgent email does not settle a missed digest
+    store.record_email_sent(conn, T0 + timedelta(days=2), digest=True)
+    assert store.last_email_sent(conn) == T0 + timedelta(days=2)
+    assert store.digest_overdue_since(conn) is None

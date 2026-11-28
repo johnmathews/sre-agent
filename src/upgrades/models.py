@@ -28,6 +28,8 @@ class VerdictRecord(BaseModel):
     details: dict[str, object]
     created_at: datetime
     batch_id: str | None
+    # When an advisor email carrying this verdict was sent (None: not yet, or the send failed).
+    notified_at: datetime | None = None
 
 
 class DeployRecord(BaseModel):

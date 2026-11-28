@@ -6,11 +6,12 @@ registry sits in fenced "untrusted" blocks, and code (not the model) enforces th
 
 import json
 import logging
+import re
 import secrets
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from pydantic import AwareDatetime, BaseModel, ValidationError
+from pydantic import AwareDatetime, BaseModel, ValidationError, field_validator
 
 from src.agent.llm import DEFAULT_RETRY_BUDGET_SECONDS, ask_text
 from src.upgrades.config import CONTEXT_ROOT, AdvisedContainer
@@ -27,6 +28,16 @@ MAX_ANSWER_CHARS = 20_000
 AGE_SLACK = timedelta(hours=1)
 RETRY_BUDGET_SECONDS = DEFAULT_RETRY_BUDGET_SECONDS
 MAJOR_RISK = "Major version change"
+# Summaries of a review that did not happen (the model call failed or its answer was unreadable). Such a verdict is
+# never reused: the next run asks the model again.
+FAILED_PREFIX = "review failed: "
+UNRELEASED = "unreleased build"
+UNPARSEABLE = "the model's answer could not be parsed; please review manually"
+# A published advisory id in a link or a change line marks a security fix even when the model did not say so.
+_ADVISORY_RE = re.compile(r"\bCVE-\d{4}-\d+|\bGHSA-", re.IGNORECASE)
+SECURITY_INSTRUCTION = (
+    '"security" is true only when this update fixes a published security vulnerability (CVE or GHSA) in this image.'
+)
 
 _SYSTEM_TEXT = (
     "You are an SRE assistant reviewing a pending container image update for a home server. "
@@ -56,6 +67,31 @@ class Review(BaseModel):
     relevant_changes: list[str] = []
     risks: list[str] = []
     links: list[str] = []
+    # Whether the update fixes a published vulnerability (the model's word; ``is_security`` adds a backstop). Reviews
+    # stored before the field existed have no key and read as False.
+    security: bool = False
+
+    @field_validator("security", mode="before")
+    @classmethod
+    def _only_a_json_boolean(cls, value: object) -> bool:
+        """Anything but a real boolean is False, so a malformed flag never fails the whole review."""
+        return value if isinstance(value, bool) else False
+
+
+def is_security(r: Review) -> bool:
+    """True when the review fixes a security issue: the model said so, or a link or a relevant change names a CVE or
+    GHSA advisory id."""
+    return r.security or any(_ADVISORY_RE.search(text) for text in [*r.links, *r.relevant_changes])
+
+
+def is_failure(r: Review) -> bool:
+    """True when the review did not happen (model call failed, or its answer was unreadable)."""
+    return r.verdict == "needs_you" and (r.summary.startswith(FAILED_PREFIX) or r.summary == UNPARSEABLE)
+
+
+def eligible_at(c: Candidate, min_age: timedelta) -> datetime:
+    """When the gate lets this candidate through on age: first sighting plus ``min_age``, less ``AGE_SLACK``."""
+    return c.first_seen_at + min_age - AGE_SLACK
 
 
 def gate(c: Candidate, now: datetime, min_age: timedelta) -> str | None:
@@ -63,8 +99,8 @@ def gate(c: Candidate, now: datetime, min_age: timedelta) -> str | None:
     ``AGE_SLACK``: the daily run that first saw a digest and the one three days later start seconds apart, and
     without slack the later one would land just short of ``min_age`` and hold the candidate another whole day."""
     if c.candidate_release is None:
-        return "unreleased build"
-    eligible = c.first_seen_at + min_age - AGE_SLACK
+        return UNRELEASED
+    eligible = eligible_at(c, min_age)
     if now < eligible:
         return f"too new: first seen {c.first_seen_at.isoformat()}, eligible {eligible.isoformat()}"
     return None
@@ -101,8 +137,10 @@ def _render(c: Candidate, context: list[tuple[str, str]], notes: list[Release], 
     parts.append(
         "Answer with ONE JSON object, no prose around it, of this shape: "
         '{"verdict": "upgrade"|"hold"|"needs_you", "summary": str, "relevant_changes": [str], '
-        '"risks": [str], "links": [https URLs]}. '
-        "Only mention changes relevant to this deployment's context."
+        '"risks": [str], "links": [https URLs], "security": true|false}. '
+        f"{SECURITY_INSTRUCTION} Only mention changes relevant to this deployment's context. "
+        "Write each risk and each relevant change as one short phrase of at most 12 words; the summary is one "
+        "sentence saying what to do and why."
     )
     return "\n\n".join(parts)
 
@@ -158,8 +196,8 @@ def _padded(version: tuple[int, ...]) -> tuple[int, ...]:
     return version + (0,) * (4 - len(version))
 
 
-def _needs_you(summary: str, **extra: list[str]) -> Review:
-    return Review(verdict="needs_you", summary=summary, **extra)
+def _needs_you(summary: str) -> Review:
+    return Review(verdict="needs_you", summary=summary)
 
 
 def _load_context(paths: list[str]) -> dict[str, str]:
@@ -214,7 +252,7 @@ async def review(c: Candidate) -> Review:
             parsed = parse_review(answer)
         except Exception as exc:
             logger.exception("upgrade review failed for %s", c.container.name)
-            result = _needs_you(f"review failed: {type(exc).__name__}; see logs")
+            result = _needs_you(f"{FAILED_PREFIX}{type(exc).__name__}; see logs")
         else:
             if parsed is None:
                 logger.error(
@@ -223,7 +261,7 @@ async def review(c: Candidate) -> Review:
                     len(answer),
                     answer.strip().startswith("```"),
                 )
-                result = _needs_you("the model's answer could not be parsed; please review manually")
+                result = _needs_you(UNPARSEABLE)
             else:
                 result = _finalize(parsed)
         if is_major(running.version, candidate.version):
@@ -231,4 +269,4 @@ async def review(c: Candidate) -> Review:
         return result
     except Exception as exc:
         logger.exception("unexpected error reviewing %s", c.container.name)
-        return _needs_you(f"review failed: {type(exc).__name__}; see logs")
+        return _needs_you(f"{FAILED_PREFIX}{type(exc).__name__}; see logs")

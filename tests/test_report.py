@@ -1,5 +1,6 @@
 """Unit tests for the report module — pure function tests, no I/O (except the respx-mocked SLI query test)."""
 
+import html
 import re
 from typing import Any
 
@@ -75,6 +76,13 @@ class TestFormatReportMarkdown:
         assert "## Tool Usage" in md
         assert "## Cost & Token Usage" in md
         assert "## Log Error Summary" in md
+
+    def test_both_parts_say_what_sent_the_report(self) -> None:
+        data = _complete_report_data()
+        line = "Sent by the SRE agent's weekly reliability report (sre-agent on the infra VM)."
+        assert format_report_markdown(data).rstrip().endswith(line)
+        assert html.escape(line) in format_report_html(data)
+        assert "SRE Assistant" not in format_report_html(data)
 
     def test_complete_report_includes_alert_details(self) -> None:
         data = _complete_report_data()

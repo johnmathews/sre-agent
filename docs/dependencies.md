@@ -34,7 +34,7 @@ Every package the code imports is declared, and the ones whose next major would 
 `uv lock --upgrade` then stays inside the majors this code is written for. Moving past a cap is a deliberate change
 with its own migration.
 
-The constraints are those in `pyproject.toml`. The locked versions are those in `uv.lock` on 2026-11-11.
+The constraints are those in `pyproject.toml`. The locked versions are those in `uv.lock` on 2026-11-28.
 
 | Package                                         | Constraint       | Locked   | Why the cap                                                                                           |
 | ----------------------------------------------- | ---------------- | -------- | ----------------------------------------------------------------------------------------------------- |
@@ -42,7 +42,7 @@ The constraints are those in `pyproject.toml`. The locked versions are those in 
 | `openai`                                        | `>=2.34,<3`      | 2.34.0   | 3.0 moves to httpx2; langchain-openai 1.x is built against the 2.x client                             |
 | `fastmcp`                                       | `>=3.4.10,<4`    | 3.4.11   | 4.0 moves to MCP SDK 2.0. Floor 3.4.10 carries the advisory fix                                       |
 | `mcp` (uv `constraint-dependencies`, not a direct dependency) | `>=1.30,<2` | 1.30.0 | fastmcp's MCP SDK. The floor is the first release free of its known advisories. fastmcp 3 already requires `<2`; the constraint keeps that if fastmcp is ever relaxed |
-| `claude-agent-sdk`                              | `>=0.1.51,<0.2`  | 0.1.51   | 0.x minor bumps break the API; 0.2 needs `src/agent/sdk_agent.py` and `mcp_tools.py` re-checked (sre-agent #36) |
+| `claude-agent-sdk`                              | `>=0.2.121,<0.3` | 0.2.189  | 0.x minor bumps break the API. Floor 0.2.121 fixes GHSA-h4mw-j7qp-8mwm (`resume` flag injection; this code passes no `resume`). Bundles Claude Code CLI 2.1.332 |
 | `starlette`                                     | `>=1.3.1,<2`     | 1.10.0   | The ASGI middleware and the manual `/mcp` lifespan entry in `src/api/main.py`. The floor is the first release free of its known advisories |
 | `fastapi`                                       | `>=0.115,<1`     | 0.162.4  | A 1.0 is a new major. 0.162 already hid included routers from `app.routes`                           |
 | `pyjwt[crypto]`                                 | `>=2.15,<3`      | 2.15.1   | The Access JWT checks (`src/upgrades/access.py`, used by `/mcp` and approvals) must not change under a lock refresh. Floor 2.15 fixes the 2.12 advisories |
@@ -64,8 +64,10 @@ uv export --frozen --no-hashes --all-groups --no-emit-project | uvx pip-audit -r
 uv lock --upgrade --dry-run   # no capped package should move to a new major
 ```
 
-On 2026-11-11 the audit reports 6 advisories: 5 in `chromadb` with no fixed version, and 1 in `claude-agent-sdk`
-fixed only in 0.2 (above the cap).
+On 2026-11-28 the audit reports 5 advisories, all in `chromadb` (locked 1.5.0), and none has a fixed release: 1.5.9,
+the newest, is still in range. All of them are in Chroma's HTTP server (the collections API and
+`SimpleRBACAuthorizationProvider`). This code only opens the store in-process with `chromadb.PersistentClient`
+(`src/agent/retrieval/index.py`) and runs no Chroma server, so none is reachable. Upgrade once a fixed release ships.
 
 ### Development
 

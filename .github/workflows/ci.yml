@@ -132,7 +132,9 @@ jobs:
     name: web-test (typecheck + lint + Playwright)
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    # Pinned: Playwright 1.59 has no browser builds for ubuntu-latest's 26.04 image (2026-12).
+    # Move back to ubuntu-latest with the Playwright release that supports it.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web

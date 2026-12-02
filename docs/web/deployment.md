@@ -2,7 +2,23 @@
 
 The frontend runs as a multi-stage Docker image: a Node 22 builder stage
 compiles the Vue SPA, and an nginx 1.27 runtime stage serves the static
-bundle and reverse-proxies `/api/*` to the FastAPI backend.
+bundle and reverse-proxies the UI's API paths to the FastAPI backend.
+
+## Which paths nginx forwards
+
+nginx forwards `/api/<path>` to the backend as `/<path>` only for the paths the UI calls and the
+Upgrade Advisor's approval pages, whose emailed link points at the UI's host:
+
+- `/api/health`, `/api/ask/stream`
+- `/api/conversations` and `/api/conversations/<id>` (`/api/conversations/search` included)
+- `/api/upgrades/batches/<id>` and `/api/upgrades/batches/<id>/view`
+
+Every other path under `/api/` gets nginx's 404. The rest of the server (`/mcp`, `/ask`, `/report`,
+`/metrics`, `/incidents/*` and the OpenAPI docs) is for callers that reach the server directly, not
+through the UI's host. A new endpoint the UI calls goes into the regex `location` in
+`docker/nginx.conf.template` and into `UI_PATHS` in `tests/test_web_nginx.py`; that test fails when
+`web/src/api/` builds a path the list does not hold, and when a server route is neither listed nor
+refused.
 
 ## Image
 
@@ -27,7 +43,7 @@ Single environment variable:
 
 | Variable       | Default                   | Purpose                            |
 |----------------|---------------------------|------------------------------------|
-| `API_UPSTREAM` | `http://sre-agent:8000`     | Where nginx proxies `/api/*`       |
+| `API_UPSTREAM` | `http://sre-agent:8000`     | Where nginx proxies the UI's API paths |
 
 `API_UPSTREAM` is substituted into the nginx config at container start via
 nginx's built-in `envsubst` entrypoint.

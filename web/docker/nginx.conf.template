@@ -29,7 +29,20 @@ server {
         add_header Cache-Control "no-cache";
     }
 
-    # Proxy /api/* to the FastAPI backend, stripping the /api prefix.
+    # Everything under /api/ that the regex location below does not name. The
+    # browser UI needs only those paths, so the server's other endpoints (/mcp,
+    # /ask, /report, /metrics, /incidents/*, the OpenAPI docs) are never reachable
+    # through the UI's host: their callers go to the server directly.
+    location /api/ {
+        return 404;
+    }
+
+    # Proxy the UI's API paths to the FastAPI backend, stripping the /api prefix.
+    # The list is what web/src/api/ calls, plus the Upgrade Advisor's approval
+    # pages (the emailed link is https://<ui host>/api/upgrades/batches/<id>).
+    # tests/test_web_nginx.py pins it; a new UI endpoint is added here too. A regex
+    # location wins over the /api/ prefix above, and nginx matches the normalised
+    # path, so /api/health/../mcp is /api/mcp and gets the 404.
     #
     # We assign ${API_UPSTREAM} to a variable so nginx defers DNS resolution
     # to request time instead of startup. Without this, nginx would refuse to
@@ -38,7 +51,7 @@ server {
     #
     # 127.0.0.11 is Docker's embedded DNS resolver inside a user-defined
     # network. Override via a custom nginx config mount if running elsewhere.
-    location /api/ {
+    location ~ ^/api/(health|ask/stream|conversations(/[^/]+)?|upgrades/batches/[^/]+(/view)?)$ {
         resolver 127.0.0.11 ipv6=off valid=30s;
         set $api_upstream "${API_UPSTREAM}";
 

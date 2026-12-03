@@ -208,3 +208,26 @@ class TestAskAsTheDemo:
             )
         assert codes == [200, 200, 200, 429]
         assert spoofed.status_code == 429  # an unparseable header counts as no address
+
+
+class TestDemoErrorsSayNothing:
+    def test_ask_hides_the_exception(self, client: TestClient) -> None:
+        _start_demo(client)
+        boom = AsyncMock(side_effect=RuntimeError("token REAL-secret at http://prometheus.real"))
+        with patch("src.api.main.invoke_agent", boom):
+            resp = _ask(client)
+        assert resp.status_code == 500
+        assert "REAL-secret" not in resp.text
+        assert "prometheus.real" not in resp.text
+
+    def test_the_stream_hides_the_exception(self, client: TestClient) -> None:
+        async def boom(*_: Any, **__: Any) -> AsyncIterator[dict[str, str]]:
+            raise RuntimeError("token REAL-secret at http://prometheus.real")
+            yield {}
+
+        _start_demo(client)
+        with patch("src.api.main.stream_agent", boom):
+            resp = _ask(client, "/ask/stream")
+        assert '"error"' in resp.text
+        assert "REAL-secret" not in resp.text
+        assert "prometheus.real" not in resp.text

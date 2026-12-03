@@ -31,6 +31,7 @@ never fall back to production's key or model.
 - The demo keeps no history. Each question starts a new session id, and no conversation file is written.
 - A question past either cap answers 429 `demo_cap` before any model call. A missing demo agent answers 503
   `demo_unavailable`.
+- When a demo question fails, the visitor sees a fixed message. The exception is in the log only.
 
 ## How the demo stays on made-up data
 
@@ -38,9 +39,16 @@ The demo shares the process that holds the real backends' URLs and tokens, so `s
 from them in layers. Each layer fails closed, and `tests/test_demo_isolation.py` tests each one:
 
 1. **Its own agent.** The demo agent uses the demo key and model, `DEMO_MAX_TURNS`, and no documentation MCP. Its
-   CLI gets an empty config directory, so a spent or wrong key fails instead of finding production's login. Its
-   tool server offers only `DEMO_TOOLS`, and every handler on it runs inside the demo context, whatever context the
-   SDK calls it from. Production's OAuth refresh is skipped in demo requests.
+   claude CLI child gets:
+   - no built-in tool (`tools=[]`) and no settings sources;
+   - an empty home and working directory;
+   - an empty config directory, so a spent or wrong key fails instead of finding production's login;
+   - an environment with every inherited variable blanked except `PATH`, locale, `TZ`, `TMPDIR` and `TERM`. The
+     SDK starts the CLI with the server's whole environment and can only override variables, so each one is
+     overridden with an empty value, again on every call (`demo_cli_env`).
+
+   Its tool server offers only `DEMO_TOOLS`, and every handler on it runs inside the demo context, whatever context
+   the SDK calls it from. Production's OAuth refresh is skipped in demo requests.
 2. **Its own settings.** Inside the demo context, `get_settings()` returns `demo_view()`. That is built from an
    allowlist of fields (`DEMO_KEPT_FIELDS`), never by copying production's settings. Every backend URL becomes a
    path on the fixture server (`/prometheus`, `/grafana`, `/loki`, `/proxmox`, `/pbs`, `/truenas`), every token a
@@ -48,7 +56,8 @@ from them in layers. Each layer fails closed, and `tests/test_demo_isolation.py`
    stay cached underneath, and every tool reads `get_settings()` at call time: no tool keeps a client, header or
    setting from startup.
 3. **An outbound guard.** Inside the demo context, an `httpx` request (async or sync) to any host but the fixture
-   server raises `DemoEgressRefusedError` before it is sent, and logs an ERROR.
+   server raises `DemoEgressRefusedError` before it is sent, and logs an ERROR naming the host. The error
+   itself does not name it. The check sits on every hop, redirects included.
 4. **Tools by name.** Every tool in the registry is either in `DEMO_TOOLS` or in `DEMO_REFUSED` with a reason, and
    a test fails on any tool in neither. Each demo tool is run in the demo context against a mocked fixture
    server: it must reach that host and no other. Refused:

@@ -26,7 +26,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from src.agent.agent import build_agent, invoke_agent, stream_agent
-from src.agent.demo import build_demo_agent, install_egress_guard
+from src.agent.demo import DEMO_FAILURE_MESSAGE, build_demo_agent, install_egress_guard
 from src.agent.history import (
     ConversationMetadata,
     _validate_session_id_path_safe,
@@ -533,7 +533,8 @@ async def ask(request: AskRequest, visitor: CurrentVisitor, http_request: Reques
         REQUESTS_TOTAL.labels(endpoint="/ask", status="error").inc()
         REQUEST_DURATION.labels(endpoint="/ask").observe(time.monotonic() - start)
         logger.exception("Agent invocation failed")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        detail = DEMO_FAILURE_MESSAGE if isinstance(visitor, DemoVisitor) else str(exc)
+        raise HTTPException(status_code=500, detail=detail) from exc
     finally:
         REQUESTS_IN_PROGRESS.labels(endpoint="/ask").dec()
 
@@ -574,7 +575,8 @@ async def ask_stream(request: AskRequest, visitor: CurrentVisitor, http_request:
                         REQUESTS_TOTAL.labels(endpoint="/ask", status="error").inc()
         except Exception as exc:
             logger.exception("Streaming agent invocation failed")
-            yield f"data: {json.dumps({'type': 'error', 'content': str(exc)})}\n\n"
+            content = DEMO_FAILURE_MESSAGE if isinstance(visitor, DemoVisitor) else str(exc)
+            yield f"data: {json.dumps({'type': 'error', 'content': content})}\n\n"
             REQUESTS_TOTAL.labels(endpoint="/ask", status="error").inc()
         finally:
             duration = time.monotonic() - start

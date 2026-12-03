@@ -23,6 +23,7 @@ from claude_agent_sdk.types import (
 )
 
 from src.agent.agent_errors import classify_agent_failure
+from src.agent.demo import DEMO_FAILURE_MESSAGE, demo_cli_env
 from src.agent.history import (
     format_history_as_prompt,
     load_turns,
@@ -234,7 +235,10 @@ async def invoke_sdk_agent(
         disallowed_tools=options.disallowed_tools,
         permission_mode=options.permission_mode,
         max_turns=options.max_turns,
-        env=options.env,
+        env=demo_cli_env(options.env) if demo_request.get() else options.env,
+        tools=options.tools,
+        setting_sources=options.setting_sources,
+        cwd=options.cwd,
     )
 
     # Load conversation history and build prompt with context
@@ -388,7 +392,10 @@ async def stream_sdk_agent(
         disallowed_tools=options.disallowed_tools,
         permission_mode=options.permission_mode,
         max_turns=options.max_turns,
-        env=options.env,
+        env=demo_cli_env(options.env) if demo_request.get() else options.env,
+        tools=options.tools,
+        setting_sources=options.setting_sources,
+        cwd=options.cwd,
     )
 
     # Load history
@@ -437,6 +444,9 @@ async def stream_sdk_agent(
         record_sdk_llm_error()
         err = classify_agent_failure(exc)
         AGENT_ERRORS_TOTAL.labels(reason=err.reason.value).inc()
+        if demo_request.get():  # a demo visitor sees no exception text; the log has it
+            yield {"type": "error", "content": DEMO_FAILURE_MESSAGE, "reason": err.reason.value, "detail": ""}
+            return
         yield {
             "type": "error",
             "content": err.message,

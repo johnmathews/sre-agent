@@ -1,5 +1,6 @@
 """The public demo reads made-up data only (ADR-0008, ADR-0009): settings, outbound guard, tools and the demo agent."""
 
+import contextlib
 import os
 from pathlib import Path
 from typing import Any
@@ -219,3 +220,110 @@ class TestDemoAgent:
         assert build_demo_agent(demo_settings) is None
         if field != "demo_enabled":
             assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
+class TestDemoCliChild:
+    """What the claude CLI child of a demo question is actually started with (the SDK's own transport)."""
+
+    async def _spawn_args(self, demo_settings: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        import dataclasses
+        import sys
+
+        from claude_agent_sdk._internal.transport import subprocess_cli
+
+        from src.agent.sdk_agent import invoke_sdk_agent
+
+        monkeypatch.setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "REAL-grafana")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "REAL-anthropic")
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+        monkeypatch.setenv("SET_AFTER_STARTUP_TOKEN", "REAL-late")  # the child's env is cleaned per call
+
+        sent: list[Any] = []
+
+        async def capture(*, prompt: str, options: Any) -> Any:
+            sent.append(options)
+            return
+            yield  # an async generator that yields nothing
+
+        # No reply from the fake query, so the call fails; only the options it sent matter.
+        with demo_context(), patch("src.agent.sdk_agent.query", capture), contextlib.suppress(Exception):
+            await invoke_sdk_agent(agent.sdk_options, "Is the NAS healthy?", session_id="d1")
+        (options,) = sent
+        spawned: dict[str, Any] = {}
+
+        async def fake_open_process(cmd: list[str], **kwargs: Any) -> Any:
+            spawned.update(kwargs, cmd=cmd)
+            raise RuntimeError("not starting a CLI in a test")
+
+        transport = subprocess_cli.SubprocessCLITransport(
+            prompt="q", options=dataclasses.replace(options, cli_path=sys.executable)
+        )
+        with patch.object(subprocess_cli.anyio, "open_process", fake_open_process), contextlib.suppress(Exception):
+            await transport.connect()  # stops at the spawn: fake_open_process raises
+        assert spawned, "the transport never reached open_process"
+        return spawned
+
+    async def test_no_production_secret_reaches_the_cli(
+        self, demo_settings: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = (await self._spawn_args(demo_settings, monkeypatch))["env"]
+        leaked = {k: v for k, v in env.items() if "REAL-" in str(v)}
+        assert leaked == {}
+        assert env["ANTHROPIC_API_KEY"] == "sk-ant-demo-key"
+        for name in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GRAFANA_SERVICE_ACCOUNT_TOKEN"):
+            assert env[name] == ""
+
+    async def test_no_builtin_tools_no_settings_and_an_empty_home(
+        self, demo_settings: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spawned = await self._spawn_args(demo_settings, monkeypatch)
+        cmd: list[str] = spawned["cmd"]
+        assert cmd[cmd.index("--tools") + 1] == ""  # no built-in tool at all
+        assert "--setting-sources=" in cmd  # no user or project settings
+        allowed = cmd[cmd.index("--allowedTools") + 1].split(",")
+        assert allowed == ["mcp__sre__*"]
+        cwd = spawned["cwd"]
+        assert cwd and os.path.isdir(cwd) and os.listdir(cwd) == []
+        assert spawned["env"]["HOME"] == cwd
+
+
+class TestGuardDetails:
+    @respx.mock
+    async def test_a_redirect_to_another_host_is_refused(self, demo_settings: Any) -> None:
+        respx.get(f"{FIXTURE}/prometheus/moved").respond(302, headers={"Location": "http://prometheus.real:9090/x"})
+        real = respx.get("http://prometheus.real:9090/x").respond(200, json={})
+        with demo_context(), pytest.raises(DemoEgressRefusedError):
+            async with httpx.AsyncClient(follow_redirects=True) as client:
+                await client.get(f"{FIXTURE}/prometheus/moved")
+        assert not real.called
+
+    @respx.mock
+    def test_a_sync_redirect_to_another_host_is_refused(self, demo_settings: Any) -> None:
+        respx.get(f"{FIXTURE}/prometheus/moved").respond(302, headers={"Location": "http://prometheus.real:9090/x"})
+        real = respx.get("http://prometheus.real:9090/x").respond(200, json={})
+        with demo_context(), pytest.raises(DemoEgressRefusedError), httpx.Client(follow_redirects=True) as client:
+            client.get(f"{FIXTURE}/prometheus/moved")
+        assert not real.called
+
+    async def test_the_refusal_does_not_name_the_host(self, demo_settings: Any) -> None:
+        with demo_context(), pytest.raises(DemoEgressRefusedError) as refused:
+            async with httpx.AsyncClient() as client:
+                await client.get("http://prometheus.real:9090/")
+        assert "prometheus.real" not in str(refused.value)
+
+    async def test_an_sdk_failure_shows_the_demo_no_detail(self, demo_settings: Any) -> None:
+        from src.agent.sdk_agent import stream_sdk_agent
+
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+
+        async def failing(*, prompt: str, options: Any) -> Any:
+            raise RuntimeError("upstream said: token REAL-secret at http://prometheus.real")
+            yield
+
+        with demo_context(), patch("src.agent.sdk_agent.query", failing):
+            events = [e async for e in stream_sdk_agent(agent.sdk_options, "q", session_id="d1")]
+        errors = [e for e in events if e.get("type") == "error"]
+        assert errors
+        assert all("REAL-secret" not in str(e) and "prometheus.real" not in str(e) for e in errors)

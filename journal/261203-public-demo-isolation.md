@@ -40,6 +40,22 @@ made-up data, and the daily caps. The fixture homelab, the web UI and the infra 
 - **No history.** A demo question gets a fresh session id and writes nothing. Follow-up questions in the demo do not
   see earlier ones for now.
 
+## Gate round 1
+
+The coordinator's review asked for three changes:
+- **The CLI child's environment.** The SDK starts the claude CLI with the server's whole environment, overlaid by
+  `options.env`, and cannot drop a variable. I read `subprocess_cli.py` to confirm that. The demo's child now gets:
+  - every inherited variable blanked but a few harmless ones, again on every call;
+  - no built-in tools and no settings sources;
+  - an empty home and working directory.
+
+  The test builds the SDK's own transport from the options of a real demo call and captures what
+  `open_process` would be given. The per-call rebuild of the options also dropped fields it didn't copy; it now
+  keeps `tools`, `setting_sources` and `cwd`.
+- **Errors.** A demo visitor sees a fixed message when a question fails, never the exception text.
+- **Redirects.** The guard moved from `send` to `_send_single_request`, which every hop goes through, so a
+  redirect to another host is refused. Its error no longer names the refused host.
+
 ## Next
 
 - W12b: the fixture server and its made-up homelab.

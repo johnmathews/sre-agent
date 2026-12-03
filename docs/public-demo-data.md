@@ -3,7 +3,7 @@
 > Purpose
 >
 > Can a public demo account run the agent against the real homelab with its output redacted, or does it need
-> made-up data? This doc records the test that answers it (2026-12-03), what each tool family's output still
+> made-up data? This doc records the test that answers it (2026-12-03), what each tool group's output still
 > carries after redaction, and the options with what each one shows a visitor and what it costs. Section 5 records
 > the owner's choice.
 
@@ -28,14 +28,14 @@ Recommendation: option A, made-up data served by a fixture backend, for every to
    `for <name>` fields, and request paths.
 3. **Count what slips through.** Each redacted line was checked for the classes no rule targets: personal names,
    devices in the home, hardware serials, per-device traffic, media titles, chat and agent names, raw user agents.
-   Lines were also read by eye, family by family.
+   Lines were also read by eye, group by group.
 
 A runtime sample answers the question because the risk lives in the data, not the code: the tools pass upstream
 output through, so only real output shows what a visitor would see.
 
-## 3. Result by tool family
+## 3. Result by tool group
 
-| Family | What remains after the rules | Verdict |
+| Tool group | What remains after the rules | Verdict |
 | --- | --- | --- |
 | Prometheus, free PromQL | The router exporter's labels name household members' devices and home appliances; per-device Wi-Fi byte counters show who is home and when | Unsafe |
 | Container and upgrade status | Every host's containers, image versions, and which images are out of date. The verdict rests on the listing itself, which is the purpose of these tools, not on a count | Unsafe for strangers |
@@ -43,9 +43,9 @@ output through, so only real output shows what a visitor would see.
 | TrueNAS | Share names built from people's names, disk serial numbers | Unsafe |
 | Proxmox guest configs | VM configs carry the cloud-init login name and SSH public keys, whose comments name people's devices; every config also shows mounts and device passthrough | Unsafe |
 | Proxmox guest list, node status, tasks | Guest names, sizes, kernel versions, task history: the topology, nothing personal | Topology only |
-| Grafana alerts and rules | Alert text is generic, but alert labels repeat whatever the failing families carry | Inherits the above |
+| Grafana alerts and rules | Alert text is generic, but alert labels repeat whatever the failing groups carry | Inherits the above |
 | PBS | Backup groups, counts and times | Safe |
-| Runbook search | Text from `runbooks/`, already public in this repository. It still holds LAN addresses that `tests/test_no_lan_addresses.py` skips until a separate cleanup | Nothing beyond the public repo |
+| Runbook search | Text from `runbooks/`, already public in this repository. A cleanup of `runbooks/` is pending | Nothing beyond the public repo |
 | Documentation MCP | Not sampled. It indexes journals and notes from many repositories, and `reindex` writes | Off by design |
 | Conversations, memory | Other users' questions and answers | Off by design |
 

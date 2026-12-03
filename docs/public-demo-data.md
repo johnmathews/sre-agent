@@ -9,9 +9,9 @@
 
 ## 1. Answer
 
-Redaction by rule does not make the real output safe to show strangers. Four of the eight sampled tool families
-still carried personal or household data after the rules ran, and one more is unsafe by design (section 3).
-What survives is the kind of data a regex cannot recognise: people's names inside device and share labels,
+Redaction by rule does not make the real output safe to show strangers. Five of the nine sampled tool groups
+still carried personal or household data after the rules ran, and two more are off by design (section 3). What
+survives is the kind of data a regex cannot recognise: people's names inside device, share and SSH key labels,
 household activity carried by the numbers rather than the strings, and free text in logs.
 
 Recommendation: option A, made-up data served by a fixture backend, for every tool the demo account can call
@@ -38,13 +38,14 @@ output through, so only real output shows what a visitor would see.
 | Family | What remains after the rules | Verdict |
 | --- | --- | --- |
 | Prometheus, free PromQL | The router exporter's labels name household members' devices and home appliances; per-device Wi-Fi byte counters show who is home and when | Unsafe |
-| Container and upgrade status | Every host's containers, image versions, and which images are out of date | Unsafe for strangers |
+| Container and upgrade status | Every host's containers, image versions, and which images are out of date. The verdict rests on the listing itself, which is the purpose of these tools, not on a count | Unsafe for strangers |
 | Loki | Login account names in sshd, sudo, Navidrome and other services; media titles; chat-assistant group and channel names; raw request paths and user agents, which outside parties write | Unsafe |
 | TrueNAS | Share names built from people's names, disk serial numbers | Unsafe |
-| Proxmox | Guest names, sizes, kernel versions, device passthrough: the topology, nothing personal | Topology only |
+| Proxmox guest configs | VM configs carry the cloud-init login name and SSH public keys, whose comments name people's devices; every config also shows mounts and device passthrough | Unsafe |
+| Proxmox guest list, node status, tasks | Guest names, sizes, kernel versions, task history: the topology, nothing personal | Topology only |
 | Grafana alerts and rules | Alert text is generic, but alert labels repeat whatever the failing families carry | Inherits the above |
 | PBS | Backup groups, counts and times | Safe |
-| Runbook search | Text from `runbooks/`, already public in this repository | Safe |
+| Runbook search | Text from `runbooks/`, already public in this repository. It still holds LAN addresses that `tests/test_no_lan_addresses.py` skips until a separate cleanup | Nothing beyond the public repo |
 | Documentation MCP | Not sampled. It indexes journals and notes from many repositories, and `reindex` writes | Off by design |
 | Conversations, memory | Other users' questions and answers | Off by design |
 
@@ -55,7 +56,7 @@ rule, which cannot tell "for alice" from "for a day".
 
 | | A. Made-up data | B. Hybrid | C. Real, redacted | D. Replay |
 | --- | --- | --- | --- | --- |
-| A visitor sees | A coherent fictional homelab: guests, metrics, logs, alerts, a backup that failed | Real backups, guest list and host metrics; everything else made up | The real homelab with addresses masked | Curated past conversations, replayed |
+| A visitor sees | A coherent fictional homelab: guests, metrics, logs, alerts, a backup that failed | Real backups, guest list and host metrics; everything else, guest configs included, made up | The real homelab with addresses masked | Curated past conversations, replayed |
 | Still leaks | Nothing real | Topology, uptime and backup times; whatever a new exporter adds later | Names, presence, media and chat activity, versions (section 3) | Nothing, if the curation holds |
 | Prompt injection from tool output | None: the fixtures are written by the project | Low: no logs reach the model | High: logs carry text outsiders write | None |
 | Effort | L: a fixture backend behind the same HTTP clients, built out of the eval runner's mocked cases, timestamps moved to "now" | L, plus a review whenever a tool or exporter changes | M to build, unbounded to keep safe | S |
@@ -64,8 +65,9 @@ rule, which cannot tell "for alice" from "for a day".
 - **A** is the recommendation. The demo shows how the agent reasons and which tools it reaches for, and none of
   that depends on the data being real. The eval runner (`src/eval/runner.py`) already builds fake settings and
   mocked HTTP for 30 cases, so the fixture format exists.
-- **B** keeps the families that passed and replaces the rest. The real part is small (backups, guest list, host
-  CPU and memory), and every new tool or exporter needs its own review before the demo may call it.
+- **B** keeps the groups that passed and replaces the rest. The real part is small (backups, the Proxmox guest
+  list, host CPU and memory; guest configs stay made up), and every new tool or exporter needs its own review
+  before the demo may call it.
 - **C** is ruled out by section 3.
 - **D** is the cheapest and could ship first, but it does not show the agent working.
 

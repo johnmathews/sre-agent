@@ -9,8 +9,8 @@
 - The owner asked whether the demo could show the real homelab with its output redacted, or would need made-up
   data.
 - A sample of every read-only tool's live output, redacted by rule, still carried personal and household data in
-  four of eight families: names inside device and share labels, per-device traffic, login names, media titles, chat
-  names, hardware serials and out-of-date image lists. Logs also carry text that outsiders write, which reaches the
+  five of nine tool groups: names inside device, share and SSH key labels, per-device traffic, login names, media
+  titles, chat names, hardware serials and out-of-date image lists. Logs also carry text that outsiders write, which reaches the
   model as tool output. [public-demo-data.md](../public-demo-data.md) has the method, the results and the options.
 
 ## 2. Decision

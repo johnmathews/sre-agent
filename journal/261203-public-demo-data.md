@@ -1,7 +1,7 @@
 # 2026-12-03 — Public demo data: made-up, not redacted
 
-The web UI is getting accounts and a public demo account (home-server run `manual-20261202T200250Z`, lane sre, unit
-W10). The owner asked whether the demo could show the real homelab redacted, or would need made-up data.
+The web UI is getting accounts and a public demo account (the public-demos work, unit W10). The owner asked
+whether the demo could show the real homelab redacted, or would need made-up data.
 
 ## What was done
 
@@ -13,9 +13,10 @@ W10). The owner asked whether the demo could show the real homelab redacted, or 
 
 ## What it found
 
-- Rules remove what they target and miss what matters: names inside device and share labels, presence carried by
+- Rules remove what they target and miss what matters: names inside device, share and SSH key labels, presence carried by
   per-device traffic counters, login names, media titles, chat names, hardware serials, out-of-date image lists.
-- Only PBS, the Proxmox guest list and the (already public) runbooks came through clean.
+- Only PBS and the (already public) runbooks came through clean. The Proxmox guest list, node status and tasks
+  show topology only; the VM guest configs carry a login name and SSH public keys whose comments name devices.
 - The rules also broke ordinary prose ("for a day" read like a user name).
 
 ## Decision

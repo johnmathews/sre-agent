@@ -13,11 +13,11 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, field_validator
@@ -26,6 +26,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from src.agent.agent import build_agent, invoke_agent, stream_agent
+from src.agent.demo import DEMO_FAILURE_MESSAGE, build_demo_agent, install_egress_guard
 from src.agent.history import (
     ConversationMetadata,
     _validate_session_id_path_safe,
@@ -40,15 +41,16 @@ from src.agent.history import (
 )
 from src.agent.retrieval.index import index_state, keep_index_current
 from src.agent.tool_registry import enabled_count
-from src.api.auth import CurrentAccount, open_auth
+from src.api.auth import AuthErrorReason, CurrentAccount, CurrentVisitor, open_auth
 from src.api.auth import router as auth_router
+from src.api.demo import DemoVisitor, client_address, take_question
 from src.api.incidents import log_incident_explainer_status, missing_incident_settings, start_incident_recovery
 from src.api.incidents import router as incidents_router
 from src.api.mcp_access import McpAccessCheck, mcp_access_config
 from src.api.upgrades import router as upgrades_router
 from src.api.upgrades import warn_if_approval_unconfigured
 from src.auth.store import Account
-from src.config import get_settings
+from src.config import demo_context, get_settings
 from src.memory.store import log_memory_status
 from src.observability.logs import configure_app_logging
 from src.observability.metrics import (
@@ -270,6 +272,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if app.state.auth is not None:
             stack.callback(app.state.auth.conn.close)
         app.state.api_docs_enabled = settings.api_docs_enabled
+
+        # The public demo (docs/demo.md): anonymous, made-up data only. The guard is on whether or not the demo is.
+        install_egress_guard()
+        app.state.demo_enabled = settings.demo_enabled
+        app.state.demo_agent = build_demo_agent(settings)
         if settings.api_docs_enabled:
             logger.warning("API docs enabled at /docs, /redoc and /openapi.json (API_DOCS_ENABLED)")
 
@@ -452,11 +459,49 @@ def _refuse_another_accounts_session(session_id: str | None, account: Account) -
         raise HTTPException(status_code=404, detail="Conversation not found")
 
 
+def _demo_agent_for(http_request: Request) -> Any:
+    """The demo agent, once this question is counted: 503 without one (never production's), 429 past a cap.
+
+    Checked before any model call, so a spent cap costs nothing.
+    """
+    agent = getattr(app.state, "demo_agent", None)
+    if agent is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason": AuthErrorReason.DEMO_UNAVAILABLE, "message": "The demo is not available right now"},
+        )
+    settings = get_settings()
+    if not take_question(
+        app.state.auth.conn,
+        client_address(http_request),
+        now=datetime.now(UTC),
+        per_address=settings.demo_daily_per_address,
+        total=settings.demo_daily_total,
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail={"reason": AuthErrorReason.DEMO_CAP, "message": "The demo has answered all it can today"},
+        )
+    return agent
+
+
+def _route_question(
+    request: AskRequest, visitor: Account | DemoVisitor, http_request: Request
+) -> tuple[Any, str, contextlib.AbstractContextManager[None]]:
+    """(agent, session_id, context to run it in) for the visitor.
+
+    A demo visitor gets the demo agent in ``demo_context`` and a fresh session id: the demo keeps no history.
+    """
+    if isinstance(visitor, DemoVisitor):
+        return _demo_agent_for(http_request), uuid4().hex[:8], demo_context()
+    _refuse_another_accounts_session(request.session_id, visitor)
+    return app.state.agent, request.session_id or uuid4().hex[:8], owned_by(visitor.username)
+
+
 @app.post("/ask", response_model=AskResponse)
-async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:
+async def ask(request: AskRequest, visitor: CurrentVisitor, http_request: Request) -> AskResponse:
     """Send a question to the SRE assistant and get a response."""
-    _refuse_another_accounts_session(request.session_id, account)
-    session_id = request.session_id or uuid4().hex[:8]
+    agent, session_id, acting_as = _route_question(request, visitor, http_request)
     settings = get_settings()
     REQUESTS_IN_PROGRESS.labels(endpoint="/ask").inc()
     start = time.monotonic()
@@ -464,9 +509,9 @@ async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:
     from src.agent.tools.clock import request_user_timezone
 
     try:
-        with request_user_timezone(request.user_timezone), owned_by(account.username):
+        with request_user_timezone(request.user_timezone), acting_as:
             coro = invoke_agent(
-                app.state.agent,
+                agent,
                 request.question,
                 session_id=session_id,
             )
@@ -488,7 +533,8 @@ async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:
         REQUESTS_TOTAL.labels(endpoint="/ask", status="error").inc()
         REQUEST_DURATION.labels(endpoint="/ask").observe(time.monotonic() - start)
         logger.exception("Agent invocation failed")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        detail = DEMO_FAILURE_MESSAGE if isinstance(visitor, DemoVisitor) else str(exc)
+        raise HTTPException(status_code=500, detail=detail) from exc
     finally:
         REQUESTS_IN_PROGRESS.labels(endpoint="/ask").dec()
 
@@ -500,14 +546,13 @@ async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:
 
 
 @app.post("/ask/stream")
-async def ask_stream(request: AskRequest, account: CurrentAccount) -> StreamingResponse:
+async def ask_stream(request: AskRequest, visitor: CurrentVisitor, http_request: Request) -> StreamingResponse:
     """Stream agent progress as Server-Sent Events.
 
     Events are JSON objects with ``type`` (status/tool_start/tool_end/answer/error)
     and ``content`` fields, sent in SSE ``data:`` format.
     """
-    _refuse_another_accounts_session(request.session_id, account)
-    session_id = request.session_id or uuid4().hex[:8]
+    agent, session_id, acting_as = _route_question(request, visitor, http_request)
     REQUESTS_IN_PROGRESS.labels(endpoint="/ask").inc()
     start = time.monotonic()
 
@@ -515,9 +560,9 @@ async def ask_stream(request: AskRequest, account: CurrentAccount) -> StreamingR
 
     async def event_generator() -> AsyncIterator[str]:
         try:
-            with request_user_timezone(request.user_timezone), owned_by(account.username):
+            with request_user_timezone(request.user_timezone), acting_as:
                 raw_events = stream_agent(
-                    app.state.agent,
+                    agent,
                     request.question,
                     session_id=session_id,
                 )
@@ -530,7 +575,8 @@ async def ask_stream(request: AskRequest, account: CurrentAccount) -> StreamingR
                         REQUESTS_TOTAL.labels(endpoint="/ask", status="error").inc()
         except Exception as exc:
             logger.exception("Streaming agent invocation failed")
-            yield f"data: {json.dumps({'type': 'error', 'content': str(exc)})}\n\n"
+            content = DEMO_FAILURE_MESSAGE if isinstance(visitor, DemoVisitor) else str(exc)
+            yield f"data: {json.dumps({'type': 'error', 'content': content})}\n\n"
             REQUESTS_TOTAL.labels(endpoint="/ask", status="error").inc()
         finally:
             duration = time.monotonic() - start

@@ -159,7 +159,7 @@ class TestBuildSdkOptions:
         with patch("src.agent.sdk_agent.build_mcp_server") as mock_mcp:
             mock_mcp.return_value = MagicMock()
             build_sdk_options(exclude={"runbook_search"})
-        mock_mcp.assert_called_once_with(mock_settings, exclude={"runbook_search"})
+        mock_mcp.assert_called_once_with(mock_settings, exclude={"runbook_search"}, demo=False)
 
     def test_env_sets_stream_close_timeout(self) -> None:
         """CLAUDE_CODE_STREAM_CLOSE_TIMEOUT guards against CLI inactivity timer bug."""

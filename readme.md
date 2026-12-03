@@ -561,12 +561,14 @@ sre-agent/
 ├── pyrightconfig.json         # pyright settings
 ├── dashboards/
 │   └── sre-assistant-sli.json # Grafana dashboard for the app's SLIs
+├── demo/                      # the public demo's Prometheus and Loki config, local compose file
 ├── docs/
 │   ├── adr/                   # architecture decision records
 │   ├── archive/               # superseded design docs
 │   ├── web/                   # the web UI: architecture, API integration, deployment, development
 │   ├── architecture.md        # components, data flow, MCP, observability, deployment
 │   ├── auth.md                # web UI accounts, sessions, login lockout, account CLI
+│   ├── demo.md                # the public demo: made-up data, caps, how it stays isolated
 │   ├── code-flow.md           # request lifecycle, tool registration, metrics flow
 │   ├── conversation-history.md # conversation file format and resume
 │   ├── dependencies.md        # Python packages and external services
@@ -578,6 +580,7 @@ sre-agent/
 ├── journal/                   # dated development journal
 ├── runbooks/                  # operational runbooks, ingested into Chroma
 ├── scripts/
+│   ├── demo_check.py          # run every demo tool against a running fixture homelab
 │   ├── ingest_runbooks.py     # rebuild the Chroma store
 │   ├── install-hooks.sh       # git pre-commit and pre-push hooks
 │   ├── run_eval.py            # eval entry point
@@ -587,6 +590,7 @@ sre-agent/
 │   ├── agent/                 # tool registry, tools, SDK and LangGraph agents, retrieval, history
 │   ├── api/                   # FastAPI app, MCP server and access check, sign-in, upgrade and incident routes
 │   ├── auth/                  # web UI accounts: store, login and lockout, account CLI
+│   ├── demo_fixture/          # the public demo's made-up homelab: scenario, exporters, logs, fixture server
 │   ├── eval/                  # eval runner, judge and YAML cases
 │   ├── incidents/             # incident explainer
 │   ├── memory/                # SQLite memory store and its tools

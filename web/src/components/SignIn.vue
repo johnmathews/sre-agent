@@ -9,6 +9,12 @@ const password = ref('')
 const message = computed<string | null>(() => {
   if (auth.status === 'unavailable') return 'Sign-in is not set up on this server.'
   if (auth.status === 'unreachable') return "Couldn't reach the server. Check your connection, then retry."
+  const d = auth.demoRefusal
+  if (d) {
+    if (d.kind === 'full') return 'The demo is full for today. Try again tomorrow.'
+    if (d.kind === 'off') return 'The demo is not available on this server.'
+    return `The demo could not start: ${d.message}`
+  }
   const r = auth.refusal
   if (!r) return null
   switch (r.kind) {
@@ -97,6 +103,26 @@ async function submit() {
       >
         {{ auth.submitting ? 'Signing in…' : 'Sign in' }}
       </button>
+
+      <template v-if="auth.status === 'signed-out' && auth.demoAvailable">
+        <div class="my-4 flex items-center gap-3 text-sm text-gray-500 dark:text-gray-400" aria-hidden="true">
+          <hr class="flex-1 border-gray-200 dark:border-gray-700" />
+          or
+          <hr class="flex-1 border-gray-200 dark:border-gray-700" />
+        </div>
+        <button
+          type="button"
+          :disabled="auth.submitting"
+          aria-describedby="sign-in-demo-hint"
+          class="w-full cursor-pointer rounded-lg border border-gray-300 px-4 py-2 text-base text-gray-700 hover:bg-gray-100 disabled:cursor-not-allowed dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
+          @click="auth.startDemo()"
+        >
+          Try the demo
+        </button>
+        <p id="sign-in-demo-hint" class="mt-2 text-sm text-gray-600 dark:text-gray-400">
+          Ask about a made-up homelab. No account needed.
+        </p>
+      </template>
       <button
         v-else
         type="button"

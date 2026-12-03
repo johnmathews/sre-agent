@@ -36,11 +36,12 @@ def hdir(mock_settings: Any, tmp_path: Path) -> str:
 
 @pytest.fixture
 def client(hdir: str) -> Generator[TestClient]:  # noqa: ARG001 - seeds the history
-    from src.api.auth import require_account
+    from src.api.auth import require_account, require_visitor
     from src.api.main import app
 
     with patch("src.api.main.build_agent", return_value=MagicMock(name="agent")), TestClient(app) as tc:
         app.dependency_overrides[require_account] = lambda: Session.account
+        app.dependency_overrides[require_visitor] = lambda: Session.account
         Session.account = ALICE
         yield tc
 

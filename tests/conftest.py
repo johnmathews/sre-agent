@@ -58,15 +58,16 @@ TEST_ACCOUNT_USERNAME = "tester"
 def signed_in(request: pytest.FixtureRequest) -> Generator[None]:
     """Every API test runs as a signed-in account unless marked ``real_auth``.
 
-    Overrides ``require_account`` (src/api/auth.py) on the app, which skips the session and Origin checks; the
-    ``real_auth`` tests in ``tests/test_auth_api_integration.py`` cover those.
+    Overrides ``require_account`` and ``require_visitor`` (src/api/auth.py) on the app, which skips the session and
+    Origin checks; the ``real_auth`` tests in ``tests/test_auth_api_integration.py`` and
+    ``tests/test_demo_api_integration.py`` cover those.
     """
     if "real_auth" in request.keywords:
         yield
         return
     from datetime import UTC, datetime
 
-    from src.api.auth import require_account
+    from src.api.auth import require_account, require_visitor
     from src.api.main import app
     from src.auth.store import Account
 
@@ -74,8 +75,10 @@ def signed_in(request: pytest.FixtureRequest) -> Generator[None]:
         id=1, username=TEST_ACCOUNT_USERNAME, password_hash="", disabled=False, created_at=datetime.now(UTC)
     )
     app.dependency_overrides[require_account] = lambda: account
+    app.dependency_overrides[require_visitor] = lambda: account
     yield
     app.dependency_overrides.pop(require_account, None)
+    app.dependency_overrides.pop(require_visitor, None)
 
 
 @pytest.fixture
@@ -135,6 +138,14 @@ def mock_settings() -> Generator[Any]:
             "auth_cookie_secure": True,
             "auth_session_days": 30,
             "api_docs_enabled": False,
+            # Public demo (off; tests/test_demo_*.py turn it on)
+            "demo_enabled": False,
+            "demo_fixture_url": "",
+            "demo_anthropic_api_key": "",
+            "demo_model": "claude-sonnet-5-5",
+            "demo_max_turns": 8,
+            "demo_daily_per_address": 10,
+            "demo_daily_total": 100,
             # Agent memory store
             "memory_db_path": "",
             # Request timeout
@@ -224,7 +235,14 @@ def mock_settings() -> Generator[Any]:
         "src.digests.images.get_settings",
         "src.digests.job.get_settings",
     ]
+
+    def fake_get_settings() -> Any:
+        """The fake settings, or their demo view inside a demo request, as the real get_settings does."""
+        from src.config import demo_request, demo_view
+
+        return demo_view(fake_settings) if demo_request.get() else fake_settings
+
     with ExitStack() as stack:
         for site in patch_sites:
-            stack.enter_context(patch(site, return_value=fake_settings))
+            stack.enter_context(patch(site, new=fake_get_settings))
         yield fake_settings

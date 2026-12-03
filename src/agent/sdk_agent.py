@@ -23,6 +23,7 @@ from claude_agent_sdk.types import (
 )
 
 from src.agent.agent_errors import classify_agent_failure
+from src.agent.demo import DEMO_FAILURE_MESSAGE, DEMO_STATUS_MESSAGE, demo_cli_env
 from src.agent.history import (
     format_history_as_prompt,
     load_turns,
@@ -30,7 +31,7 @@ from src.agent.history import (
 )
 from src.agent.mcp_tools import build_mcp_server
 from src.agent.tool_registry import TOOL_SPECS, tool_label
-from src.config import Settings, get_settings
+from src.config import Settings, demo_request, get_settings
 from src.observability.metrics import AGENT_ERRORS_TOTAL
 from src.observability.sdk_metrics import extract_tool_names, record_sdk_llm_error, record_sdk_metrics
 
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 _PROMPT_PATH = Path(__file__).parent / "system_prompt.md"
 _SYSTEM_PROMPT_TEMPLATE = _PROMPT_PATH.read_text()
+_DEMO_PROMPT_TEMPLATE = (_PROMPT_PATH.parent / "demo_system_prompt.md").read_text()
 
 # Complete list of Claude Code built-in tools to block.
 # The SRE agent must only use our MCP tools — no file/shell/web access.
@@ -104,12 +106,22 @@ def _get_memory_context() -> str:
         return ""
 
 
+def _demo_safe(response_text: str, result_msg: ResultMessage | None) -> str:
+    """In a demo request, an SDK error result (spent or invalid key, rate limit, API error) becomes the fixed
+    message; the original goes to the log only. Otherwise ``response_text`` unchanged."""
+    if demo_request.get() and result_msg is not None and result_msg.is_error:
+        logger.error("Demo question ended in an SDK error result (%s): %s", result_msg.subtype, response_text[:500])
+        return DEMO_FAILURE_MESSAGE
+    return response_text
+
+
 def _build_system_prompt() -> str:
     """Build a fresh system prompt with current timestamps and SDK tool name prefixes."""
     from src.agent.tools.clock import render_prompt_time_fields
 
     fields = render_prompt_time_fields(get_settings())
-    prompt = _SYSTEM_PROMPT_TEMPLATE
+    # The public demo has its own prompt: the made-up homelab and the demo's tools only (src/demo_fixture).
+    prompt = _DEMO_PROMPT_TEMPLATE if demo_request.get() else _SYSTEM_PROMPT_TEMPLATE
     for key, value in fields.items():
         prompt = prompt.replace("{" + key + "}", value)
     # Add MCP tool name prefixes for the SDK path
@@ -123,22 +135,24 @@ def build_sdk_options(
     settings: Settings | None = None,
     model_override: str | None = None,
     exclude: Collection[str] = (),
+    demo: bool = False,
 ) -> ClaudeAgentOptions:
     """Build ClaudeAgentOptions for the SDK agent, its tool server minus the tools named in ``exclude``.
 
-    The system prompt is built fresh each call with current timestamps.
+    The system prompt is built fresh each call with current timestamps. ``demo`` builds the public demo's agent
+    (src/agent/demo.py, which also sets its key): demo tools only, ``DEMO_MAX_TURNS``, no documentation MCP.
     """
     if settings is None:
         settings = get_settings()
 
     model = model_override or settings.anthropic_model
     system_prompt = _build_system_prompt()
-    mcp_server = build_mcp_server(settings, exclude=exclude)
+    mcp_server = build_mcp_server(settings, exclude=exclude, demo=demo)
 
     mcp_servers: dict[str, McpServerConfig] = {"sre": mcp_server}
     allowed_tools = [f"{_MCP_PREFIX}*"]
 
-    if settings.documentation_mcp_url:
+    if settings.documentation_mcp_url and not demo:
         docs_server: McpHttpServerConfig = {
             "type": "http",
             "url": settings.documentation_mcp_url,
@@ -153,7 +167,7 @@ def build_sdk_options(
         allowed_tools=allowed_tools,
         disallowed_tools=_BLOCKED_BUILTINS,
         permission_mode="bypassPermissions",
-        max_turns=25,
+        max_turns=settings.demo_max_turns if demo else 25,
         # Strip ANTHROPIC_API_KEY from the CLI subprocess environment.
         # The app's Settings validator requires this env var, but the CLI
         # must NOT see it: the CLI treats ANTHROPIC_API_KEY as an X-Api-Key
@@ -213,7 +227,8 @@ async def invoke_sdk_agent(
     """
     from src.agent.oauth_refresh import ensure_valid_token
 
-    await ensure_valid_token()
+    if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
+        await ensure_valid_token()
     settings = get_settings()
 
     # Rebuild system prompt with fresh timestamps each call
@@ -225,7 +240,10 @@ async def invoke_sdk_agent(
         disallowed_tools=options.disallowed_tools,
         permission_mode=options.permission_mode,
         max_turns=options.max_turns,
-        env=options.env,
+        env=demo_cli_env(options.env) if demo_request.get() else options.env,
+        tools=options.tools,
+        setting_sources=options.setting_sources,
+        cwd=options.cwd,
     )
 
     # Load conversation history and build prompt with context
@@ -265,6 +283,7 @@ async def invoke_sdk_agent(
         response_text = last_text_block
     else:
         response_text = "No response generated."
+    response_text = _demo_safe(response_text, result_msg)
 
     # Record observability metrics
     record_sdk_metrics(all_messages, result_msg)
@@ -366,7 +385,8 @@ async def stream_sdk_agent(
     from src.agent.oauth_refresh import ensure_valid_token
 
     yield {"type": "status", "content": "Initializing..."}
-    await ensure_valid_token()
+    if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
+        await ensure_valid_token()
     settings = get_settings()
 
     # Rebuild system prompt with fresh timestamps
@@ -378,7 +398,10 @@ async def stream_sdk_agent(
         disallowed_tools=options.disallowed_tools,
         permission_mode=options.permission_mode,
         max_turns=options.max_turns,
-        env=options.env,
+        env=demo_cli_env(options.env) if demo_request.get() else options.env,
+        tools=options.tools,
+        setting_sources=options.setting_sources,
+        cwd=options.cwd,
     )
 
     # Load history
@@ -417,7 +440,9 @@ async def stream_sdk_agent(
                     elif isinstance(block, TextBlock) and block.text:
                         last_text_block = block.text
                         short_text = block.text[:120].split("\n")[0].strip()
-                        if short_text:
+                        if short_text and demo_request.get():  # the model's text may carry an API error
+                            yield {"type": "status", "content": DEMO_STATUS_MESSAGE}
+                        elif short_text:
                             yield {"type": "status", "content": short_text}
             elif isinstance(msg, ResultMessage):
                 result_msg = msg
@@ -427,6 +452,9 @@ async def stream_sdk_agent(
         record_sdk_llm_error()
         err = classify_agent_failure(exc)
         AGENT_ERRORS_TOTAL.labels(reason=err.reason.value).inc()
+        if demo_request.get():  # a demo visitor sees no exception text; the log has it
+            yield {"type": "error", "content": DEMO_FAILURE_MESSAGE, "reason": err.reason.value, "detail": ""}
+            return
         yield {
             "type": "error",
             "content": err.message,
@@ -447,6 +475,7 @@ async def stream_sdk_agent(
         response_text = last_text_block
     else:
         response_text = "No response generated."
+    response_text = _demo_safe(response_text, result_msg)
 
     # Record metrics
     record_sdk_metrics(all_messages, result_msg)

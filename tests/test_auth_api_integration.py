@@ -124,7 +124,7 @@ class TestLogin:
             assert attr in session
         assert "samesite=strict" in cookies["__Host-sre_device"]
         assert client.get("/conversations").status_code == 200
-        assert client.get("/auth/me").json() == {"username": "owner"}
+        assert client.get("/auth/me").json() == {"username": "owner", "demo": False}
 
     def test_wrong_password_is_401_invalid(self, client: TestClient) -> None:
         resp = _login(client, password="nope")
@@ -242,6 +242,8 @@ PUBLIC_ROUTES = {
     ("GET", "/health"),  # the UI's health badge and Gatus
     ("POST", "/auth/login"),
     ("POST", "/auth/logout"),
+    ("POST", "/auth/demo"),  # starts an anonymous demo session; Origin checked, 404 unless DEMO_ENABLED (docs/demo.md)
+    ("GET", "/auth/demo"),  # says whether the demo is on, for the sign-in screen; reads nothing else
     ("GET", "/upgrades/batches/{batch_id}"),  # Access JWT + approver list + single-use token (src/api/upgrades.py)
     ("POST", "/upgrades/batches/{batch_id}/view"),
     ("POST", "/upgrades/batches/{batch_id}"),
@@ -289,15 +291,17 @@ def _census(app: Any, require: Any) -> tuple[list[tuple[str, str]], set[tuple[st
 
 
 def _depends_on(dependant: Any, target: Any) -> bool:
-    return any(d.call is target or _depends_on(d, target) for d in dependant.dependencies)
+    """``target`` is one dependency or a tuple of them."""
+    targets = target if isinstance(target, tuple) else (target,)
+    return any(any(d.call is t for t in targets) or _depends_on(d, target) for d in dependant.dependencies)
 
 
 def test_every_route_needs_a_session_or_is_listed_public() -> None:
     """A census: a new route fails here until it requires a session or joins PUBLIC_ROUTES / OTHER_ROUTES."""
-    from src.api.auth import require_account
+    from src.api.auth import require_account, require_visitor
     from src.api.main import app
 
-    unguarded, seen = _census(app, require_account)
+    unguarded, seen = _census(app, (require_account, require_visitor))
     assert not unguarded, f"routes with no session check and no PUBLIC_ROUTES/OTHER_ROUTES entry: {unguarded}"
     listed = PUBLIC_ROUTES | OTHER_ROUTES
     assert seen >= listed, f"listed routes that no longer exist: {listed - seen}"

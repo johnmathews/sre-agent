@@ -2,6 +2,7 @@
 import { nextTick, onMounted, ref, watch } from 'vue'
 import { useChatStore } from '../stores/chat'
 import { useConversationsStore } from '../stores/conversations'
+import { useAuthStore } from '../stores/auth'
 import { useViewMode } from '../composables/useViewMode'
 import ChatMessage from './ChatMessage.vue'
 import ToolProgress from './ToolProgress.vue'
@@ -16,6 +17,7 @@ const emit = defineEmits<{
 
 const chat = useChatStore()
 const conversations = useConversationsStore()
+const auth = useAuthStore()
 const { viewMode, effectiveViewMode, set: setViewMode } = useViewMode()
 
 const input = ref('')
@@ -31,6 +33,14 @@ const exampleQuestions = [
   'When was VM 100 last backed up?',
   'Which services experienced crashes today?',
   'What disks are currently spun up?',
+]
+
+// The demo answers about the made-up homelab in src/demo_fixture/ (repo root); these match its incidents.
+const demoQuestions = [
+  'Why does immich-server keep restarting?',
+  "Did last night's backups succeed?",
+  'Which alerts are firing right now?',
+  'How full is the backup datastore?',
 ]
 
 onMounted(() => {
@@ -78,8 +88,8 @@ async function handleSubmit() {
   await nextTick()
   autoResize()
   await chat.sendMessage(q)
-  // Refresh conversation list after each turn (new convo appears, title updates)
-  void conversations.refresh()
+  // Refresh conversation list after each turn (new convo appears, title updates). The demo keeps none.
+  if (!auth.demo) void conversations.refresh()
 }
 
 function useExample(question: string) {
@@ -201,13 +211,37 @@ function handleKeydown(e: KeyboardEvent) {
       </div>
     </div>
 
+    <p
+      v-if="auth.demo"
+      class="border-b border-blue-200 bg-blue-50 px-4 py-2 text-sm text-blue-900 dark:border-blue-900 dark:bg-blue-950 dark:text-blue-100"
+    >
+      Demo: the answers come from a made-up homelab. Each question starts fresh, then the demo forgets it. Up to 10
+      questions a day.
+    </p>
+
     <!-- Scrollable message area -->
     <div
       ref="scrollContainer"
       class="chat-scroll-area flex-1 overflow-y-auto"
     >
       <div
-        v-if="!chat.hasMessages && !chat.isStreaming"
+        v-if="!chat.hasMessages && !chat.isStreaming && auth.demo"
+        class="mx-auto flex h-full max-w-2xl flex-col items-center justify-center gap-4 p-6 text-center"
+      >
+        <p class="text-base text-gray-600 dark:text-gray-400">Ask about the demo homelab. For example:</p>
+        <div class="flex flex-wrap justify-center gap-2">
+          <button
+            v-for="q in demoQuestions"
+            :key="q"
+            class="cursor-pointer rounded-full border border-gray-300 px-3 py-1.5 text-sm text-gray-700 transition-colors hover:border-blue-300 hover:bg-blue-50 dark:border-gray-600 dark:text-gray-200 dark:hover:border-blue-600 dark:hover:bg-blue-950"
+            @click="useExample(q)"
+          >
+            {{ q }}
+          </button>
+        </div>
+      </div>
+      <div
+        v-else-if="!chat.hasMessages && !chat.isStreaming"
         class="mx-auto flex h-full max-w-2xl flex-col items-center justify-center"
       >
         <h2 class="mb-3 text-2xl font-semibold text-gray-800 dark:text-gray-100">
@@ -290,7 +324,7 @@ function handleKeydown(e: KeyboardEvent) {
           autofocus
           rows="1"
           enterkeyhint="send"
-          placeholder="Ask about your infrastructure…"
+          :placeholder="auth.demo ? 'Ask about the demo homelab…' : 'Ask about your infrastructure…'"
           class="max-h-[50vh] min-h-10 flex-1 resize-y overflow-y-auto rounded-lg border border-gray-300 bg-white px-3 py-2 text-base text-gray-900 placeholder-gray-400 focus:border-blue-500 focus:outline-none disabled:opacity-50 md:min-h-24 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100 dark:placeholder-gray-500"
           :disabled="chat.isStreaming"
           @input="autoResize"

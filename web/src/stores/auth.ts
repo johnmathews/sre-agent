@@ -1,11 +1,15 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import {
+  demoRefusal as toDemoRefusal,
   errorReason,
+  getDemoAvailability,
   getMe,
   login as apiLogin,
   logout as apiLogout,
   loginRefusal,
+  startDemo as apiStartDemo,
+  type DemoRefusal,
   type LoginRefusal,
 } from '../api/auth'
 import { setSignedOutHandler } from '../api/client'
@@ -33,10 +37,25 @@ export const useAuthStore = defineStore('auth', () => {
   let shownFor: string | null = null
   const refusal = ref<LoginRefusal | null>(null)
   const submitting = ref(false)
+  // The public demo (repo root docs/demo.md): whether this server offers it, and whether this session is one.
+  const demo = ref(false)
+  const demoAvailable = ref(false)
+  const demoRefusal = ref<DemoRefusal | null>(null)
 
   function signedOut(): void {
     username.value = null
+    demo.value = false
     status.value = 'signed-out'
+    void checkDemo()
+  }
+
+  /** Ask whether the demo is on. A failure leaves it off: the owner's form still works. */
+  async function checkDemo(): Promise<void> {
+    try {
+      demoAvailable.value = (await getDemoAvailability()).available
+    } catch {
+      demoAvailable.value = false
+    }
   }
 
   async function check(): Promise<void> {
@@ -45,6 +64,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const me = await getMe()
       username.value = me.username
+      demo.value = me.demo === true
       shownFor = me.username
       status.value = 'signed-in'
     } catch (err) {
@@ -76,6 +96,21 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function startDemo(): Promise<void> {
+    submitting.value = true
+    refusal.value = null
+    demoRefusal.value = null
+    try {
+      await apiStartDemo()
+      // Always a fresh page: nothing of an account's data may stay in memory in a demo.
+      restart.now()
+    } catch (err) {
+      demoRefusal.value = toDemoRefusal(err)
+    } finally {
+      submitting.value = false
+    }
+  }
+
   const signOutFailed = ref(false)
 
   async function signOut(): Promise<void> {
@@ -92,5 +127,18 @@ export const useAuthStore = defineStore('auth', () => {
     restart.now() // drop this account's chat and list from memory
   }
 
-  return { status, username, refusal, submitting, signOutFailed, check, signIn, signOut }
+  return {
+    status,
+    username,
+    refusal,
+    submitting,
+    signOutFailed,
+    demo,
+    demoAvailable,
+    demoRefusal,
+    check,
+    signIn,
+    signOut,
+    startDemo,
+  }
 })

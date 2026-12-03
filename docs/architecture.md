@@ -944,6 +944,12 @@ answer 503. Writes must carry an `Origin` in `AUTH_PUBLIC_ORIGINS`. The FastAPI 
 404 unless `API_DOCS_ENABLED`. Details, the lockout trade-off and the account CLI:
 [auth.md](auth.md).
 
+The public demo (`DEMO_ENABLED`, `src/agent/demo.py`) lets anonymous visitors ask questions of a made-up
+homelab. `POST /auth/demo` starts a demo session that `/ask`, `/ask/stream` and `/auth/me` admit and every other
+route refuses (403). Its own agent, a demo view of the settings and an outbound guard keep it on the fixture
+server, with daily caps before any model call. The fixture server (`src/demo_fixture/`) answers from a made-up
+homelab, with its own Prometheus and Loki fed made-up data: [demo.md](demo.md).
+
 ## Configuration
 
 Settings are loaded from environment variables via `pydantic-settings`. The `Settings` class in `src/config.py` defines

@@ -88,6 +88,7 @@ _MAPPING: dict[str, tuple[str, str, str]] = {
     "ConversationTurn": ("src.agent.history", "Turn", "response"),
     "LoginRequest": ("src.api.auth", "LoginRequest", "request"),
     "AccountResponse": ("src.api.auth", "AccountResponse", "response"),
+    "DemoAvailability": ("src.api.auth", "DemoAvailability", "response"),
 }
 
 

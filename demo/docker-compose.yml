@@ -1,0 +1,84 @@
+# The public demo's fixture homelab, for local development (docs/demo.md, "Running it locally"). Production runs
+# the same three services on the infra VM in the same shape: one internal network, shared only with sre-agent, no
+# published ports, no route out.
+#
+#   docker compose -f demo/docker-compose.yml up -d --build --wait
+#   docker compose -f demo/docker-compose.yml run --rm check
+name: sre-demo
+
+x-limits: &limits
+  restart: unless-stopped
+  pids_limit: 128
+  networks: [demo]
+
+services:
+  fixture:
+    <<: *limits
+    build: ..
+    command: ["python", "-m", "src.demo_fixture"]
+    environment:
+      DEMO_PROMETHEUS_UPSTREAM: http://demo-prometheus:9090
+      DEMO_LOKI_UPSTREAM: http://demo-loki:3100
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz')"]
+      interval: 10s
+      retries: 6
+    mem_limit: 128m
+    cpus: 0.5
+
+  demo-prometheus:
+    <<: *limits
+    image: prom/prometheus:v3.0.1
+    depends_on:
+      fixture:
+        condition: service_healthy
+    # On first start, load the fixture's history (two days, a week for disks), then run Prometheus with query limits
+    # that fit its memory: at most 2M samples, 10 s and 4 queries at a time.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ ! -e /prometheus/.backfilled ]; then
+          wget -qO /prometheus/backfill.om http://fixture:8091/backfill &&
+          promtool tsdb create-blocks-from openmetrics /prometheus/backfill.om /prometheus &&
+          touch /prometheus/.backfilled
+          rm -f /prometheus/backfill.om
+        fi
+        exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus \
+          --storage.tsdb.retention.time=7d --query.max-samples=2000000 --query.timeout=10s \
+          --query.max-concurrency=4
+    healthcheck:  # ready once the backfill is loaded (about 30 s on first start)
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      start_period: 180s
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    mem_limit: 256m
+    cpus: 1.0
+
+  demo-loki:
+    <<: *limits
+    image: grafana/loki:3.3.1
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    mem_limit: 256m
+    cpus: 1.0
+
+  # Runs every demo tool against the stack from inside the network: scripts/demo_check.py.
+  check:
+    build: ..
+    profiles: [check]
+    command: ["python", "scripts/demo_check.py"]
+    environment:
+      DEMO_FIXTURE_URL: http://fixture:8090
+    networks: [demo]
+
+networks:
+  demo:
+    internal: true  # no route to the internet or to any other network
+
+volumes:
+  prometheus-data:
+  loki-data:

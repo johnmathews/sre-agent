@@ -19,8 +19,13 @@ read, rename, delete and continue every conversation. Details: [docs/conversatio
 - **Old conversations are nobody's until claimed.** Files from before accounts have no owner. The web UI shows them
   to no one until `python -m src.auth claim-conversations <username>` gives them to an account; an automatic claim
   would have to guess which account is the owner's.
-- **/mcp, the CLI and the eval runner pass no owner** and see every file. The MCP conversation tools are the
-  operator's, behind Cloudflare Access.
+- **No owner refuses; the operator's view is explicit.** Every reader takes a required `owner`: a username or
+  `ALL_OWNERS`. With no owner set, `save_turn` and `load_turns` refuse with an ERROR, so a future web path that
+  forgets `owned_by` fails closed. The MCP conversation tools and the CLI pass `ALL_OWNERS`; the tools are the
+  operator's, behind Cloudflare Access. (Gate round 1 found that "no owner" first meant "every file".)
+- **The checkpointer thread is per account.** LangGraph's in-memory checkpointer was keyed by session id alone, so an
+  id one account deleted and another reused would resume the first one's messages. `thread_key` adds the owner.
+- **Lookups match the id exactly.** `_find_existing_file` used `*_{id}.json`, which let `b` match `..._a_b.json`.
 - **The UI reloads** on sign-out and when a different account signs in, so the last account's chat and list cannot
   stay in memory.
 

@@ -20,13 +20,16 @@ Schema:
 
 Tool calls are NOT preserved in turns. The sidebar renders role/content only.
 
-Ownership (docs/auth.md, "Conversations"): the web UI's routes pass ``owner=<username>`` and see only that
-account's files; the agent code saves and loads without an owner argument and takes it from
-``conversation_owner``, which the routes set with ``owned_by``. With no owner (the /mcp tools, the CLI, the
-eval runner) every file is visible. A file without an owner is nobody's until ``assign_unowned`` claims it.
+Ownership (docs/conversation-history.md, "Ownership"): every reader takes an ``owner``, either a username
+(the web UI's routes: that account's files only) or ``ALL_OWNERS`` (the /mcp tools and the CLI: every file).
+The agent code saves and loads without an owner argument and takes it from ``conversation_owner``, which the
+routes set with ``owned_by``. With no owner set, ``save_turn`` and ``load_turns`` refuse (ERROR in the log),
+so a code path that forgets ``owned_by`` fails closed. A file without an owner is nobody's until
+``assign_unowned`` claims it.
 """
 
 import contextlib
+import enum
 import glob
 import json
 import logging
@@ -42,12 +45,23 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 logger = logging.getLogger(__name__)
 
-# The account the current request acts for; None outside the web UI's routes (see the module docstring).
-conversation_owner: ContextVar[str | None] = ContextVar("conversation_owner", default=None)
+
+class _Scope(enum.Enum):
+    ALL_OWNERS = "all owners"
+
+
+ALL_OWNERS = _Scope.ALL_OWNERS
+"""Every account's conversations: the operator's view (/mcp tools, CLI). Files saved in it record no owner."""
+
+OwnerScope = str | _Scope
+"""A username (that account's conversations only) or ``ALL_OWNERS``."""
+
+# Who the agent's history calls act for; set with ``owned_by``. None (unset) refuses (see the module docstring).
+conversation_owner: ContextVar[OwnerScope | None] = ContextVar("conversation_owner", default=None)
 
 
 @contextlib.contextmanager
-def owned_by(owner: str) -> Iterator[None]:
+def owned_by(owner: OwnerScope) -> Iterator[None]:
     """Make ``owner`` the owner for history saved and loaded in this context (the agent's calls)."""
     token = conversation_owner.set(owner)
     try:
@@ -56,12 +70,24 @@ def owned_by(owner: str) -> Iterator[None]:
         conversation_owner.reset(token)
 
 
-def _owned(data: dict[str, Any], owner: str | None) -> bool:
-    """True when ``owner`` is None (no filter) or the file names that owner (case ignored)."""
-    if owner is None:
+def _owned(data: dict[str, Any], owner: OwnerScope) -> bool:
+    """True for ``ALL_OWNERS``, or when the file names that owner (case ignored)."""
+    if owner is ALL_OWNERS:
         return True
     found = data.get("owner")
-    return isinstance(found, str) and found.casefold() == owner.casefold()
+    return isinstance(found, str) and isinstance(owner, str) and found.casefold() == owner.casefold()
+
+
+def thread_key(session_id: str) -> str:
+    """The agent's in-memory checkpointer thread for ``session_id`` as the current owner.
+
+    Per account, so an id that one account deleted and another reuses never resumes the first one's messages.
+    Usernames cannot contain ``/``, and with no owner set the key has an empty owner, which no account has.
+    """
+    owner = conversation_owner.get()
+    if owner is ALL_OWNERS:
+        return session_id
+    return f"{owner.casefold() if isinstance(owner, str) else ''}/{session_id}"
 
 
 # Maximum prior turns injected on resume (user+assistant pairs)
@@ -115,7 +141,11 @@ def _find_existing_file(history_dir: str, session_id: str) -> str | None:
     if not _validate_session_id_path_safe(session_id):
         logger.warning("Rejected unsafe session_id in history lookup: %r", session_id[:80])
         return None
-    matches = glob.glob(os.path.join(history_dir, f"*_{session_id}.json"))
+    # Names are YYYY-MM-DD_HHMMSS_<id>.json; match the id exactly, so "b" never finds "..._a_b.json".
+    exact = re.compile(r"\d{4}-\d{2}-\d{2}_\d{6}_" + re.escape(session_id) + r"\.json")
+    matches = [
+        m for m in glob.glob(os.path.join(history_dir, f"*_{session_id}.json")) if exact.fullmatch(os.path.basename(m))
+    ]
     return matches[0] if matches else None
 
 
@@ -178,7 +208,7 @@ def save_turn(
     provider: str,
     timestamp: str | None = None,
     user_timezone: str | None = None,
-    owner: str | None = None,
+    owner: OwnerScope | None = None,
 ) -> None:
     """Append a single turn to the conversation file. Never raises.
 
@@ -198,8 +228,13 @@ def save_turn(
             ``None`` skips the field, preserving backward compatibility with
             existing history files.
         owner: The account saving; defaults to ``conversation_owner``. A new file records it; a file owned by
-            another account (or by nobody) is left alone and the turn is dropped, with a WARNING.
+            another account (or by nobody) is left alone and the turn is dropped, with a WARNING. With
+            ``ALL_OWNERS`` a new file records no owner. With no owner at all nothing is saved (ERROR).
     """
+    acting = owner if owner is not None else conversation_owner.get()
+    if acting is None:
+        logger.error("Not saving a turn to session '%s': no owner set (run the agent inside owned_by)", session_id)
+        return
     try:
         _save_turn_inner(
             history_dir,
@@ -210,7 +245,7 @@ def save_turn(
             provider,
             timestamp,
             user_timezone,
-            owner if owner is not None else conversation_owner.get(),
+            acting,
         )
     except Exception:
         logger.exception("Failed to save turn for session '%s'", session_id)
@@ -225,7 +260,7 @@ def _save_turn_inner(
     provider: str,
     timestamp: str | None,
     user_timezone: str | None,
-    owner: str | None,
+    owner: OwnerScope,
 ) -> None:
     if not _validate_session_id_path_safe(session_id):
         logger.warning("Rejecting unsafe session_id: %r", session_id)
@@ -243,7 +278,9 @@ def _save_turn_inner(
         existing = _read_conversation_file(existing_path)
         if existing is None:
             # Corrupted file -- overwrite with a fresh payload
-            existing = {"turns": [], "created_at": ts, "owner": owner}
+            existing = {"turns": [], "created_at": ts}
+            if isinstance(owner, str):
+                existing["owner"] = owner
         elif not _owned(existing, owner):
             logger.warning("Not saving a turn to session '%s': it belongs to another account", session_id)
             return
@@ -277,7 +314,7 @@ def _save_turn_inner(
             "provider": provider,
             "turns": [new_turn],
         }
-        if owner is not None:
+        if isinstance(owner, str):
             payload["owner"] = owner
         datetime_prefix = datetime.now(UTC).strftime("%Y-%m-%d_%H%M%S")
         filepath = os.path.join(history_dir, f"{datetime_prefix}_{session_id}.json")
@@ -291,13 +328,20 @@ def _save_turn_inner(
 
 
 def load_turns(history_dir: str, session_id: str) -> list[Turn]:
-    """Load all turns for a session. Returns empty list if none or error."""
+    """Load all turns for a session as ``conversation_owner``. Empty if none, not that owner's, or on error.
+
+    With no owner set it returns nothing and logs an ERROR.
+    """
+    owner = conversation_owner.get()
+    if owner is None:
+        logger.error("Not loading session '%s': no owner set (run the agent inside owned_by)", session_id)
+        return []
     try:
         path = _find_existing_file(history_dir, session_id)
         if not path:
             return []
         data = _read_conversation_file(path)
-        if data is None or not _owned(data, conversation_owner.get()):
+        if data is None or not _owned(data, owner):
             return []
         turns: list[Turn] = data.get("turns", [])
         return turns
@@ -385,8 +429,8 @@ def format_history_as_prompt(turns: list[Turn], new_message: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def list_conversations(history_dir: str, owner: str | None = None) -> list[ConversationMetadata]:
-    """Return metadata for all conversations (only ``owner``'s when given), most-recently-updated first.
+def list_conversations(history_dir: str, *, owner: OwnerScope) -> list[ConversationMetadata]:
+    """Return metadata for ``owner``'s conversations (every one for ``ALL_OWNERS``), most-recently-updated first.
 
     Corrupted files and non-unified files are skipped. Never raises.
     """
@@ -397,7 +441,7 @@ def list_conversations(history_dir: str, owner: str | None = None) -> list[Conve
         return []
 
 
-def _list_conversations_inner(history_dir: str, owner: str | None) -> list[ConversationMetadata]:
+def _list_conversations_inner(history_dir: str, owner: OwnerScope) -> list[ConversationMetadata]:
     if not os.path.isdir(history_dir):
         return []
     results: list[ConversationMetadata] = []
@@ -436,9 +480,9 @@ class SearchResult(TypedDict):
 
 
 def search_conversations(
-    history_dir: str, query: str, max_results: int = 20, owner: str | None = None
+    history_dir: str, query: str, max_results: int = 20, *, owner: OwnerScope
 ) -> list[SearchResult]:
-    """Search all conversations (only ``owner``'s when given) for a query string (case-insensitive).
+    """Search ``owner``'s conversations (every one for ``ALL_OWNERS``) for a query string (case-insensitive).
 
     Searches both titles and turn content. Returns conversations with
     matching snippets, ordered by most-recently-updated first.
@@ -451,7 +495,7 @@ def search_conversations(
 
 
 def _search_conversations_inner(
-    history_dir: str, query: str, max_results: int, owner: str | None
+    history_dir: str, query: str, max_results: int, owner: OwnerScope
 ) -> list[SearchResult]:
     if not os.path.isdir(history_dir) or not query.strip():
         return []
@@ -504,8 +548,8 @@ def _search_conversations_inner(
     return results[:max_results]
 
 
-def get_conversation(history_dir: str, session_id: str, owner: str | None = None) -> dict[str, Any] | None:
-    """Return the full conversation payload, or None if not found (or not ``owner``'s when given)."""
+def get_conversation(history_dir: str, session_id: str, *, owner: OwnerScope) -> dict[str, Any] | None:
+    """Return the full conversation payload, or None if not found or not ``owner``'s."""
     if not _validate_session_id_path_safe(session_id):
         return None
     path = _find_existing_file(history_dir, session_id)
@@ -537,17 +581,16 @@ def assign_unowned(history_dir: str, owner: str) -> int:
     return changed
 
 
-def delete_conversation(history_dir: str, session_id: str, owner: str | None = None) -> bool:
-    """Delete the conversation file (only if ``owner``'s when given). Returns whether a file was removed."""
+def delete_conversation(history_dir: str, session_id: str, *, owner: OwnerScope) -> bool:
+    """Delete the conversation file if it is ``owner``'s. Returns whether a file was removed."""
     if not _validate_session_id_path_safe(session_id):
         return False
     path = _find_existing_file(history_dir, session_id)
     if not path:
         return False
-    if owner is not None:
-        data = _read_conversation_file(path)
-        if data is None or not _owned(data, owner):
-            return False
+    data = _read_conversation_file(path)
+    if (data is None and owner is not ALL_OWNERS) or (data is not None and not _owned(data, owner)):
+        return False
     try:
         os.unlink(path)
         return True
@@ -556,8 +599,8 @@ def delete_conversation(history_dir: str, session_id: str, owner: str | None = N
         return False
 
 
-def rename_conversation(history_dir: str, session_id: str, new_title: str, owner: str | None = None) -> bool:
-    """Update the title field. Returns whether the session existed (and was ``owner``'s when given)."""
+def rename_conversation(history_dir: str, session_id: str, new_title: str, *, owner: OwnerScope) -> bool:
+    """Update the title field. Returns whether the session existed and was ``owner``'s."""
     if not _validate_session_id_path_safe(session_id):
         return False
     path = _find_existing_file(history_dir, session_id)

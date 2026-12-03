@@ -17,6 +17,7 @@ from src.agent.agent import (
     _summarize_tool_input,
     build_agent,
 )
+from src.agent.history import ALL_OWNERS, delete_conversation, owned_by
 from src.agent.tool_registry import TOOL_SPECS, tool_label
 
 
@@ -291,16 +292,17 @@ class TestInvokeAgent:
             {"messages": [AIMessage(content="Recovered response.")]},
         ]
 
-        result = await _invoke_langgraph_agent(mock_agent, "hello?", session_id="broken-sess")
+        with owned_by("alice"):
+            result = await _invoke_langgraph_agent(mock_agent, "hello?", session_id="broken-sess")
 
         assert result == "Recovered response."
         assert mock_agent.ainvoke.call_count == 2
 
-        # Verify the retry used a different thread_id (config passed as kwarg)
+        # Verify the retry used a different thread_id (config passed as kwarg), still the account's
         first_thread = mock_agent.ainvoke.call_args_list[0].kwargs["config"]["configurable"]["thread_id"]
         second_thread = mock_agent.ainvoke.call_args_list[1].kwargs["config"]["configurable"]["thread_id"]
-        assert first_thread != second_thread
-        assert second_thread.startswith("broken-sess-")
+        assert first_thread == "alice/broken-sess"
+        assert second_thread.startswith("alice/broken-sess-")
 
     @pytest.mark.integration
     @pytest.mark.parametrize("session_id", ["a" * 64, "a1b2c3d4" + "-0f9e8d" * 8])
@@ -313,7 +315,8 @@ class TestInvokeAgent:
         mock_agent = AsyncMock()
         mock_agent.ainvoke.side_effect = [tool_call_error, {"messages": [AIMessage(content="ok")]}]
 
-        await _invoke_langgraph_agent(mock_agent, "hello?", session_id=session_id)
+        with owned_by(ALL_OWNERS):  # thread id = session id
+            await _invoke_langgraph_agent(mock_agent, "hello?", session_id=session_id)
 
         fresh = mock_agent.ainvoke.call_args_list[1].kwargs["config"]["configurable"]["thread_id"]
         assert fresh != session_id
@@ -812,3 +815,46 @@ class TestAnthropicContentFormatRegressions:
 
         answer = next(e for e in events if e["type"] == "answer")
         assert answer["content"] == "All systems operational."
+
+
+def _echo_graph() -> Any:
+    """A real LangGraph agent with an in-memory checkpointer that answers with every question it has seen."""
+    from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import START, MessagesState, StateGraph
+
+    def reply(state: MessagesState) -> dict[str, list[AIMessage]]:
+        seen = " | ".join(str(m.content) for m in state["messages"] if isinstance(m, HumanMessage))
+        return {"messages": [AIMessage(content=f"seen: {seen}")]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("reply", reply)
+    graph.add_edge(START, "reply")
+    return graph.compile(checkpointer=MemorySaver())
+
+
+class TestCheckpointerIsPerAccount:
+    @pytest.mark.integration
+    async def test_reusing_a_deleted_session_id_does_not_resume_another_accounts_messages(
+        self, mock_settings: Any, tmp_path: Any
+    ) -> None:
+        mock_settings.conversation_history_dir = str(tmp_path)
+        agent = _echo_graph()
+        with owned_by("alice"):
+            await _invoke_langgraph_agent(agent, "alice secret", session_id="reused1")
+            assert "alice secret" in await _invoke_langgraph_agent(agent, "again", session_id="reused1")
+        assert delete_conversation(str(tmp_path), "reused1", owner="alice")
+
+        with owned_by("bob"):
+            answer = await _invoke_langgraph_agent(agent, "bob question", session_id="reused1")
+        assert "alice secret" not in answer
+        assert "bob question" in answer
+
+    @pytest.mark.integration
+    async def test_the_stream_uses_the_accounts_thread(self, mock_settings: Any) -> None:
+        agent = _echo_graph()
+        with owned_by("alice"):
+            await _invoke_langgraph_agent(agent, "alice secret", session_id="s1")
+        with owned_by("bob"):
+            events = [e async for e in _stream_langgraph_agent(agent, "bob question", session_id="s1")]
+        assert not any("alice secret" in str(e.get("content", "")) for e in events)

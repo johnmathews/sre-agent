@@ -91,19 +91,19 @@ def test_unknown_account(db: str, capsys: pytest.CaptureFixture[str]) -> None:
 def test_claim_conversations_gives_unowned_ones_to_an_account(
     db: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from src.agent.history import get_conversation, save_turn
+    from src.agent.history import ALL_OWNERS, get_conversation, save_turn
 
     hdir = tmp_path / "conversations"
-    save_turn(str(hdir), "old1", "user", "q", "m", "anthropic")
+    save_turn(str(hdir), "old1", "user", "q", "m", "anthropic", owner=ALL_OWNERS)
     save_turn(str(hdir), "mine", "user", "q", "m", "anthropic", owner="friend")
     _run(db, "add", "Owner")
 
     assert _run(db, "claim-conversations", "owner", "--history-dir", str(hdir)) == 0
     assert "1 conversation(s) without an owner now belong to Owner" in capsys.readouterr().out
-    old = get_conversation(str(hdir), "old1")
+    old = get_conversation(str(hdir), "old1", owner=ALL_OWNERS)
     assert old is not None
     assert old["owner"] == "Owner"  # the account's own spelling
-    mine = get_conversation(str(hdir), "mine")
+    mine = get_conversation(str(hdir), "mine", owner=ALL_OWNERS)
     assert mine is not None
     assert mine["owner"] == "friend"
 

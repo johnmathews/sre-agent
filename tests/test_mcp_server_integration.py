@@ -287,8 +287,8 @@ class TestMcpConversationTools:
 
         mock_settings.conversation_history_dir = str(tmp_path)
 
-        save_turn(str(tmp_path), "abc12345", "user", "What alerts are firing?", "gpt-4o", "openai")
-        save_turn(str(tmp_path), "abc12345", "assistant", "No alerts firing.", "gpt-4o", "openai")
+        save_turn(str(tmp_path), "abc12345", "user", "What alerts are firing?", "gpt-4o", "openai", owner="alice")
+        save_turn(str(tmp_path), "abc12345", "assistant", "No alerts firing.", "gpt-4o", "openai", owner="alice")
 
         server = build_fastmcp_server(mock_settings)
         async with Client(server) as client:
@@ -299,6 +299,20 @@ class TestMcpConversationTools:
             get_result = await client.call_tool("sre_agent_get_conversation", {"session_id": "abc12345"})
             assert "What alerts are firing?" in str(get_result)
             assert "No alerts firing." in str(get_result)
+
+    @pytest.mark.integration
+    async def test_the_operators_tools_see_every_account(self, mock_settings: Any, tmp_path: Any) -> None:
+        """/mcp is the operator's view: every account's conversations, and those from before accounts."""
+        from src.agent.history import ALL_OWNERS, save_turn
+
+        mock_settings.conversation_history_dir = str(tmp_path)
+        for session, owner in (("alice001", "alice"), ("bob00001", "bob"), ("legacy01", ALL_OWNERS)):
+            save_turn(str(tmp_path), session, "user", f"question {session}", "gpt-4o", "openai", owner=owner)
+        async with Client(build_fastmcp_server(mock_settings)) as client:
+            listed = str(await client.call_tool("sre_agent_list_conversations", {}))
+            got = str(await client.call_tool("sre_agent_get_conversation", {"session_id": "bob00001"}))
+        assert all(s in listed for s in ("alice001", "bob00001", "legacy01"))
+        assert "question bob00001" in got
 
     @pytest.mark.integration
     async def test_get_conversation_not_found(self, mock_settings: Any, tmp_path: Any) -> None:
@@ -314,7 +328,7 @@ class TestMcpConversationTools:
         from src.agent.history import save_turn
 
         mock_settings.conversation_history_dir = str(tmp_path)
-        save_turn(str(tmp_path), "other123", "user", "A secret question", "gpt-4o", "openai")
+        save_turn(str(tmp_path), "other123", "user", "A secret question", "gpt-4o", "openai", owner="bob")
         async with Client(build_fastmcp_server(mock_settings)) as client:
             result = await client.call_tool("sre_agent_get_conversation", {"session_id": "*"}, raise_on_error=False)
         assert result.is_error
@@ -328,7 +342,7 @@ class TestMcpConversationTools:
 
         mock_settings.conversation_history_dir = str(tmp_path)
         for session in ("first111", "second22"):
-            save_turn(str(tmp_path), session, "user", f"question {session}", "gpt-4o", "openai")
+            save_turn(str(tmp_path), session, "user", f"question {session}", "gpt-4o", "openai", owner=session)
         async with Client(build_fastmcp_server(mock_settings)) as client:
             too_many = await client.call_tool("sre_agent_list_conversations", {"limit": 101}, raise_on_error=False)
             one = await client.call_tool("sre_agent_list_conversations", {"limit": 1})

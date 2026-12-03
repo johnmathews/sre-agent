@@ -11,7 +11,8 @@ each LLM provider path.
   `/app/conversations` inside Docker). Bind-mounted via `docker-compose.yml`
   so history survives container restarts.
 - **File naming** — `YYYY-MM-DD_HHMMSS_{session_id}.json`, one file per
-  session, datetime prefix from the conversation's `created_at`.
+  session, datetime prefix from the conversation's `created_at`. Lookups match
+  the id exactly, so `b` never finds `..._a_b.json`.
 - **Writes** — Atomic (temp-file + `os.replace`). Never raise — persistence
   failures are logged, never bubbled to the user.
 - **Per-turn append** — Each user message and assistant response is saved
@@ -115,11 +116,17 @@ Each conversation belongs to the web UI account that started it (`docs/auth.md`)
 - The routes run the agent inside `owned_by(username)` (`src/agent/history.py`). The agent code calls `save_turn` and
   `load_turns` without an owner and they take it from that context: a new file records it, `load_turns` returns
   nothing from another account's file, and `save_turn` will not append to one (WARNING in the log).
+- With no owner set, `save_turn` saves nothing and `load_turns` returns nothing, each with an ERROR in the log. A new
+  code path that runs the agent without `owned_by` fails closed instead of reading or writing someone else's file.
+- The LangGraph path's in-memory checkpointer keys its thread by owner and session id (`thread_key`), so an id one
+  account deleted and another reuses starts empty.
 - A file without `owner` (saved before accounts) is nobody's: the web UI shows it to no one and `/ask` will not continue
   it. `docker exec -it sre-agent python -m src.auth claim-conversations <username>` gives every such file to that
   account.
-- Without an owner, as on `/mcp`, in the CLI and in the eval runner, every file is visible. The MCP conversation tools
-  are for the operator (Cloudflare Access) and list every account's conversations.
+- Every reader (`list_conversations`, `search_conversations`, `get_conversation`, `delete_conversation`,
+  `rename_conversation`) takes a required `owner`: a username, or `ALL_OWNERS` for the operator's view. The MCP
+  conversation tools (behind Cloudflare Access) and the CLI (`make chat`) use `ALL_OWNERS` and see every account's
+  conversations; files the CLI saves record no owner. The eval runner does not touch the history.
 
 ## API Endpoints
 

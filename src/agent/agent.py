@@ -19,7 +19,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import MemorySaver
 
-from src.agent.history import load_turns_as_langchain_messages, save_turn
+from src.agent.history import load_turns_as_langchain_messages, save_turn, thread_key
 from src.agent.llm import create_llm
 from src.agent.tool_registry import enabled_specs, tool_label
 from src.config import get_settings
@@ -271,7 +271,7 @@ async def _invoke_langgraph_agent(
 
     metrics_cb = MetricsCallbackHandler()
     config: RunnableConfig = {
-        "configurable": {"thread_id": session_id},
+        "configurable": {"thread_id": thread_key(session_id)},
         "callbacks": [metrics_cb],
     }
 
@@ -305,7 +305,7 @@ async def _invoke_langgraph_agent(
             )
             fresh_cb = MetricsCallbackHandler()
             fresh_config: RunnableConfig = {
-                "configurable": {"thread_id": fresh_id},
+                "configurable": {"thread_id": thread_key(fresh_id)},
                 "callbacks": [fresh_cb],
             }
             result = await agent.ainvoke(
@@ -436,7 +436,7 @@ async def _stream_langgraph_agent(
 
     metrics_cb = MetricsCallbackHandler()
     config: RunnableConfig = {
-        "configurable": {"thread_id": session_id},
+        "configurable": {"thread_id": thread_key(session_id)},
         "callbacks": [metrics_cb],
     }
 
@@ -499,7 +499,7 @@ async def _stream_langgraph_agent(
             yield {"type": "status", "content": "Retrying with fresh session..."}
             fresh_cb = MetricsCallbackHandler()
             fresh_config: RunnableConfig = {
-                "configurable": {"thread_id": fresh_id},
+                "configurable": {"thread_id": thread_key(fresh_id)},
                 "callbacks": [fresh_cb],
             }
             result: dict[str, Any] = await agent.ainvoke(

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from src.agent.history import conversation_owner, get_conversation, save_turn
+from src.agent.history import ALL_OWNERS, conversation_owner, get_conversation, save_turn
 from src.auth.store import Account
 
 pytestmark = pytest.mark.integration
@@ -30,7 +30,7 @@ def hdir(mock_settings: Any, tmp_path: Path) -> str:
     for owner, sid, text in (("alice", "alice-1", "alice tank question"), ("bob", "bob-1", "bob tank question")):
         save_turn(str(tmp_path), sid, "user", text, "m", "anthropic", owner=owner)
         save_turn(str(tmp_path), sid, "assistant", "about 60%", "m", "anthropic", owner=owner)
-    save_turn(str(tmp_path), "legacy-1", "user", "tank before accounts", "m", "anthropic")
+    save_turn(str(tmp_path), "legacy-1", "user", "tank before accounts", "m", "anthropic", owner=ALL_OWNERS)
     return str(tmp_path)
 
 
@@ -63,7 +63,7 @@ class TestConversationRoutes:
         assert client.get("/conversations/alice-1").status_code == 404
         assert client.patch("/conversations/alice-1", json={"title": "bob's now"}).status_code == 404
         assert client.delete("/conversations/alice-1").status_code == 404
-        data = get_conversation(hdir, "alice-1")
+        data = get_conversation(hdir, "alice-1", owner=ALL_OWNERS)
         assert data is not None
         assert data["title"] != "bob's now"
 
@@ -76,7 +76,7 @@ class TestConversationRoutes:
         assert client.get("/conversations/alice-1").json()["turns"][0]["content"] == "alice tank question"
         assert client.patch("/conversations/alice-1", json={"title": "mine"}).json()["title"] == "mine"
         assert client.delete("/conversations/alice-1").status_code == 204
-        assert get_conversation(hdir, "alice-1") is None
+        assert get_conversation(hdir, "alice-1", owner=ALL_OWNERS) is None
 
 
 class TestAsk:

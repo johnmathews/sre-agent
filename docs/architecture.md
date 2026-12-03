@@ -947,7 +947,8 @@ answer 503. Writes must carry an `Origin` in `AUTH_PUBLIC_ORIGINS`. The FastAPI 
 The public demo (`DEMO_ENABLED`, `src/agent/demo.py`) lets anonymous visitors ask questions of a made-up
 homelab. `POST /auth/demo` starts a demo session that `/ask`, `/ask/stream` and `/auth/me` admit and every other
 route refuses (403). Its own agent, a demo view of the settings and an outbound guard keep it on the fixture
-server, with daily caps before any model call: [demo.md](demo.md).
+server, with daily caps before any model call. The fixture server (`src/demo_fixture/`) answers from a made-up
+homelab, with its own Prometheus and Loki fed made-up data: [demo.md](demo.md).
 
 ## Configuration
 

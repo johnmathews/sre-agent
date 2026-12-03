@@ -9,7 +9,7 @@ visitors start it without a login ([ADR-0009](adr/0009-the-public-demo-runs-in-t
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `DEMO_ENABLED` | `false` | Off: `POST /auth/demo` answers 404 and every demo session ends. |
-| `DEMO_FIXTURE_URL` | empty | The fixture server. It is the one host a demo request may reach. |
+| `DEMO_FIXTURE_URL` | empty | The fixture server (below). It is the one host a demo request may reach. |
 | `DEMO_ANTHROPIC_API_KEY` | empty | The demo's own key, with a spend limit set at Anthropic. |
 | `DEMO_MODEL` | `claude-sonnet-5-5` | The demo's model. |
 | `DEMO_MAX_TURNS` | `8` | Agent turns per question. |
@@ -39,7 +39,9 @@ never fall back to production's key or model.
 The demo shares the process that holds the real backends' URLs and tokens, so `src/agent/demo.py` keeps it away
 from them in layers. Each layer fails closed, and `tests/test_demo_isolation.py` tests each one:
 
-1. **Its own agent.** The demo agent uses the demo key and model, `DEMO_MAX_TURNS`, and no documentation MCP. Its
+1. **Its own agent.** The demo agent uses the demo key and model, `DEMO_MAX_TURNS`, no documentation MCP, and its
+   own system prompt (`src/agent/demo_system_prompt.md`), which describes only the made-up homelab and the demo's
+   tools. Its
    claude CLI child gets:
    - no built-in tool (`tools=[]`) and no settings sources;
    - an empty home and working directory;
@@ -66,7 +68,46 @@ from them in layers. Each layer fails closed, and `tests/test_demo_isolation.py`
    - the memory tools, which hold the owner's data;
    - the upgrade status tool, which is owner-only;
    - the conversation tools, which are MCP only;
-   - the TrueNAS tools until the fixture server serves https, because they send their key only over https.
+   - the TrueNAS tools, which send their key only over https; the fixture server is plain http inside the demo
+     network. `hdd_power_status` still works from Prometheus, and shows disks by device ID.
+
+## The fixture homelab
+
+The demo answers from a small invented homelab (`src/demo_fixture/`): one Proxmox node with seven running guests
+and one stopped, 18 containers, a NAS with two HDD pools, and a Proxmox Backup Server datastore.
+`scenario.py` defines it all. Every value there is a function of the clock, and every incident repeats on a fixed
+schedule, so stored history and live answers always agree:
+
+- `immich-server` runs out of memory every three hours: heap warnings, the OOM kill (exit code 137) and a restart,
+  with Gatus, the probe and the reverse proxy failing briefly each time;
+- the nightly backup of the `immich` container fails, so its last good backup is eight days old;
+- the backup datastore is 87% full;
+- the node exporter on `home-assistant` is down;
+- the `tank` disks spin down overnight, and the `backup` disks spin up only for the backup window;
+- two images have newer tags.
+
+Three services run it, on a network shared only with sre-agent:
+
+| Service | What it is |
+| --- | --- |
+| fixture | The sre-agent image running `python -m src.demo_fixture` (port 8090). It answers the Proxmox, PBS and Grafana APIs itself; it passes GET requests for a short list of read-only paths to the demo Prometheus and Loki; it serves the made-up metrics those scrape (`/metrics/<job>`); and it pushes the made-up logs to Loki every 15 seconds. It holds no secret and imports nothing from the server's own code. |
+| demo Prometheus | `prom/prometheus`, scraping only the fixture (`demo/prometheus.yml`, generated from `src/demo_fixture/targets.py`). On its first start it loads two days of history (a week for disk states) from the fixture's `/backfill` with `promtool`. Retention is 7 days. |
+| demo Loki | `grafana/loki`, single binary, 7 days of retention (`demo/loki.yml`). The fixture backfills six hours of logs when it starts. |
+
+`DEMO_FIXTURE_URL` points at the fixture service; the agent's settings in a demo request route every backend
+through it (`/prometheus`, `/loki`, `/proxmox`, `/pbs`, `/grafana`).
+
+## Running it locally
+
+```bash
+docker compose -f demo/docker-compose.yml up -d --build --wait
+DEMO_FIXTURE_URL=http://127.0.0.1:8090 PYTHONPATH=. uv run python scripts/demo_check.py
+```
+
+`scripts/demo_check.py` runs every demo tool as a demo request against the stack, with placeholder production
+settings and the outbound guard installed, and prints each answer. It exits non-zero when a tool raises, answers
+with an error, or has no case. `tests/test_demo_fixture.py` covers the scenario, exporters, logs, backfill and server
+without Docker, and runs the Proxmox, PBS and Grafana tools against the fixture app.
 
 ## Client addresses
 
@@ -83,6 +124,7 @@ accepted (401).
 
 ## Source
 
-`src/agent/demo.py` (tools, guard, demo agent), `src/config.py` (`demo_view`, `demo_context`), `src/api/demo.py`
-(sessions, caps, client address), `src/api/auth.py` (`POST /auth/demo`, `require_visitor`), `src/api/main.py`
-(`/ask` and `/ask/stream`).
+`src/agent/demo.py` (tools, guard, demo agent), `src/agent/demo_system_prompt.md`, `src/config.py` (`demo_view`,
+`demo_context`), `src/api/demo.py` (sessions, caps, client address), `src/api/auth.py` (`POST /auth/demo`,
+`require_visitor`), `src/api/main.py` (`/ask` and `/ask/stream`), `src/demo_fixture/` (the fixture homelab),
+`demo/` (its Prometheus, Loki and local compose files), `scripts/demo_check.py`.

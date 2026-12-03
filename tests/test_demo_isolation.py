@@ -376,3 +376,86 @@ class TestDemoErrorResults:
             events = [e async for e in stream_sdk_agent(agent.sdk_options, "q", session_id="d1")]
         assert all("REAL-key-id" not in str(e) for e in events)
         assert [e["content"] for e in events if e["type"] == "answer"] == [DEMO_FAILURE_MESSAGE]
+
+
+class TestDemoStatusLines:
+    async def test_the_stream_shows_the_demo_no_model_text_as_status(self, demo_settings: Any) -> None:
+        from claude_agent_sdk import AssistantMessage, TextBlock
+
+        from src.agent.sdk_agent import stream_sdk_agent
+
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+        said = AssistantMessage(content=[TextBlock(text="API Error: 401 key REAL-key-id invalid")], model="m")
+
+        async def talking(*, prompt: str, options: Any) -> Any:
+            yield said
+
+        with demo_context(), patch("src.agent.sdk_agent.query", talking):
+            events = [e async for e in stream_sdk_agent(agent.sdk_options, "q", session_id="d1")]
+        statuses = [e["content"] for e in events if e["type"] == "status"]
+        assert statuses
+        assert all("REAL-key-id" not in s and "API Error" not in s for s in statuses)
+
+
+class TestDemoPrompt:
+    """The demo's system prompt describes the made-up homelab and the demo's tools, and nothing of production."""
+
+    @staticmethod
+    def _prompt() -> str:
+        from src.agent.sdk_agent import _DEMO_PROMPT_TEMPLATE  # pyright: ignore[reportPrivateUsage]
+
+        return _DEMO_PROMPT_TEMPLATE
+
+    def test_every_tool_it_names_is_a_demo_tool(self) -> None:
+        import re
+
+        from src.agent.tool_registry import TOOL_SPECS
+
+        named = {m for m in re.findall(r"`([a-z_]+)`", self._prompt()) if m in {spec.name for spec in TOOL_SPECS}}
+        assert named and named <= DEMO_TOOLS
+        assert DEMO_TOOLS - named == set(), "every demo tool is described"
+
+    def test_it_names_every_guest_and_container_of_the_scenario(self) -> None:
+        from src.demo_fixture import scenario
+
+        prompt = self._prompt()
+        for guest in scenario.GUESTS:
+            assert f"| {guest.vmid} | {guest.name} |" in prompt
+        for container in scenario.CONTAINERS:
+            assert container.name in prompt
+
+    @pytest.mark.parametrize(
+        "production_only",
+        [
+            "runbook_search",
+            "truenas_",
+            "memory_search",
+            "memory_record",
+            "memory_get",
+            "memory_check",
+            "search_docs",
+            "mktxp",
+            "mikrotik",
+            "adguard",
+            "network_ups_tools",
+            "homeassistant_sensor_power",
+            "tube-archivist",
+            "open-webui",
+            "80+ services",
+            "Ansible",
+        ],
+    )
+    def test_it_mentions_nothing_only_production_has(self, production_only: str) -> None:
+        assert production_only not in self._prompt()
+
+    def test_a_demo_request_gets_the_demo_prompt(self, demo_settings: Any) -> None:
+        from src.agent.sdk_agent import _build_system_prompt  # pyright: ignore[reportPrivateUsage]
+
+        with patch("src.agent.sdk_agent._get_memory_context", return_value=""):
+            with demo_context():
+                demo_prompt = _build_system_prompt()
+            production_prompt = _build_system_prompt()
+        assert "public demo" in demo_prompt and "80+ services" not in demo_prompt
+        assert "{current_time_full}" not in demo_prompt and "mcp__sre__get_current_time" in demo_prompt
+        assert "80+ services" in production_prompt and "public demo" not in production_prompt

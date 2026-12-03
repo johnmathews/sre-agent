@@ -94,6 +94,7 @@ class DemoEgressRefusedError(RuntimeError):
 _SAFE_ENV: frozenset[str] = frozenset({"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "TERM"})
 
 DEMO_FAILURE_MESSAGE = "The demo could not answer this question. Try another one."
+DEMO_STATUS_MESSAGE = "Working on it..."
 
 
 def demo_cli_env(own: dict[str, str]) -> dict[str, str]:

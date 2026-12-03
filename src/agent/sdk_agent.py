@@ -23,7 +23,7 @@ from claude_agent_sdk.types import (
 )
 
 from src.agent.agent_errors import classify_agent_failure
-from src.agent.demo import DEMO_FAILURE_MESSAGE, demo_cli_env
+from src.agent.demo import DEMO_FAILURE_MESSAGE, DEMO_STATUS_MESSAGE, demo_cli_env
 from src.agent.history import (
     format_history_as_prompt,
     load_turns,
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 _PROMPT_PATH = Path(__file__).parent / "system_prompt.md"
 _SYSTEM_PROMPT_TEMPLATE = _PROMPT_PATH.read_text()
+_DEMO_PROMPT_TEMPLATE = (_PROMPT_PATH.parent / "demo_system_prompt.md").read_text()
 
 # Complete list of Claude Code built-in tools to block.
 # The SRE agent must only use our MCP tools — no file/shell/web access.
@@ -105,12 +106,6 @@ def _get_memory_context() -> str:
         return ""
 
 
-_DEMO_PREFACE = (
-    "This is the public demo. Every system, metric, log and backup you can query belongs to a made-up homelab "
-    "built for the demo; say so if asked. You cannot reach runbooks, memory or past conversations here.\n\n"
-)
-
-
 def _demo_safe(response_text: str, result_msg: ResultMessage | None) -> str:
     """In a demo request, an SDK error result (spent or invalid key, rate limit, API error) becomes the fixed
     message; the original goes to the log only. Otherwise ``response_text`` unchanged."""
@@ -125,7 +120,8 @@ def _build_system_prompt() -> str:
     from src.agent.tools.clock import render_prompt_time_fields
 
     fields = render_prompt_time_fields(get_settings())
-    prompt = (_DEMO_PREFACE if demo_request.get() else "") + _SYSTEM_PROMPT_TEMPLATE
+    # The public demo has its own prompt: the made-up homelab and the demo's tools only (src/demo_fixture).
+    prompt = _DEMO_PROMPT_TEMPLATE if demo_request.get() else _SYSTEM_PROMPT_TEMPLATE
     for key, value in fields.items():
         prompt = prompt.replace("{" + key + "}", value)
     # Add MCP tool name prefixes for the SDK path
@@ -444,7 +440,9 @@ async def stream_sdk_agent(
                     elif isinstance(block, TextBlock) and block.text:
                         last_text_block = block.text
                         short_text = block.text[:120].split("\n")[0].strip()
-                        if short_text:
+                        if short_text and demo_request.get():  # the model's text may carry an API error
+                            yield {"type": "status", "content": DEMO_STATUS_MESSAGE}
+                        elif short_text:
                             yield {"type": "status", "content": short_text}
             elif isinstance(msg, ResultMessage):
                 result_msg = msg

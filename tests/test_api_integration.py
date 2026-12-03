@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from src.agent.retrieval.index import IndexState
 from tests._index_states import EMPTY_INDEX, HEALTHY_INDEX, MISSING_INDEX, STALE_INDEX
+from tests.conftest import TEST_ACCOUNT_USERNAME
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -609,8 +610,10 @@ class TestConversationEndpoints:
         """Seed a conversation file using save_turn."""
         from src.agent.history import save_turn
 
-        save_turn(history_dir, session_id, "user", content, "gpt-4o-mini", "openai")
-        save_turn(history_dir, session_id, "assistant", "hi there", "gpt-4o-mini", "openai")
+        save_turn(history_dir, session_id, "user", content, "gpt-4o-mini", "openai", owner=TEST_ACCOUNT_USERNAME)
+        save_turn(
+            history_dir, session_id, "assistant", "hi there", "gpt-4o-mini", "openai", owner=TEST_ACCOUNT_USERNAME
+        )
 
     def test_list_returns_503_when_history_disabled(self, client: TestClient, mock_settings: Any) -> None:
         mock_settings.conversation_history_dir = ""
@@ -741,8 +744,8 @@ class TestSearchConversations:
 
         settings = get_settings()
         settings.conversation_history_dir = str(tmp_path)
-        save_turn(str(tmp_path), "s1", "user", "CPU spike investigation", "m", "anthropic")
-        save_turn(str(tmp_path), "s1", "assistant", "CPU is at 95%.", "m", "anthropic")
+        save_turn(str(tmp_path), "s1", "user", "CPU spike investigation", "m", "anthropic", owner=TEST_ACCOUNT_USERNAME)
+        save_turn(str(tmp_path), "s1", "assistant", "CPU is at 95%.", "m", "anthropic", owner=TEST_ACCOUNT_USERNAME)
 
         resp = client.get("/conversations/search", params={"q": "CPU"})
         assert resp.status_code == 200
@@ -762,7 +765,7 @@ class TestSearchConversations:
 
         settings = get_settings()
         settings.conversation_history_dir = str(tmp_path)
-        save_turn(str(tmp_path), "s1", "user", "Disk check", "m", "anthropic")
+        save_turn(str(tmp_path), "s1", "user", "Disk check", "m", "anthropic", owner=TEST_ACCOUNT_USERNAME)
 
         resp = client.get("/conversations/search", params={"q": "kubernetes"})
         assert resp.status_code == 200

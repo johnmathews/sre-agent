@@ -31,6 +31,7 @@ Both the LangGraph (OpenAI) and SDK (Anthropic) paths write the same shape:
   "turn_count": 3,
   "model": "gpt-4o-mini",
   "provider": "openai",
+  "owner": "alice",
   "turns": [
     {"role": "user", "content": "...", "timestamp": "...", "user_timezone": "Europe/Amsterdam"},
     {"role": "assistant", "content": "...", "timestamp": "...", "user_timezone": "Europe/Amsterdam"}
@@ -54,6 +55,7 @@ record of what happened.
 | `turn_count`   | Number of user turns (each `save_turn` with `role=user` increments) |
 | `model`        | LLM model name used for the most recent turn |
 | `provider`     | `"openai"` or `"anthropic"` |
+| `owner`        | Username of the web UI account that started it (see "Ownership"). Absent on files saved before accounts. |
 | `turns[]`      | User/assistant message pairs. Tool calls are NOT preserved here. |
 
 Tool calls and tool responses are intentionally excluded from `turns`.
@@ -102,6 +104,23 @@ This means a LangGraph conversation survives process restarts via the
 JSON file, while staying on the fast in-process path during a single
 process lifetime.
 
+## Ownership
+
+Each conversation belongs to the web UI account that started it (`docs/auth.md`).
+
+- The `/conversations*` routes pass the signed-in username as `owner`, so list and search return only that
+  account's files, and get, rename and delete answer 404 for anyone else's. Usernames match without regard to case.
+- `POST /ask` and `POST /ask/stream` answer 404, before the agent runs, when the body's `session_id` names a file the
+  account does not own. A `session_id` with no file yet starts a new conversation.
+- The routes run the agent inside `owned_by(username)` (`src/agent/history.py`). The agent code calls `save_turn` and
+  `load_turns` without an owner and they take it from that context: a new file records it, `load_turns` returns
+  nothing from another account's file, and `save_turn` will not append to one (WARNING in the log).
+- A file without `owner` (saved before accounts) is nobody's: the web UI shows it to no one and `/ask` will not continue
+  it. `docker exec -it sre-agent python -m src.auth claim-conversations <username>` gives every such file to that
+  account.
+- Without an owner, as on `/mcp`, in the CLI and in the eval runner, every file is visible. The MCP conversation tools
+  are for the operator (Cloudflare Access) and list every account's conversations.
+
 ## API Endpoints
 
 All endpoints return 503 when `CONVERSATION_HISTORY_DIR` is empty
@@ -118,10 +137,13 @@ to 57 characters and appends a new suffix, so it never exceeds 64.
 
 | Method | Path                              | Purpose |
 |--------|-----------------------------------|---------|
-| GET    | `/conversations`                  | List all conversations (metadata only), sorted by `updated_at` DESC |
+| GET    | `/conversations`                  | List the account's conversations (metadata only), sorted by `updated_at` DESC |
+| GET    | `/conversations/search?q=...`     | Search the account's titles and turns |
 | GET    | `/conversations/{session_id}`     | Fetch full conversation including turns |
 | DELETE | `/conversations/{session_id}`     | Remove a conversation file |
 | PATCH  | `/conversations/{session_id}`     | Update title; body `{"title": "..."}` |
+
+Every route needs a signed-in session, and each sees only the account's own conversations (see "Ownership").
 
 ### GET /conversations → 200
 
@@ -142,7 +164,7 @@ to 57 characters and appends a new suffix, so it never exceeds 64.
 ### Error responses
 
 - **400** — Invalid `session_id` (failed regex validation).
-- **404** — Conversation not found.
+- **404** — Conversation not found, or not the signed-in account's.
 - **422** — `PATCH` body has empty or whitespace-only `title`.
 - **503** — Persistence disabled on this deployment.
 

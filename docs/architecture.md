@@ -957,7 +957,9 @@ using a unified turn-based format shared by both LangGraph and SDK agent paths. 
 and past conversations can be resumed in a fresh session.
 
 - **File format:** `{datetime}_{session_id}.json` with unified schema (`session_id`, `title`, `created_at`,
-  `updated_at`, `turn_count`, `model`, `provider`, `turns[]`). Tool calls are not preserved in `turns`.
+  `updated_at`, `turn_count`, `model`, `provider`, `owner`, `turns[]`). Tool calls are not preserved in `turns`.
+- **Ownership:** `owner` is the web UI account that started the conversation; the web UI's routes and `/ask*` see
+  only that account's files ([conversation-history.md](conversation-history.md), "Ownership").
 - **Append-per-turn:** each call to `save_turn()` loads the file, appends one turn, re-writes atomically.
 - **Atomic writes:** `tempfile.mkstemp()` + `os.replace()` to avoid partial files on crash.
 - **Error-safe:** all errors are logged and swallowed.

@@ -26,6 +26,15 @@ Refusals carry `detail.reason` (`AuthErrorReason` in `src/api/auth.py`):
 | 423 | `locked` | Login: too many failures; `retry_after` and the `Retry-After` header give the seconds |
 | 503 | `busy` | Login: the password hasher's queue is full; retry after 1 second |
 
+## Conversations
+
+Each conversation belongs to the account that started it: the web UI lists, searches, opens, renames and deletes only
+that account's conversations, and `/ask` and `/ask/stream` answer 404 for another account's `session_id`. Conversations
+saved before accounts have no owner and are shown to nobody until `python -m src.auth claim-conversations <username>`
+gives them to an account. Details: [conversation-history.md](conversation-history.md), "Ownership".
+
+`/report` is not scoped: any signed-in account can run it.
+
 ## Configuration
 
 | Setting | Default | Meaning |
@@ -102,6 +111,7 @@ docker exec -it sre-agent python -m src.auth passwd <username>   # new password;
 docker exec -it sre-agent python -m src.auth disable <username>  # ends its sessions
 docker exec -it sre-agent python -m src.auth enable <username>
 docker exec -it sre-agent python -m src.auth list
+docker exec -it sre-agent python -m src.auth claim-conversations <username>  # conversations from before accounts
 ```
 
 The store is `--db`, else `AUTH_DB_PATH`. `add` and `passwd` take `--password-stdin` for one line

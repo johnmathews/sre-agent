@@ -88,6 +88,33 @@ def test_unknown_account(db: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert "no account ghost" in capsys.readouterr().err
 
 
+def test_claim_conversations_gives_unowned_ones_to_an_account(
+    db: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from src.agent.history import get_conversation, save_turn
+
+    hdir = tmp_path / "conversations"
+    save_turn(str(hdir), "old1", "user", "q", "m", "anthropic")
+    save_turn(str(hdir), "mine", "user", "q", "m", "anthropic", owner="friend")
+    _run(db, "add", "Owner")
+
+    assert _run(db, "claim-conversations", "owner", "--history-dir", str(hdir)) == 0
+    assert "1 conversation(s) without an owner now belong to Owner" in capsys.readouterr().out
+    old = get_conversation(str(hdir), "old1")
+    assert old is not None
+    assert old["owner"] == "Owner"  # the account's own spelling
+    mine = get_conversation(str(hdir), "mine")
+    assert mine is not None
+    assert mine["owner"] == "friend"
+
+
+def test_claim_conversations_needs_an_existing_account(
+    db: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _run(db, "claim-conversations", "ghost", "--history-dir", str(tmp_path)) == 1
+    assert "no account ghost" in capsys.readouterr().err
+
+
 def test_no_store_configured(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.delenv("AUTH_DB_PATH", raising=False)
     assert cli.main(["--db", "", "list"]) == 2

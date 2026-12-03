@@ -33,6 +33,8 @@ from src.agent.history import (
     get_conversation,
     list_conversations,
     migrate_history_files,
+    owned_by,
+    owner_conflict,
     rename_conversation,
     search_conversations,
 )
@@ -45,6 +47,7 @@ from src.api.incidents import router as incidents_router
 from src.api.mcp_access import McpAccessCheck, mcp_access_config
 from src.api.upgrades import router as upgrades_router
 from src.api.upgrades import warn_if_approval_unconfigured
+from src.auth.store import Account
 from src.config import get_settings
 from src.memory.store import log_memory_status
 from src.observability.logs import configure_app_logging
@@ -441,9 +444,18 @@ async def metrics() -> Response:
     return Response(content=await asyncio.to_thread(generate_latest), media_type=CONTENT_TYPE_LATEST)
 
 
+def _refuse_another_accounts_session(session_id: str | None, account: Account) -> None:
+    """404 when ``session_id`` names a conversation the account does not own (another's, or one not yet claimed)."""
+    history_dir = get_settings().conversation_history_dir
+    if session_id and history_dir and owner_conflict(history_dir, session_id, account.username):
+        logger.warning("Refused session_id %s: not a conversation of account %s", session_id, account.username)
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+
 @app.post("/ask", response_model=AskResponse)
-async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:  # noqa: ARG001 - W11b uses it
+async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:
     """Send a question to the SRE assistant and get a response."""
+    _refuse_another_accounts_session(request.session_id, account)
     session_id = request.session_id or uuid4().hex[:8]
     settings = get_settings()
     REQUESTS_IN_PROGRESS.labels(endpoint="/ask").inc()
@@ -452,7 +464,7 @@ async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:  # n
     from src.agent.tools.clock import request_user_timezone
 
     try:
-        with request_user_timezone(request.user_timezone):
+        with request_user_timezone(request.user_timezone), owned_by(account.username):
             coro = invoke_agent(
                 app.state.agent,
                 request.question,
@@ -488,12 +500,13 @@ async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:  # n
 
 
 @app.post("/ask/stream")
-async def ask_stream(request: AskRequest, account: CurrentAccount) -> StreamingResponse:  # noqa: ARG001
+async def ask_stream(request: AskRequest, account: CurrentAccount) -> StreamingResponse:
     """Stream agent progress as Server-Sent Events.
 
     Events are JSON objects with ``type`` (status/tool_start/tool_end/answer/error)
     and ``content`` fields, sent in SSE ``data:`` format.
     """
+    _refuse_another_accounts_session(request.session_id, account)
     session_id = request.session_id or uuid4().hex[:8]
     REQUESTS_IN_PROGRESS.labels(endpoint="/ask").inc()
     start = time.monotonic()
@@ -502,7 +515,7 @@ async def ask_stream(request: AskRequest, account: CurrentAccount) -> StreamingR
 
     async def event_generator() -> AsyncIterator[str]:
         try:
-            with request_user_timezone(request.user_timezone):
+            with request_user_timezone(request.user_timezone), owned_by(account.username):
                 raw_events = stream_agent(
                     app.state.agent,
                     request.question,
@@ -756,24 +769,24 @@ def _require_history_dir() -> str:
 
 
 @app.get("/conversations", response_model=list[ConversationSummary])
-async def list_conversations_endpoint(account: CurrentAccount) -> list[ConversationSummary]:  # noqa: ARG001
-    """List all stored conversations, most-recently-updated first."""
+async def list_conversations_endpoint(account: CurrentAccount) -> list[ConversationSummary]:
+    """List the account's conversations, most-recently-updated first."""
     history_dir = _require_history_dir()
-    items: list[ConversationMetadata] = list_conversations(history_dir)
+    items: list[ConversationMetadata] = list_conversations(history_dir, owner=account.username)
     return [ConversationSummary(**item) for item in items]
 
 
 @app.get("/conversations/search", response_model=list[ConversationSearchResult])
 async def search_conversations_endpoint(
-    account: CurrentAccount,  # noqa: ARG001
+    account: CurrentAccount,
     q: str = "",
     limit: int = 20,
 ) -> list[ConversationSearchResult]:
-    """Full-text search across all conversation titles and turn content."""
+    """Full-text search across the account's conversation titles and turn content."""
     if not q.strip():
         return []
     history_dir = _require_history_dir()
-    results = search_conversations(history_dir, q, max_results=min(limit, 50))
+    results = search_conversations(history_dir, q, max_results=min(limit, 50), owner=account.username)
     return [
         ConversationSearchResult(
             session_id=r["session_id"],
@@ -790,22 +803,22 @@ async def search_conversations_endpoint(
 
 
 @app.get("/conversations/{session_id}", response_model=ConversationDetail)
-async def get_conversation_endpoint(session_id: str, account: CurrentAccount) -> ConversationDetail:  # noqa: ARG001
-    """Fetch a single conversation by session_id."""
+async def get_conversation_endpoint(session_id: str, account: CurrentAccount) -> ConversationDetail:
+    """Fetch one of the account's conversations by session_id (404 for anyone else's)."""
     _validate_session_id(session_id)
     history_dir = _require_history_dir()
-    data = get_conversation(history_dir, session_id)
+    data = get_conversation(history_dir, session_id, owner=account.username)
     if data is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return ConversationDetail(**data)
 
 
 @app.delete("/conversations/{session_id}", status_code=204)
-async def delete_conversation_endpoint(session_id: str, account: CurrentAccount) -> Response:  # noqa: ARG001
-    """Delete a conversation by session_id."""
+async def delete_conversation_endpoint(session_id: str, account: CurrentAccount) -> Response:
+    """Delete one of the account's conversations by session_id (404 for anyone else's)."""
     _validate_session_id(session_id)
     history_dir = _require_history_dir()
-    removed = delete_conversation(history_dir, session_id)
+    removed = delete_conversation(history_dir, session_id, owner=account.username)
     if not removed:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return Response(status_code=204)
@@ -815,17 +828,17 @@ async def delete_conversation_endpoint(session_id: str, account: CurrentAccount)
 async def rename_conversation_endpoint(
     session_id: str,
     request: RenameRequest,
-    account: CurrentAccount,  # noqa: ARG001
+    account: CurrentAccount,
 ) -> ConversationDetail:
-    """Update the title of a conversation."""
+    """Update the title of one of the account's conversations (404 for anyone else's)."""
     _validate_session_id(session_id)
     if not request.title.strip():
         raise HTTPException(status_code=422, detail="Title must not be empty")
     history_dir = _require_history_dir()
-    updated = rename_conversation(history_dir, session_id, request.title)
+    updated = rename_conversation(history_dir, session_id, request.title, owner=account.username)
     if not updated:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    data = get_conversation(history_dir, session_id)
+    data = get_conversation(history_dir, session_id, owner=account.username)
     if data is None:  # pragma: no cover - raced deletion
         raise HTTPException(status_code=404, detail="Conversation not found")
     return ConversationDetail(**data)

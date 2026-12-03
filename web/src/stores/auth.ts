@@ -19,9 +19,18 @@ import { setSignedOutHandler } from '../api/client'
  */
 export type AuthStatus = 'checking' | 'signed-in' | 'signed-out' | 'unavailable' | 'unreachable'
 
+/**
+ * Start the app over from the server: the chat, the conversation list and
+ * every other store hold the last account's data in memory, and a reload is
+ * the one way to drop all of it.
+ */
+const restart = { now: (): void => window.location.reload() }
+
 export const useAuthStore = defineStore('auth', () => {
   const status = ref<AuthStatus>('checking')
   const username = ref<string | null>(null)
+  // The account this page has shown data for; another account signing in restarts the page.
+  let shownFor: string | null = null
   const refusal = ref<LoginRefusal | null>(null)
   const submitting = ref(false)
 
@@ -36,6 +45,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const me = await getMe()
       username.value = me.username
+      shownFor = me.username
       status.value = 'signed-in'
     } catch (err) {
       const reason = errorReason(err)
@@ -50,7 +60,12 @@ export const useAuthStore = defineStore('auth', () => {
     refusal.value = null
     try {
       const me = await apiLogin({ username: name, password })
+      if (shownFor !== null && shownFor.toLowerCase() !== me.username.toLowerCase()) {
+        restart.now() // a different account: show nothing of the last one's
+        return true
+      }
       username.value = me.username
+      shownFor = me.username
       status.value = 'signed-in'
       return true
     } catch (err) {
@@ -74,6 +89,7 @@ export const useAuthStore = defineStore('auth', () => {
       return
     }
     signedOut()
+    restart.now() // drop this account's chat and list from memory
   }
 
   return { status, username, refusal, submitting, signOutFailed, check, signIn, signOut }

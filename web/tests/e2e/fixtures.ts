@@ -101,6 +101,8 @@ interface MockState {
 /** The account the mocked login accepts. */
 export const MOCK_USERNAME = 'owner'
 export const MOCK_PASSWORD = 'correct horse battery'
+/** A second account the mocked login accepts (same password). */
+export const MOCK_OTHER_USERNAME = 'friend'
 
 /** Only GET /api/auth/me, signed in: for specs that mock the other routes themselves. */
 export async function mockSignedIn(page: Page): Promise<void> {
@@ -182,18 +184,19 @@ export async function mockBackend(
         body: JSON.stringify({ detail: options.loginRefusal.detail }),
       })
     }
-    if (body.username !== MOCK_USERNAME || body.password !== MOCK_PASSWORD) {
+    const known = body.username === MOCK_USERNAME || body.username === MOCK_OTHER_USERNAME
+    if (!known || body.password !== MOCK_PASSWORD) {
       return route.fulfill({
         status: 401,
         contentType: 'application/json',
         body: JSON.stringify({ detail: { reason: 'invalid', message: 'Wrong username or password' } }),
       })
     }
-    state.account = MOCK_USERNAME
+    state.account = body.username
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ username: MOCK_USERNAME }),
+      body: JSON.stringify({ username: body.username }),
     })
   })
 

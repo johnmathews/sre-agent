@@ -47,6 +47,10 @@ on its own because every call is same-origin.
   through `noteUnauthorized` in `src/api/client.ts`.
 - The sidebar's last row shows "Signed in as …" and Sign out
   (`POST /auth/logout`). If sign-out fails the UI stays signed in and says so.
+- Sign-out reloads the page, and so does a sign-in as a different account
+  than the one the page last showed, so no chat or conversation list from the
+  last account stays in memory. The server shows each account only its own
+  conversations (`docs/conversation-history.md`, "Ownership").
 - The browser sends `Origin` on every POST, PATCH and DELETE; the server refuses
   writes from an origin outside `AUTH_PUBLIC_ORIGINS` with 403 `origin`.
 

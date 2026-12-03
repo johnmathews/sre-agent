@@ -100,6 +100,16 @@ def _step_seconds(value: str) -> float:
     return seconds
 
 
+def single_values(items: list[tuple[str, str]]) -> dict[str, str]:
+    """The parameters as a dict, refusing a repeated name: the check and the backend must read the same value."""
+    params: dict[str, str] = {}
+    for name, value in items:
+        if name in params:
+            raise QueryRefusedError(f"give {name} once")
+        params[name] = value
+    return params
+
+
 def check_query(params: Mapping[str, str], now: float) -> None:
     """Refuse a Prometheus or Loki read outside the demo's limits (``QueryRefusedError``); otherwise return."""
     if "start" in params:
@@ -222,12 +232,13 @@ def create_app(
     async def _forward(request: Request, upstream: str, path: str) -> Response:
         if not upstream:
             raise HTTPException(503, "upstream not configured")
+        items = request.query_params.multi_items()
         try:
-            check_query(request.query_params, clock())
+            check_query(single_values(items), clock())
         except QueryRefusedError as refused:
             return JSONResponse({"status": "error", "errorType": "bad_data", "error": str(refused)}, status_code=400)
         client: httpx.AsyncClient = request.app.state.upstream
-        params: list[tuple[str, str | int | float | bool | None]] = list(request.query_params.multi_items())
+        params: list[tuple[str, str | int | float | bool | None]] = list(items)
         try:
             async with client.stream("GET", f"{upstream}/{path}", params=params) as reply:
                 body = bytearray()

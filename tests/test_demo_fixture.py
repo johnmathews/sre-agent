@@ -560,3 +560,16 @@ class TestComposeShape:
             assert key in limits
         assert limits["max_entries_limit_per_query"] <= 1000
         assert loki["querier"]["max_concurrent"] <= 4
+
+
+@pytest.mark.parametrize("name", ["start", "end", "step", "limit", "query"])
+def test_a_repeated_parameter_is_refused(
+    name: str, fixture_app: TestClient, upstream_calls: list[httpx.Request]
+) -> None:
+    # Starlette reads the last value, the backends the first: a repeat could pass the check with one value and run
+    # with the other, so a repeat is refused.
+    params = {"query": "up", "start": str(T - s.HOUR), "end": str(T), "step": "60", "limit": "10"}
+    pairs = [*params.items(), (name, str(T - 30 * s.DAY) if name == "start" else params[name])]
+    reply = fixture_app.get("/prometheus/api/v1/query_range", params=pairs)
+    assert reply.status_code == 400 and name in reply.json()["error"]
+    assert upstream_calls == []

@@ -111,6 +111,15 @@ _DEMO_PREFACE = (
 )
 
 
+def _demo_safe(response_text: str, result_msg: ResultMessage | None) -> str:
+    """In a demo request, an SDK error result (spent or invalid key, rate limit, API error) becomes the fixed
+    message; the original goes to the log only. Otherwise ``response_text`` unchanged."""
+    if demo_request.get() and result_msg is not None and result_msg.is_error:
+        logger.error("Demo question ended in an SDK error result (%s): %s", result_msg.subtype, response_text[:500])
+        return DEMO_FAILURE_MESSAGE
+    return response_text
+
+
 def _build_system_prompt() -> str:
     """Build a fresh system prompt with current timestamps and SDK tool name prefixes."""
     from src.agent.tools.clock import render_prompt_time_fields
@@ -278,6 +287,7 @@ async def invoke_sdk_agent(
         response_text = last_text_block
     else:
         response_text = "No response generated."
+    response_text = _demo_safe(response_text, result_msg)
 
     # Record observability metrics
     record_sdk_metrics(all_messages, result_msg)
@@ -467,6 +477,7 @@ async def stream_sdk_agent(
         response_text = last_text_block
     else:
         response_text = "No response generated."
+    response_text = _demo_safe(response_text, result_msg)
 
     # Record metrics
     record_sdk_metrics(all_messages, result_msg)

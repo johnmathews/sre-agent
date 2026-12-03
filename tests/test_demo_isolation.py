@@ -327,3 +327,52 @@ class TestGuardDetails:
         errors = [e for e in events if e.get("type") == "error"]
         assert errors
         assert all("REAL-secret" not in str(e) and "prometheus.real" not in str(e) for e in errors)
+
+
+class TestDemoErrorResults:
+    """An SDK error result (spent or invalid key, rate limit, API error) reaches a demo visitor as the fixed message."""
+
+    @staticmethod
+    def _error_result() -> Any:
+        from claude_agent_sdk import ResultMessage
+
+        return ResultMessage(
+            subtype="error_during_execution",
+            duration_ms=10,
+            duration_api_ms=5,
+            is_error=True,
+            num_turns=1,
+            session_id="d1",
+            result="Credit balance is too low for key REAL-key-id",
+        )
+
+    async def test_invoke_hides_an_error_result(self, demo_settings: Any) -> None:
+        from src.agent.demo import DEMO_FAILURE_MESSAGE
+        from src.agent.sdk_agent import invoke_sdk_agent
+
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+        result = self._error_result()
+
+        async def errored(*, prompt: str, options: Any) -> Any:
+            yield result
+
+        with demo_context(), patch("src.agent.sdk_agent.query", errored):
+            answer = await invoke_sdk_agent(agent.sdk_options, "q", session_id="d1")
+        assert answer == DEMO_FAILURE_MESSAGE
+
+    async def test_the_stream_hides_an_error_result(self, demo_settings: Any) -> None:
+        from src.agent.demo import DEMO_FAILURE_MESSAGE
+        from src.agent.sdk_agent import stream_sdk_agent
+
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+        result = self._error_result()
+
+        async def errored(*, prompt: str, options: Any) -> Any:
+            yield result
+
+        with demo_context(), patch("src.agent.sdk_agent.query", errored):
+            events = [e async for e in stream_sdk_agent(agent.sdk_options, "q", session_id="d1")]
+        assert all("REAL-key-id" not in str(e) for e in events)
+        assert [e["content"] for e in events if e["type"] == "answer"] == [DEMO_FAILURE_MESSAGE]

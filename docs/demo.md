@@ -31,7 +31,8 @@ never fall back to production's key or model.
 - The demo keeps no history. Each question starts a new session id, and no conversation file is written.
 - A question past either cap answers 429 `demo_cap` before any model call. A missing demo agent answers 503
   `demo_unavailable`.
-- When a demo question fails, the visitor sees a fixed message. The exception is in the log only.
+- When a demo question fails, the visitor sees a fixed message: on an exception, and on an error result
+  from the model API (a spent or invalid key, a rate limit). The original is in the log only.
 
 ## How the demo stays on made-up data
 

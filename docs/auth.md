@@ -7,7 +7,7 @@ lockout work, how to configure them, and how to manage accounts.
 
 | Needs a session | Open | Own check |
 |---|---|---|
-| `/ask`, `/ask/stream`, `/conversations*`, `/report`, `GET /auth/me` | `/health`, `/metrics`, `POST /auth/login`, `POST /auth/logout`, the docs routes (404 unless `API_DOCS_ENABLED`) | `/mcp` (Cloudflare Access JWT, `docs/mcp-clients.md`), `/upgrades/batches/*` (Access JWT + approver list + single-use token), `/incidents/gatus` (bearer token) |
+| `/ask`, `/ask/stream`, `/conversations*`, `/report`, `GET /auth/me` | `/health`, `/metrics`, `POST /auth/login`, `POST /auth/logout`, `GET` and `POST /auth/demo` (the public demo), the docs routes (404 unless `API_DOCS_ENABLED`) | `/mcp` (Cloudflare Access JWT, `docs/mcp-clients.md`), `/upgrades/batches/*` (Access JWT + approver list + single-use token), `/incidents/gatus` (bearer token) |
 
 `tests/test_auth_api_integration.py::test_every_route_needs_a_session_or_is_listed_public` walks every
 entry of `app.routes`, included routers too. FastAPI routes must take the `CurrentAccount` dependency or be
@@ -37,7 +37,8 @@ gives them to an account. Details: [conversation-history.md](conversation-histor
 
 ## The public demo
 
-`POST /auth/demo` starts an anonymous demo session when `DEMO_ENABLED` is on. A demo visitor may use `/ask`,
+`POST /auth/demo` starts an anonymous demo session when `DEMO_ENABLED` is on, and `GET /auth/demo` says
+whether it is. A demo visitor may use `/ask`,
 `/ask/stream` and `/auth/me`; every other route here answers 403 `demo`. Demo answers come from a made-up
 homelab, with daily caps. Details: [demo.md](demo.md).
 

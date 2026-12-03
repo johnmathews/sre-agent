@@ -19,7 +19,9 @@ real origin.
 | GET    | `/conversations/search?q=...`  | Full-text search                |
 | GET    | `/auth/me`                     | Who is signed in (on load)      |
 | POST   | `/auth/login`                  | Sign in                         |
-| POST   | `/auth/logout`                 | Sign out                        |
+| POST   | `/auth/logout`                 | Sign out, or leave the demo     |
+| GET    | `/auth/demo`                   | Whether the demo is on          |
+| POST   | `/auth/demo`                   | Start a demo session            |
 
 All JSON payloads match the Pydantic models in `src/api/main.py` and
 `src/api/auth.py`. See `web/src/api/*.ts` for the corresponding TypeScript types.
@@ -267,3 +269,20 @@ anything it can't recover.
   network `TypeError`s as `NetworkError`. Pass `timeoutMs: null` to
   disable the timeout for long-running calls (the streaming layer manages
   its own).
+
+## The public demo
+
+When the server runs the public demo (`docs/demo.md`), the sign-in card offers it under the form.
+
+- On the sign-in form, the store asks `GET /auth/demo`. Only when it answers `available: true` does the card show
+  "Try the demo" under an "or". A failed call leaves it hidden.
+- "Try the demo" calls `POST /auth/demo` and reloads the page, so nothing of an earlier account's data stays in
+  memory. 429 `demo_cap` shows "The demo is full for today. Try again tomorrow."
+- `GET /auth/me` answers `demo: true` for a demo visitor. The app then hides what the server refuses to the demo:
+  the conversation list, search, the session id and the health panel. It makes none of those calls, and it does not
+  refresh the list after an answer. A blue banner over the chat says the answers come from a made-up homelab, that
+  each question starts fresh, and the daily limit. The empty chat offers four questions about the demo homelab.
+- A question past the day's cap answers 429 `demo_cap`: the error bubble says "The demo is done for today". The
+  sidebar's "Leave the demo" calls `POST /auth/logout`, which ends the demo session.
+- `web/tests/e2e/demo.spec.ts` covers these with the mocked backend (`mockBackend`'s `demoAvailable`,
+  `demoSession` and `demoRefusal`; `state.demoRefused` records any call the demo should not make).

@@ -24,9 +24,11 @@ const heading = computed(() => {
     case 'http-4xx':
       if (props.error.status === 401)
         return 'Session expired — sign in again'
+      if (props.error.reason === 'demo_cap') return 'The demo is done for today'
       if (props.error.status === 429) return 'Rate limited'
       return `Request rejected (HTTP ${props.error.status ?? '4xx'})`
     case 'http-5xx':
+      if (props.error.reason === 'demo_unavailable') return 'The demo is not available'
       return `Agent unavailable (HTTP ${props.error.status ?? '5xx'})`
     case 'sse-error-event':
       if (props.error.reason === 'llm_auth_failed')
@@ -50,10 +52,13 @@ const explanation = computed(() => {
     case 'http-4xx':
       if (props.error.status === 401)
         return 'Your session ended. Sign in again, then retry.'
+      if (props.error.reason === 'demo_cap')
+        return 'The demo has answered all its questions for today. Try again tomorrow.'
       if (props.error.status === 429)
         return 'Too many requests in a short window. Wait a few seconds and retry.'
       return 'The agent rejected the request. Retrying without changes is unlikely to help — check the details.'
     case 'http-5xx':
+      if (props.error.reason === 'demo_unavailable') return 'The demo cannot answer right now. Try again later.'
       return 'The agent backend hit an internal error. Usually transient — retry in a moment.'
     case 'sse-error-event':
       return (

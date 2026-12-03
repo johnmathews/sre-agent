@@ -11,6 +11,7 @@ Upgrade Advisor's approval pages, whose emailed link points at the UI's host:
 
 - `/api/health`, `/api/ask/stream`
 - `/api/conversations` and `/api/conversations/<id>` (`/api/conversations/search` included)
+- `/api/auth/login`, `/api/auth/logout`, `/api/auth/me` and `/api/auth/demo` (the public demo)
 - `/api/upgrades/batches/<id>` and `/api/upgrades/batches/<id>/view`
 
 Every other path under `/api/` gets nginx's 404. The rest of the server (`/mcp`, `/ask`, `/report`,
@@ -19,6 +20,23 @@ through the UI's host. A new endpoint the UI calls goes into the regex `location
 `docker/nginx.conf.template` and into `UI_PATHS` in `tests/test_web_nginx.py`; that test fails when
 `web/src/api/` builds a path the list does not hold, and when a server route is neither listed nor
 refused.
+
+## Content-Security-Policy
+
+nginx sends a Content-Security-Policy with the UI's own pages (`location /` and `/assets/`):
+
+```
+default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self';
+connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none';
+form-action 'self'; frame-ancestors 'none'
+```
+
+The page loads nothing from another origin and cannot be framed. Model answers are markdown, so an answer could
+hold a remote image (`![](https://...)`); `img-src` keeps the browser from fetching it, which would tell a
+third party that the page was read. Loaded in a browser from the built image, the app runs under this policy
+with no violation. An `add_header` inside a location drops the server-level ones, so both locations set the
+policy; `tests/test_web_nginx.py` checks it is there, the same in both, and has no `unsafe-` source. The proxied
+`/api/` paths, the Upgrade Advisor's approval pages among them, keep the server's own headers.
 
 ## Image
 

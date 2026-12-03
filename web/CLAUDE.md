@@ -60,6 +60,8 @@ relies on either Vite's proxy (dev) or nginx's `API_UPSTREAM` upstream (prod).
   tool-progress events parsed in `src/api/stream.ts`
 - `GET /auth/me`, `POST /auth/login`, `POST /auth/logout` — sign-in
   (`src/api/auth.ts`, `src/stores/auth.ts`, `src/components/SignIn.vue`)
+- `GET /auth/demo`, `POST /auth/demo` — the public demo (repo root
+  `docs/demo.md`); `auth.demo` hides the account-only parts of the app
 
 Every endpoint but `/health` needs a session (repo root `docs/auth.md`). A 401
 with reason `auth` from any call returns the UI to the sign-in form
@@ -68,6 +70,10 @@ signed in; pass `{ signedIn: false }` to start at the form, and call
 `mockSignedIn(page)` in a spec that mocks its routes by hand. A new UI path
 also goes in the nginx allowlist (`docker/nginx.conf.template`) and repo
 root `tests/test_web_nginx.py`.
+
+nginx sends a Content-Security-Policy with the UI's pages (only this origin,
+no remote images, no framing; repo root `docs/web/deployment.md`). Load
+nothing from another origin: no CDN script, font or image.
 
 When changing endpoints, change the backend (repo root `src/api/main.py`), the
 types in `src/api/*.ts` and repo root `docs/web/api-integration.md` in the same

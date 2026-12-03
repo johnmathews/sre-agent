@@ -96,6 +96,10 @@ interface MockState {
   account: string | null
   /** Bodies of POST /auth/login, in order. */
   logins: { username: string; password: string }[]
+  /** True while the session is a demo visitor's. */
+  demo: boolean
+  /** Paths a demo visitor called that the server refuses to the demo (403 demo). */
+  demoRefused: string[]
 }
 
 /** The account the mocked login accepts. */
@@ -126,6 +130,12 @@ interface MockOptions {
   loginRefusal?: { status: number; detail: Record<string, unknown> }
   /** Answer GET /auth/me with this status and detail (e.g. 503 auth_unavailable). */
   meFailure?: { status: number; detail: Record<string, unknown> }
+  /** The public demo is on (GET /auth/demo answers available: true). Default: off. */
+  demoAvailable?: boolean
+  /** Start as a demo visitor. */
+  demoSession?: boolean
+  /** Answer POST /auth/demo with this refusal (e.g. 429 demo_cap). */
+  demoRefusal?: { status: number; detail: Record<string, unknown> }
 }
 
 /**
@@ -141,8 +151,10 @@ export async function mockBackend(
     conversations: [...(options.conversations ?? sampleConversations)],
     deleted: new Set(),
     renamed: new Map(),
-    account: options.signedIn === false ? null : MOCK_USERNAME,
+    account: options.demoSession ? 'demo' : options.signedIn === false ? null : MOCK_USERNAME,
     logins: [],
+    demo: options.demoSession ?? false,
+    demoRefused: [],
   }
 
   const healthPayload = options.health ?? sampleHealth
@@ -170,9 +182,50 @@ export async function mockBackend(
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ username: state.account }),
+      body: JSON.stringify({ username: state.account, demo: state.demo }),
     })
   })
+
+  await page.route('**/api/auth/demo', (route) => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ available: options.demoAvailable ?? false }),
+      })
+    }
+    if (!options.demoAvailable) {
+      return route.fulfill({
+        status: 404,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: { reason: 'demo_unavailable', message: 'There is no demo here' } }),
+      })
+    }
+    if (options.demoRefusal) {
+      return route.fulfill({
+        status: options.demoRefusal.status,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: options.demoRefusal.detail }),
+      })
+    }
+    state.account = 'demo'
+    state.demo = true
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ username: 'demo', demo: true }),
+    })
+  })
+
+  // What the server refuses to a demo visitor: everything but /ask/stream and /auth/me.
+  const demoForbidden = (route: Route) => {
+    state.demoRefused.push(new URL(route.request().url()).pathname)
+    return route.fulfill({
+      status: 403,
+      contentType: 'application/json',
+      body: JSON.stringify({ detail: { reason: 'demo', message: 'The demo cannot do this' } }),
+    })
+  }
 
   await page.route('**/api/auth/login', (route) => {
     const body = route.request().postDataJSON() as { username: string; password: string }
@@ -202,10 +255,12 @@ export async function mockBackend(
 
   await page.route('**/api/auth/logout', (route) => {
     state.account = null
+    state.demo = false
     return route.fulfill({ status: 204, body: '' })
   })
 
   await page.route('**/api/health', (route) => {
+    if (state.demo) state.demoRefused.push('/api/health') // public, but the demo has no use for it
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -214,6 +269,7 @@ export async function mockBackend(
   })
 
   await page.route('**/api/conversations', (route) => {
+    if (state.demo) return demoForbidden(route)
     if (state.account === null) return signedOut(route)
     return route.fulfill({
       status: 200,
@@ -225,6 +281,7 @@ export async function mockBackend(
   })
 
   await page.route('**/api/conversations/*', (route: Route) => {
+    if (state.demo) return demoForbidden(route)
     const url = new URL(route.request().url())
     const sessionId = decodeURIComponent(url.pathname.split('/').pop() ?? '')
     const method = route.request().method()
@@ -275,6 +332,7 @@ export async function mockBackend(
 
   // Register search AFTER conversations/* so it takes priority (Playwright: last match wins)
   await page.route('**/api/conversations/search*', (route: Route) => {
+    if (state.demo) return demoForbidden(route)
     const url = new URL(route.request().url())
     const q = (url.searchParams.get('q') ?? '').toLowerCase()
     const matches = state.conversations

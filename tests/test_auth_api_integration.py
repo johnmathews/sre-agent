@@ -243,6 +243,7 @@ PUBLIC_ROUTES = {
     ("POST", "/auth/login"),
     ("POST", "/auth/logout"),
     ("POST", "/auth/demo"),  # starts an anonymous demo session; Origin checked, 404 unless DEMO_ENABLED (docs/demo.md)
+    ("GET", "/auth/demo"),  # says whether the demo is on, for the sign-in screen; reads nothing else
     ("GET", "/upgrades/batches/{batch_id}"),  # Access JWT + approver list + single-use token (src/api/upgrades.py)
     ("POST", "/upgrades/batches/{batch_id}/view"),
     ("POST", "/upgrades/batches/{batch_id}"),

@@ -64,35 +64,40 @@ function handleNewConversation() {
       + New conversation
     </button>
 
-    <ConversationSearch @selected="isMobile && emit('close')" />
+    <!-- The demo keeps no conversations and has no use for the server's health (repo root docs/demo.md). -->
+    <template v-if="!auth.demo">
+      <ConversationSearch @selected="isMobile && emit('close')" />
 
-    <div v-if="!isMobile" class="text-sm text-gray-500">
-      Session: <code class="rounded bg-gray-200 px-1 py-0.5 text-gray-600 dark:bg-gray-800 dark:text-gray-400">{{ chat.sessionId }}</code>
-    </div>
+      <div v-if="!isMobile" class="text-sm text-gray-500">
+        Session: <code class="rounded bg-gray-200 px-1 py-0.5 text-gray-600 dark:bg-gray-800 dark:text-gray-400">{{ chat.sessionId }}</code>
+      </div>
 
-    <hr class="border-gray-200 dark:border-gray-800" />
+      <hr class="border-gray-200 dark:border-gray-800" />
 
-    <HealthPanel />
+      <HealthPanel />
 
-    <hr class="border-gray-200 dark:border-gray-800" />
+      <hr class="border-gray-200 dark:border-gray-800" />
 
-    <div class="min-h-0 flex-1 overflow-y-auto">
-      <ConversationList @selected="isMobile && emit('close')" />
-    </div>
+      <div class="min-h-0 flex-1 overflow-y-auto">
+        <ConversationList @selected="isMobile && emit('close')" />
+      </div>
+    </template>
+    <div v-else class="flex-1" />
 
     <div class="flex items-center justify-between gap-2 border-t border-gray-200 pt-3 text-sm dark:border-gray-800">
-      <span class="min-w-0 truncate text-gray-600 dark:text-gray-400">
+      <span v-if="auth.demo" class="min-w-0 truncate text-gray-600 dark:text-gray-400">Demo visitor</span>
+      <span v-else class="min-w-0 truncate text-gray-600 dark:text-gray-400">
         Signed in as <span class="font-medium text-gray-800 dark:text-gray-200">{{ auth.username }}</span>
       </span>
       <button
         class="shrink-0 cursor-pointer rounded px-2 py-1 text-gray-700 hover:bg-gray-200 dark:text-gray-200 dark:hover:bg-gray-800"
         @click="auth.signOut()"
       >
-        Sign out
+        {{ auth.demo ? 'Leave the demo' : 'Sign out' }}
       </button>
     </div>
     <p v-if="auth.signOutFailed" role="alert" class="text-sm text-red-700 dark:text-red-300">
-      Sign-out failed. Try again.
+      {{ auth.demo ? 'Leaving the demo failed. Try again.' : 'Sign-out failed. Try again.' }}
     </p>
   </aside>
 </template>

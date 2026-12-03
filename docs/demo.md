@@ -22,6 +22,8 @@ never fall back to production's key or model.
 
 ## What a visitor can do
 
+- `GET /auth/demo` answers `{"available": true}` while `DEMO_ENABLED` is on. It needs no session and starts
+  none; the sign-in screen asks it before offering the demo.
 - `POST /auth/demo` starts an anonymous demo session (the `sre_demo` cookie, one day). It needs an allowed
   `Origin`. One client address may start 20 demo sessions a day, after which it answers 429 `demo_cap`.
 - `POST /ask`, `POST /ask/stream` and `GET /auth/me` admit a demo visitor. `/auth/me` answers
@@ -124,6 +126,14 @@ with placeholder production settings and the outbound guard installed, and print
 when a tool raises, answers with an error, or has no case. `tests/test_demo_fixture.py` covers the scenario,
 exporters, logs, backfill, server and limits without Docker, and runs the Proxmox, PBS and Grafana tools against the
 fixture app.
+
+## In the web UI
+
+The sign-in card offers "Try the demo" under an "or" when the server runs it. A demo visitor sees a banner over the
+chat and four example questions, and none of the account-only parts: saved conversations, search, the health
+panel. The owner chose this layout from a mockup. The UI's nginx forwards `/api/auth/demo` and sends a
+Content-Security-Policy that blocks remote images, so an answer cannot load one: `docs/web/api-integration.md`,
+"The public demo", and `docs/web/deployment.md`, "Content-Security-Policy".
 
 ## Client addresses
 

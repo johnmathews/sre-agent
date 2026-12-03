@@ -268,6 +268,7 @@ export const useChatStore = defineStore('chat', () => {
         return
       }
       const se = err instanceof StreamError ? err : null
+      const refusedFor = (se?.detail as { detail?: { reason?: unknown } } | undefined)?.detail?.reason
       // Keep the user bubble — the user can see what they asked. The error
       // bubble appears below with a Retry that re-issues the question.
       s.messages.push({
@@ -277,6 +278,7 @@ export const useChatStore = defineStore('chat', () => {
         error: {
           category: se?.category ?? 'network-before-headers',
           status: se?.status,
+          reason: typeof refusedFor === 'string' ? refusedFor : undefined,
           causeMessage:
             err instanceof Error ? err.message : String(err),
           originalQuestion: q,

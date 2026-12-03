@@ -31,6 +31,7 @@ UI_PATHS = [
     "/api/auth/login",
     "/api/auth/logout",
     "/api/auth/me",
+    "/api/auth/demo",
 ]
 # The Upgrade Advisor's approval link and its two forms (src/api/upgrades.py).
 APPROVAL_PATHS = [
@@ -57,6 +58,7 @@ REFUSED_PATHS = [
     "/api/auth/",
     "/api/auth/users",
     "/api/auth/me/extra",
+    "/api/auth/demo/extra",
     "/api/",
 ]
 
@@ -113,7 +115,7 @@ def test_every_server_route_is_either_forwarded_on_purpose_or_refused(mock_setti
 
     allowed = {"/health", "/ask/stream", "/conversations", "/conversations/search", "/conversations/{session_id}"}
     allowed |= {"/upgrades/batches/{batch_id}", "/upgrades/batches/{batch_id}/view"}
-    allowed |= {"/auth/login", "/auth/logout", "/auth/me"}
+    allowed |= {"/auth/login", "/auth/logout", "/auth/me", "/auth/demo"}
     # include_router() adds a wrapper with no path; its routes are on original_router.
     routes = [r for route in app.routes for r in getattr(getattr(route, "original_router", None), "routes", [route])]
     paths = {getattr(r, "path", None) for r in routes} - {None}
@@ -121,3 +123,40 @@ def test_every_server_route_is_either_forwarded_on_purpose_or_refused(mock_setti
     for path in paths:
         concrete = "/api" + re.sub(r"\{[^}]+\}", "x1", path)
         assert _forwards(concrete) == (path in allowed), path
+
+
+# --- The Content-Security-Policy on the UI's own pages (index.html and its assets) ---
+
+_UI_LOCATIONS = ("/", "/assets/")
+
+
+def _csp(location: str) -> dict[str, list[str]]:
+    bodies = [body for m, p, body in _locations() if m == "" and p == location]
+    assert len(bodies) == 1, location
+    found = re.findall(r'add_header\s+Content-Security-Policy\s+"([^"]+)"\s+always;', bodies[0])
+    # An add_header inside a location drops the server's, so each UI location sets its own.
+    assert len(found) == 1, f"{location} sets no Content-Security-Policy"
+    policy: dict[str, list[str]] = {}
+    for part in found[0].split(";"):
+        words = part.split()
+        if words:
+            policy[words[0]] = words[1:]
+    return policy
+
+
+@pytest.mark.parametrize("location", _UI_LOCATIONS)
+def test_the_ui_pages_load_only_from_their_own_origin(location: str) -> None:
+    policy = _csp(location)
+    assert policy["default-src"] == ["'self'"]
+    assert policy["script-src"] == ["'self'"]
+    # No remote image: a model answer with ![](https://...) must not reach out of the page.
+    assert policy["img-src"] == ["'self'", "data:"]
+    assert policy["connect-src"] == ["'self'"]
+    assert policy["object-src"] == ["'none'"]
+    assert policy["base-uri"] == ["'none'"]
+    assert policy["frame-ancestors"] == ["'none'"]
+    assert all("unsafe" not in word for words in policy.values() for word in words), policy
+
+
+def test_every_ui_location_has_the_same_policy() -> None:
+    assert _csp("/") == _csp("/assets/")

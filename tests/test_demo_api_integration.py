@@ -65,6 +65,15 @@ class TestDemoSession:
         demo_settings.demo_enabled = False
         for tc in _client(None):
             assert _start_demo(tc).status_code == 404
+            assert tc.get("/auth/demo").json() == {"available": False}
+
+    def test_the_sign_in_screen_can_ask_whether_the_demo_is_on(self, client: TestClient) -> None:
+        # Needs no session and starts none: the sign-in screen asks before anyone has one.
+        resp = client.get("/auth/demo")
+        assert resp.status_code == 200
+        assert resp.json() == {"available": True}
+        assert not resp.cookies
+        assert client.get("/auth/me").status_code == 401
 
     def test_a_demo_session_ends_when_the_demo_is_turned_off(self, demo_settings: Any) -> None:
         for tc in _client():

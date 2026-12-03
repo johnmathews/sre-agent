@@ -1,7 +1,7 @@
 """Login routes and the session dependency for the web UI's routes (`docs/auth.md`).
 
-- ``POST /auth/login``, ``POST /auth/logout``, ``GET /auth/me``, and ``POST /auth/demo`` (the public demo,
-  docs/demo.md).
+- ``POST /auth/login``, ``POST /auth/logout``, ``GET /auth/me``, ``POST /auth/demo`` (start the public demo,
+  docs/demo.md) and ``GET /auth/demo`` (whether it is on).
 - ``require_account``: the dependency on ``/conversations*`` and ``/report``. It answers 503 when login is not
   configured (no ``AUTH_DB_PATH``: fail closed), 401 without a live session, 403 ``demo`` to a demo visitor, and
   403 when a write (any method but GET/HEAD) carries an ``Origin`` outside ``AUTH_PUBLIC_ORIGINS``. SameSite=Lax
@@ -199,6 +199,10 @@ class AccountResponse(BaseModel):
     demo: bool = False
 
 
+class DemoAvailability(BaseModel):
+    available: bool
+
+
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
@@ -277,6 +281,12 @@ async def logout_endpoint(request: Request) -> Response:
 @router.get("/me", response_model=AccountResponse)
 async def me_endpoint(visitor: CurrentVisitor) -> AccountResponse:
     return AccountResponse(username=visitor.username, demo=isinstance(visitor, DemoVisitor))
+
+
+@router.get("/demo", response_model=DemoAvailability)
+async def demo_availability(request: Request) -> DemoAvailability:
+    """Whether the demo is on, so the sign-in screen offers it only then. Needs no session and starts none."""
+    return DemoAvailability(available=demo_enabled(request))
 
 
 @router.post("/demo", response_model=AccountResponse)

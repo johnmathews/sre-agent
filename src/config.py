@@ -97,6 +97,16 @@ class Settings(BaseSettings):
     # Host path is configured via bind mount in docker-compose, not here.
     conversation_history_dir: str = "/app/conversations"
 
+    # Accounts and login for the web UI's routes (docs/auth.md). Empty AUTH_DB_PATH = login unavailable: /ask*,
+    # /conversations* and /report answer 503 (fail closed). AUTH_PUBLIC_ORIGINS: comma-separated origins a write
+    # may come from (the UI's https://host); empty = writes refused. AUTH_COOKIE_SECURE=false only for local http.
+    auth_db_path: str = ""
+    auth_public_origins: str = ""
+    auth_cookie_secure: bool = True
+    auth_session_days: int = 30
+    # FastAPI's /docs, /redoc and /openapi.json. Off in production.
+    api_docs_enabled: bool = False
+
     # Agent memory store (optional — empty string means disabled)
     memory_db_path: str = ""
 
@@ -170,6 +180,22 @@ class Settings(BaseSettings):
     # identity=name pairs, comma-separated: a service token's Client ID or a user's email, mapped to the client name
     # used in logs and metrics. Names match [a-z0-9][a-z0-9_.-]{0,31}. Unmapped callers get a generic label.
     mcp_client_names: str = ""
+
+    @field_validator("auth_public_origins")
+    @classmethod
+    def _validate_auth_origins(cls, value: str) -> str:
+        """Each origin is scheme://host[:port], no path, so it compares exactly against the Origin header."""
+        for origin in (o.strip() for o in value.split(",") if o.strip()):
+            if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(:\d+)?", origin):
+                raise ValueError(f"AUTH_PUBLIC_ORIGINS entry {origin!r} must be scheme://host[:port] with no path")
+        return value
+
+    @field_validator("auth_session_days")
+    @classmethod
+    def _validate_session_days(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("AUTH_SESSION_DAYS must be at least 1")
+        return value
 
     @field_validator("upgrade_advisor_public_base_url")
     @classmethod

@@ -210,6 +210,21 @@ class TestSlidingSession:
         with patch("src.api.auth._now", return_value=datetime.now(UTC) + timedelta(days=31)):
             assert client.get("/auth/me").status_code == 401
 
+    def test_a_session_ends_ninety_days_after_sign_in_however_often_used(self, client: TestClient) -> None:
+        _login(client)
+        signed_in = datetime.now(UTC)
+        for day in (25, 50, 75):
+            with patch("src.api.auth._now", return_value=signed_in + timedelta(days=day)):
+                assert client.get("/auth/me").status_code == 200
+        # Near the cap the refreshed cookie lasts only until it: about 5 days, not 30.
+        with patch("src.api.auth._now", return_value=signed_in + timedelta(days=85)):
+            resp = client.get("/auth/me")
+        assert resp.status_code == 200
+        max_age = int(resp.headers["set-cookie"].lower().split("max-age=")[1].split(";")[0])
+        assert 5 * 86400 - 120 <= max_age <= 5 * 86400
+        with patch("src.api.auth._now", return_value=signed_in + timedelta(days=90, minutes=1)):
+            assert client.get("/auth/me").status_code == 401
+
 
 def test_a_full_hasher_queue_answers_503_busy(client: TestClient) -> None:
     from src.auth.login import Busy

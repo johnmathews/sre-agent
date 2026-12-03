@@ -112,6 +112,40 @@ class TestSessions:
         later = T0 + TTL + timedelta(days=1)
         assert store.lookup_session(conn, token, now=later, ttl=TTL, refresh_after=REFRESH_AFTER) is not None
 
+    def test_sliding_never_passes_ninety_days_from_sign_in(self, conn: sqlite3.Connection) -> None:
+        account = store.create_account(conn, "owner", "h", now=T0)
+        token = store.create_session(conn, account.id, now=T0, ttl=TTL)
+        for day in (20, 40, 60, 80):  # used every 20 days: the 30-day window alone would never end
+            found = store.lookup_session(
+                conn, token, now=T0 + timedelta(days=day), ttl=TTL, refresh_after=REFRESH_AFTER
+            )
+            assert found is not None and found.refreshed
+        assert found.expires_at == T0 + store.SESSION_MAX_AGE  # day 80 + 30 is past the cap: clamped to it
+        just_before = T0 + store.SESSION_MAX_AGE - timedelta(seconds=1)
+        assert store.lookup_session(conn, token, now=just_before, ttl=TTL, refresh_after=REFRESH_AFTER) is not None
+        at_cap = T0 + store.SESSION_MAX_AGE
+        assert store.lookup_session(conn, token, now=at_cap, ttl=TTL, refresh_after=REFRESH_AFTER) is None
+        assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+
+    def test_a_ttl_longer_than_the_cap_stops_at_the_cap(self, conn: sqlite3.Connection) -> None:
+        account = store.create_account(conn, "owner", "h", now=T0)
+        token = store.create_session(conn, account.id, now=T0, ttl=timedelta(days=365))
+        found = store.lookup_session(conn, token, now=T0, ttl=timedelta(days=365), refresh_after=REFRESH_AFTER)
+        assert found is not None
+        assert found.expires_at == T0 + store.SESSION_MAX_AGE
+
+    def test_a_session_from_before_the_cap_counts_from_its_sign_in(self, conn: sqlite3.Connection) -> None:
+        # A session written before the cap existed: signed in 91 days ago, refreshed an hour ago, so its own
+        # expires_at is still weeks away. The cap reads created_at, which every session row has.
+        account = store.create_account(conn, "owner", "h", now=T0)
+        token = store.create_session(conn, account.id, now=T0, ttl=TTL)
+        now = T0 + timedelta(days=91)
+        conn.execute(
+            "UPDATE sessions SET refreshed_at = ?, expires_at = ?",
+            ((now - timedelta(hours=1)).isoformat(), (now + timedelta(days=29)).isoformat()),
+        )
+        assert store.lookup_session(conn, token, now=now, ttl=TTL, refresh_after=REFRESH_AFTER) is None
+
     def test_delete_session(self, conn: sqlite3.Connection) -> None:
         account = store.create_account(conn, "owner", "h", now=T0)
         token = store.create_session(conn, account.id, now=T0, ttl=TTL)

@@ -70,10 +70,15 @@ class Account:
     created_at: datetime
 
 
+# However often a session is used, it ends this long after sign-in. The sliding window never passes it.
+SESSION_MAX_AGE = timedelta(days=90)
+
+
 @dataclass(frozen=True)
 class SessionLookup:
     account: Account
     refreshed: bool  # the expiry moved forward: the caller re-sends the cookie
+    expires_at: datetime  # when the session ends, the 90-day cap included
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -203,16 +208,24 @@ def set_disabled(conn: sqlite3.Connection, username: str, *, disabled: bool) -> 
 # ---------------------------------------------------------------------------
 
 
+def _expiry(created_at: datetime, now: datetime, ttl: timedelta) -> datetime:
+    """``ttl`` from ``now``, but never past ``SESSION_MAX_AGE`` from sign-in."""
+    return min(now + ttl, created_at + SESSION_MAX_AGE)
+
+
 def create_session(conn: sqlite3.Connection, account_id: int, *, now: datetime, ttl: timedelta) -> str:
     """Start a session and return its token (the cookie value). Expired sessions are swept first."""
     token = secrets.token_urlsafe(32)
     stamp = _to_str(now)
     with _immediate(conn):
-        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (stamp,))
+        conn.execute(
+            "DELETE FROM sessions WHERE expires_at <= ? OR created_at <= ?",
+            (stamp, _to_str(now - SESSION_MAX_AGE)),
+        )
         conn.execute(
             "INSERT INTO sessions (token_hash, account_id, created_at, refreshed_at, expires_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (hash_token(token), account_id, stamp, stamp, _to_str(now + ttl)),
+            (hash_token(token), account_id, stamp, stamp, _to_str(_expiry(now, now, ttl))),
         )
     return token
 
@@ -220,25 +233,32 @@ def create_session(conn: sqlite3.Connection, account_id: int, *, now: datetime, 
 def lookup_session(
     conn: sqlite3.Connection, token: str, *, now: datetime, ttl: timedelta, refresh_after: timedelta
 ) -> SessionLookup | None:
-    """The live session's account, or None. A session last refreshed ``refresh_after`` ago slides to ``now + ttl``."""
+    """The live session's account, or None.
+
+    A session last refreshed ``refresh_after`` ago slides to ``now + ttl``, but never past ``SESSION_MAX_AGE`` from
+    its sign-in. The cap reads ``created_at``, so it also ends sessions started before the cap existed.
+    """
     token_hash = hash_token(token)
     row = conn.execute(
-        "SELECT s.refreshed_at, s.expires_at, a.* FROM sessions s JOIN accounts a ON a.id = s.account_id "
-        "WHERE s.token_hash = ?",
+        "SELECT s.created_at AS session_created_at, s.refreshed_at, s.expires_at, a.* "
+        "FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = ?",
         (token_hash,),
     ).fetchone()
     if row is None:
         return None
-    if _from_str(row["expires_at"]) <= now or row["disabled"]:
+    signed_in = _from_str(row["session_created_at"])
+    expires_at = min(_from_str(row["expires_at"]), signed_in + SESSION_MAX_AGE)
+    if expires_at <= now or row["disabled"]:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
         return None
     refreshed = now - _from_str(row["refreshed_at"]) >= refresh_after
     if refreshed:
+        expires_at = _expiry(signed_in, now, ttl)
         conn.execute(
             "UPDATE sessions SET refreshed_at = ?, expires_at = ? WHERE token_hash = ?",
-            (_to_str(now), _to_str(now + ttl), token_hash),
+            (_to_str(now), _to_str(expires_at), token_hash),
         )
-    return SessionLookup(account=_account(row), refreshed=refreshed)
+    return SessionLookup(account=_account(row), refreshed=refreshed, expires_at=expires_at)
 
 
 def delete_session(conn: sqlite3.Connection, token: str) -> None:

@@ -20,6 +20,10 @@ credentials.json
 chroma_data/
 .chroma_db/
 
+# Local run data (docker compose bind mounts): accounts store and conversation history
+/auth/
+/conversations/
+
 # IDE
 .idea/
 .vscode/

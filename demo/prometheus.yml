@@ -10,73 +10,73 @@ scrape_configs:
   - job_name: node_exporter
     metrics_path: /metrics/node
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "proxmox", hostname: "proxmox", instance: "proxmox:9100"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "infra", hostname: "infra", instance: "infra:9100"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "media", hostname: "media", instance: "media:9100"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "truenas", hostname: "truenas", instance: "truenas:9100"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "immich", hostname: "immich", instance: "immich:9100"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "prometheus", hostname: "prometheus", instance: "prometheus:9100"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "documents", hostname: "documents", instance: "documents:9100"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "home-assistant", hostname: "home-assistant", instance: "home-assistant:9100"}
 
   - job_name: cadvisor
     metrics_path: /metrics/cadvisor
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "infra", hostname: "infra", instance: "infra:8080"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "media", hostname: "media", instance: "media:8080"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "immich", hostname: "immich", instance: "immich:8080"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "documents", hostname: "documents", instance: "documents:8080"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "prometheus", hostname: "prometheus", instance: "prometheus:8080"}
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {__param_host: "home-assistant", hostname: "home-assistant", instance: "home-assistant:8080"}
 
   - job_name: container-status
     metrics_path: /metrics/containers
     scrape_interval: 30s
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {hostname: "infra", instance: "infra:9105"}
 
   - job_name: pve
     metrics_path: /metrics/pve
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {hostname: "proxmox", instance: "proxmox:9221"}
 
   - job_name: disk-status
     metrics_path: /metrics/disks
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {hostname: "truenas", instance: "truenas:9635"}
 
   - job_name: gatus
     metrics_path: /metrics/gatus
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {hostname: "infra", instance: "infra:8081"}
 
   - job_name: blackbox
     metrics_path: /metrics/blackbox
     honor_labels: true
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {hostname: "infra", instance: "infra:9115"}
 
   - job_name: share-drive
     metrics_path: /metrics/shares
     static_configs:
-      - targets: [fixture:8090]
+      - targets: [fixture:8091]
         labels: {instance: "infra:9110"}

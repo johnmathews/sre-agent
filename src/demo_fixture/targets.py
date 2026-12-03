@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from src.demo_fixture import exporter
 from src.demo_fixture import scenario as s
 
-FIXTURE_ADDRESS = "fixture:8090"  # the fixture server's name on the demo network
+FIXTURE_ADDRESS = "fixture:8091"  # the fixture's scrape port on the demo network (create_scrape_app)
 
 BACKFILL_HOURS = 48
 BACKFILL_DISK_HOURS = 7 * 24  # hdd_power_status looks back up to a week

@@ -1,7 +1,10 @@
 """Run every demo tool against a running fixture homelab, as a demo request would, and print what each answers.
 
-    docker compose -f demo/docker-compose.yml up -d --build
-    DEMO_FIXTURE_URL=http://127.0.0.1:8090 uv run python scripts/demo_check.py
+    docker compose -f demo/docker-compose.yml up -d --build --wait
+    docker compose -f demo/docker-compose.yml --profile check run --rm --build check
+
+The demo network is internal and publishes no port, so the script runs inside it, with
+DEMO_FIXTURE_URL=http://fixture:8090 set by the compose file.
 
 Settings come only from this script (never from .env): the production fields get unusable placeholders, so a
 request that escaped the demo view would fail. The outbound guard is installed as in the server. Exits non-zero
@@ -13,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 CASES: dict[str, list[dict[str, Any]]] = {
@@ -63,10 +67,13 @@ def _settings_env(fixture: str) -> None:
     )
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # import src from the repo or the image
+
+
 async def main() -> int:
     fixture = os.environ.get("DEMO_FIXTURE_URL", "")
     if not fixture:
-        print("Set DEMO_FIXTURE_URL, e.g. http://127.0.0.1:8090", file=sys.stderr)
+        print("Set DEMO_FIXTURE_URL, e.g. http://fixture:8090", file=sys.stderr)
         return 2
     _settings_env(fixture)
     from src.config import Settings, demo_context

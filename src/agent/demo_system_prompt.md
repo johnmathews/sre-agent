@@ -41,7 +41,7 @@ One Proxmox VE node, `pve` (its metrics use `hostname="proxmox"`), with 16 cores
 
 | VMID | Name | Type | Runs |
 | --- | --- | --- | --- |
-| 100 | infra | VM | traefik (reverse proxy), cloudflared, gatus (uptime checks), vaultwarden |
+| 100 | infra | VM | traefik (reverse proxy), syncthing, gatus (uptime checks), vaultwarden |
 | 101 | media | VM | jellyfin, sonarr, radarr, qbittorrent; mounts NFS shares from the NAS |
 | 102 | truenas | VM | the NAS: HDD pools `tank` (4 disks) and `backup` (2 disks) |
 | 103 | home-assistant | VM | homeassistant |

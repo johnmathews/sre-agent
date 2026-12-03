@@ -21,7 +21,15 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from src.demo_fixture import apis, exporter, logs, targets
 from src.demo_fixture import scenario as s
-from src.demo_fixture.server import PROMETHEUS_PATHS, _allowed, create_app  # pyright: ignore[reportPrivateUsage]
+from src.demo_fixture.server import (  # pyright: ignore[reportPrivateUsage]
+    MAX_REPLY_BYTES,
+    PROMETHEUS_PATHS,
+    QueryRefusedError,
+    _allowed,
+    check_query,
+    create_app,
+    create_scrape_app,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = "http://demo-fixtures.test:8099"
@@ -252,15 +260,19 @@ def fixture_app(upstream_calls: list[httpx.Request]) -> Iterator[TestClient]:
 
 
 class TestServer:
-    def test_scrape_paths(self, fixture_app: TestClient) -> None:
-        assert fixture_app.get("/metrics/containers").status_code == 200
-        assert fixture_app.get("/metrics/node", params={"host": "media"}).status_code == 200
-        assert fixture_app.get("/metrics/node", params={"host": s.DOWN_EXPORTER_HOST}).status_code == 503
-        assert fixture_app.get("/metrics/nope").status_code == 404
-
-    def test_backfill_endpoint_streams_to_eof(self, fixture_app: TestClient) -> None:
-        reply = fixture_app.get("/backfill")
+    def test_scrape_paths_are_on_the_scrape_app_only(self, fixture_app: TestClient) -> None:
+        scrape = TestClient(create_scrape_app(clock=lambda: T))
+        assert scrape.get("/metrics/containers").status_code == 200
+        assert scrape.get("/metrics/node", params={"host": "media"}).status_code == 200
+        assert scrape.get("/metrics/node", params={"host": s.DOWN_EXPORTER_HOST}).status_code == 503
+        assert scrape.get("/metrics/nope").status_code == 404
+        reply = scrape.get("/backfill")
         assert reply.status_code == 200 and reply.text.rstrip().endswith("# EOF")
+        assert fixture_app.get("/metrics/containers").status_code == 404
+        assert fixture_app.get("/backfill").status_code == 404
+
+    def test_prometheus_scrapes_the_scrape_port(self) -> None:
+        assert targets.FIXTURE_ADDRESS.endswith(":8091")
 
     def test_reads_are_forwarded_with_their_parameters(
         self, fixture_app: TestClient, upstream_calls: list[httpx.Request]
@@ -404,3 +416,147 @@ def test_rules_and_alerts_agree() -> None:
     firing = {r.name for r in apis.alert_rules(T) if r.state == "firing"}
     active = {a["labels"]["alertname"] for g in apis.grafana_alert_groups(T) for a in g["alerts"]}
     assert firing == active
+
+
+# --- Query limits ---
+
+
+class TestQueryCaps:
+    NOW = T
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"start": str(T - 9 * s.DAY), "end": str(T), "step": "3600"},  # longer than the demo keeps
+            {"start": str(T - 2 * s.DAY), "end": str(T), "step": "1"},  # 172800 points
+            {"start": str(T - 2 * s.DAY), "end": str(T), "step": "0"},
+            {"start": str(T - 2 * s.DAY), "end": str(T), "step": "soon"},
+            {"start": "yesterday", "end": str(T)},
+            {"start": str(T), "end": str(T - 60)},
+            {"start": str(int((T - 9 * s.DAY) * 1e9)), "end": str(int(T * 1e9))},  # Loki nanoseconds, too long
+            {"start": str(T - 9 * s.DAY)},  # no end: until now
+            {"query": '{a="b"}', "limit": "5000"},
+            {"query": '{a="b"}', "limit": "0"},
+            {"query": '{a="b"}', "limit": "many"},
+        ],
+    )
+    def test_refused(self, params: dict[str, str]) -> None:
+        with pytest.raises(QueryRefusedError):
+            check_query(params, self.NOW)
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"query": "up"},
+            {"query": "up", "time": str(T)},
+            {"start": str(T - 7 * s.DAY), "end": str(T), "step": "300"},
+            {"start": str(T - s.HOUR), "end": str(T), "step": "15s"},
+            {"start": "2026-12-03T10:00:00Z", "end": "2026-12-03T15:00:00Z", "step": "1m"},
+            {"start": str(int((T - 6 * s.HOUR) * 1e9)), "end": str(int(T * 1e9)), "limit": "1000"},
+        ],
+    )
+    def test_allowed(self, params: dict[str, str]) -> None:
+        check_query(params, self.NOW)
+
+    def test_a_refused_query_never_reaches_upstream(
+        self, fixture_app: TestClient, upstream_calls: list[httpx.Request]
+    ) -> None:
+        reply = fixture_app.get(
+            "/prometheus/api/v1/query_range",
+            params={"query": "up", "start": str(T - 30 * s.DAY), "end": str(T), "step": "3600"},
+        )
+        assert reply.status_code == 400 and "7 days" in reply.json()["error"]
+        reply = fixture_app.get("/loki/loki/api/v1/query_range", params={"query": '{a="b"}', "limit": "100000"})
+        assert reply.status_code == 400
+        assert upstream_calls == []
+
+
+def _app_with_upstream(handler: Any) -> TestClient:
+    return TestClient(
+        create_app(
+            "http://prom.test:9090",
+            "http://loki.test:3100",
+            clock=lambda: T,
+            upstream_transport=httpx.MockTransport(handler),
+        )
+    )
+
+
+def test_a_reply_over_the_size_limit_is_dropped() -> None:
+    def huge(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"x" * (MAX_REPLY_BYTES + 1))
+
+    with _app_with_upstream(huge) as client:
+        reply = client.get("/prometheus/api/v1/query", params={"query": "up"})
+    assert reply.status_code == 502 and "too large" in reply.text
+
+
+def test_a_slow_upstream_times_out() -> None:
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    with _app_with_upstream(slow) as client:
+        reply = client.get("/loki/loki/api/v1/query", params={"query": '{a="b"}'})
+    assert reply.status_code == 504
+
+
+async def test_the_agent_cannot_reach_the_scrape_port(demo_settings: Any) -> None:
+    from src.agent.demo import DemoEgressRefusedError, install_egress_guard
+    from src.config import demo_context
+
+    install_egress_guard()
+    with demo_context(), pytest.raises(DemoEgressRefusedError):
+        async with httpx.AsyncClient() as client:
+            await client.get("http://demo-fixtures.test:8091/backfill")
+
+
+# --- The compose file: the shape production must have too ---
+
+
+class TestComposeShape:
+    @staticmethod
+    def _compose() -> dict[str, Any]:
+        import yaml
+
+        loaded: dict[str, Any] = yaml.safe_load((ROOT / "demo" / "docker-compose.yml").read_text())
+        return loaded
+
+    def test_one_internal_network_and_no_published_ports(self) -> None:
+        compose = self._compose()
+        assert compose["networks"] == {"demo": {"internal": True}}
+        for name, service in compose["services"].items():
+            assert service["networks"] == ["demo"], name
+            assert "ports" not in service and "network_mode" not in service, name
+
+    def test_every_running_service_is_limited_and_restarts(self) -> None:
+        for name, service in self._compose()["services"].items():
+            if "profiles" in service:
+                continue  # the one-shot check
+            assert service["restart"] == "unless-stopped", name
+            assert service["mem_limit"] and service["cpus"] and service["pids_limit"], name
+
+    def test_prometheus_has_query_limits(self) -> None:
+        command = " ".join(self._compose()["services"]["demo-prometheus"]["command"])
+        for flag in (
+            "--query.max-samples=",
+            "--query.timeout=",
+            "--query.max-concurrency=",
+            "--storage.tsdb.retention.time=7d",
+        ):
+            assert flag in command
+
+    def test_loki_has_query_limits(self) -> None:
+        import yaml
+
+        loki = yaml.safe_load((ROOT / "demo" / "loki.yml").read_text())
+        limits = loki["limits_config"]
+        for key in (
+            "max_query_length",
+            "max_query_series",
+            "max_entries_limit_per_query",
+            "query_timeout",
+            "retention_period",
+        ):
+            assert key in limits
+        assert limits["max_entries_limit_per_query"] <= 1000
+        assert loki["querier"]["max_concurrent"] <= 4

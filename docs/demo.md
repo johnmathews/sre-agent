@@ -86,28 +86,44 @@ schedule, so stored history and live answers always agree:
 - the `tank` disks spin down overnight, and the `backup` disks spin up only for the backup window;
 - two images have newer tags.
 
-Three services run it, on a network shared only with sre-agent:
+Three services run it, on one Docker network marked `internal`, shared only with sre-agent. Nothing on it has a
+route to the internet or to another network, and no service publishes a port:
 
 | Service | What it is |
 | --- | --- |
-| fixture | The sre-agent image running `python -m src.demo_fixture` (port 8090). It answers the Proxmox, PBS and Grafana APIs itself; it passes GET requests for a short list of read-only paths to the demo Prometheus and Loki; it serves the made-up metrics those scrape (`/metrics/<job>`); and it pushes the made-up logs to Loki every 15 seconds. It holds no secret and imports nothing from the server's own code. |
-| demo Prometheus | `prom/prometheus`, scraping only the fixture (`demo/prometheus.yml`, generated from `src/demo_fixture/targets.py`). On its first start it loads two days of history (a week for disk states) from the fixture's `/backfill` with `promtool`. Retention is 7 days. |
+| fixture | The sre-agent image running `python -m src.demo_fixture`, with no secret, importing nothing from the server's own code. Port 8090 is what the agent calls (`DEMO_FIXTURE_URL`): the Proxmox, PBS and Grafana APIs, and GET requests for a short list of read-only Prometheus and Loki paths, passed to the demo Prometheus and Loki within the limits below. Port 8091 serves what the demo Prometheus scrapes (`/metrics/<job>`) and its first-start history (`/backfill`); the outbound guard allows only the agent's port, so no demo tool reaches it. The fixture also pushes the made-up logs to Loki every 15 seconds. |
+| demo Prometheus | `prom/prometheus`, scraping only the fixture (`demo/prometheus.yml`, generated from `src/demo_fixture/targets.py`). On its first start it loads two days of history (a week for disk states) from `/backfill` with `promtool`. Retention is 7 days. |
 | demo Loki | `grafana/loki`, single binary, 7 days of retention (`demo/loki.yml`). The fixture backfills six hours of logs when it starts. |
 
-`DEMO_FIXTURE_URL` points at the fixture service; the agent's settings in a demo request route every backend
+`DEMO_FIXTURE_URL` points at the fixture's port 8090; the agent's settings in a demo request route every backend
 through it (`/prometheus`, `/loki`, `/proxmox`, `/pbs`, `/grafana`).
+
+### Limits
+
+A visitor's question becomes the model's query, so each layer caps what one query can cost:
+
+| Where | Limit |
+| --- | --- |
+| fixture proxy (`check_query`) | Refuses a range over 8 days, more than 11,000 points, or more than 1,000 log lines, before anything is forwarded. Waits at most 12 seconds for an answer and drops one over 4 MB. The refusal says what to change, so the model can retry. |
+| demo Prometheus | `--query.max-samples=2000000`, `--query.timeout=10s`, `--query.max-concurrency=4`. |
+| demo Loki | `limits_config`: 193h query length and lookback, 500 series, 1,000 lines, 10 s timeout, a parallelism of 2 and 2 concurrent queries; ingestion and stream caps. |
+| every container | `mem_limit` (fixture 128 MB, Prometheus and Loki 256 MB each), `cpus` (0.5, 1, 1), `pids_limit: 128`, `restart: unless-stopped`. |
+
+`tests/test_demo_fixture.py` checks the proxy's limits and reads `demo/docker-compose.yml` and `demo/loki.yml` for
+the internal network, the missing published ports and every limit above. Production must have the same shape.
 
 ## Running it locally
 
 ```bash
 docker compose -f demo/docker-compose.yml up -d --build --wait
-DEMO_FIXTURE_URL=http://127.0.0.1:8090 PYTHONPATH=. uv run python scripts/demo_check.py
+docker compose -f demo/docker-compose.yml --profile check run --rm --build check
 ```
 
-`scripts/demo_check.py` runs every demo tool as a demo request against the stack, with placeholder production
-settings and the outbound guard installed, and prints each answer. It exits non-zero when a tool raises, answers
-with an error, or has no case. `tests/test_demo_fixture.py` covers the scenario, exporters, logs, backfill and server
-without Docker, and runs the Proxmox, PBS and Grafana tools against the fixture app.
+`scripts/demo_check.py` runs every demo tool as a demo request against the stack, from inside the demo network,
+with placeholder production settings and the outbound guard installed, and prints each answer. It exits non-zero
+when a tool raises, answers with an error, or has no case. `tests/test_demo_fixture.py` covers the scenario,
+exporters, logs, backfill, server and limits without Docker, and runs the Proxmox, PBS and Grafana tools against the
+fixture app.
 
 ## Client addresses
 

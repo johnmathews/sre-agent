@@ -66,8 +66,29 @@ system prompt. Details: [docs/demo.md](../docs/demo.md), "The fixture homelab".
   - a backup that succeeds;
   - the fixture importing production settings.
 
+## Review round 1
+
+The coordinator's review asked for two changes, both done:
+
+- **Query limits.** A visitor's question becomes the model's query, and the default Prometheus allows 50 million
+  samples in a container capped at 256 MB. The fixture's proxy now refuses ranges over 8 days, more than 11,000
+  points or 1,000 log lines, with a message the model can act on, waits at most 12 seconds and drops replies over
+  4 MB. The demo Prometheus and Loki have query limits of their own, and every container has memory, CPU and
+  process limits and restarts on failure.
+- **An internal network.** The three services share one Docker network marked `internal`, with no published ports
+  and no route out. The local check now runs as a one-shot compose service inside that network.
+
+It also suggested keeping `/backfill` out of the agent's reach. The fixture now serves two ports: the agent's (8090)
+and the one the demo Prometheus scrapes (8091), which the outbound guard refuses because the port differs. Two
+other suggestions were changed rather than taken: `api/v1/targets` stays, because `scrape_targets` reads it, and
+"gatus" stays in the prompt, because the demo's Gatus metrics feed `service_health`. The banned-terms test gained
+real-setup names instead: nanoclaw, tailscale, cloudflared (the demo's `infra` now runs syncthing), unbound,
+key-server. Mutation checks: each of twelve faults in the new limits, the port split and the compose shape failed a
+test.
+
 ## Next
 
 - W12c: the web UI's "Try the demo", the nginx allowlist entry for `/auth/demo`, and a CSP.
-- W12d: the infra lines for lane edge. These are the three services on a network shared only with sre-agent, with
-  no published ports, memory limits, the `DEMO_*` settings, and the fixture name resolving only to the fixture.
+- W12d: the infra lines for lane edge. These are the three services on an internal network shared only with
+  sre-agent, with no published ports, the same limits as `demo/docker-compose.yml`, the `DEMO_*` settings, and the
+  fixture name resolving only to the fixture.

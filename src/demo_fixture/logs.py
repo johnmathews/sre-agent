@@ -35,10 +35,7 @@ _ORDINARY: dict[str, tuple[str, ...]] = {
         '"POST /api/documents/post_document/ HTTP/2.0" 200 311 "paperless@docker" 230ms',
         '"GET /alive HTTP/2.0" 200 2 "vaultwarden@docker" 3ms',
     ),
-    "cloudflared": (
-        "Updated to new configuration version=42",
-        "Registered tunnel connection connIndex=0 protocol=quic",
-    ),
+    "syncthing": ('INFO: Completed initial scan of sendreceive folder "Documents"', "INFO: Device connected"),
     "gatus": ("[watchdog] All endpoints healthy",),
     "vaultwarden": ("[vaultwarden::api::notifications] Accepted websocket connection",),
     "jellyfin": (

@@ -99,7 +99,7 @@ class Container:
 
 CONTAINERS: tuple[Container, ...] = (
     Container("infra", "traefik", "traefik", "v3.2.1", "v3.3.0", False, 20),
-    Container("infra", "cloudflared", "cloudflare/cloudflared", "2024.12.1", "2024.12.1", False, 300),
+    Container("infra", "syncthing", "syncthing/syncthing", "1.28.1", "1.28.1", False, 300),
     Container("infra", "gatus", "twinproduction/gatus", "v5.13.1", "v5.13.1", False, 120),
     Container("infra", "vaultwarden", "vaultwarden/server", "1.32.5", "1.32.5", True, 600),
     Container("media", "jellyfin", "jellyfin/jellyfin", "10.10.3", "10.10.3", True, 90),

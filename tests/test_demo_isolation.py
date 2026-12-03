@@ -444,6 +444,12 @@ class TestDemoPrompt:
             "open-webui",
             "80+ services",
             "Ansible",
+            "nanoclaw",
+            "tailscale",
+            "cloudflared",
+            "jellyfin lxc",
+            "unbound",
+            "key-server",
         ],
     )
     def test_it_mentions_nothing_only_production_has(self, production_only: str) -> None:

@@ -38,7 +38,8 @@ server {
     }
 
     # Proxy the UI's API paths to the FastAPI backend, stripping the /api prefix.
-    # The list is what web/src/api/ calls, plus the Upgrade Advisor's approval
+    # The list is what web/src/api/ calls (sign-in included: /api/auth/login,
+    # /api/auth/logout, /api/auth/me), plus the Upgrade Advisor's approval
     # pages (the emailed link is https://<ui host>/api/upgrades/batches/<id>).
     # tests/test_web_nginx.py pins it; a new UI endpoint is added here too. A regex
     # location wins over the /api/ prefix above, and nginx matches the normalised
@@ -51,7 +52,7 @@ server {
     #
     # 127.0.0.11 is Docker's embedded DNS resolver inside a user-defined
     # network. Override via a custom nginx config mount if running elsewhere.
-    location ~ ^/api/(health|ask/stream|conversations(/[^/]+)?|upgrades/batches/[^/]+(/view)?)$ {
+    location ~ ^/api/(health|ask/stream|conversations(/[^/]+)?|auth/(login|logout|me)|upgrades/batches/[^/]+(/view)?)$ {
         resolver 127.0.0.11 ipv6=off valid=30s;
         set $api_upstream "${API_UPSTREAM}";
 

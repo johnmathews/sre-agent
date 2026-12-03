@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useChatStore } from '../stores/chat'
 import { useTheme } from '../composables/useTheme'
+import { useAuthStore } from '../stores/auth'
 import HealthPanel from './HealthPanel.vue'
 import ConversationList from './ConversationList.vue'
 import ConversationSearch from './ConversationSearch.vue'
@@ -15,6 +16,7 @@ const emit = defineEmits<{
 
 const chat = useChatStore()
 const { theme, toggle } = useTheme()
+const auth = useAuthStore()
 
 function handleNewConversation() {
   chat.startNewConversation()
@@ -24,7 +26,7 @@ function handleNewConversation() {
 
 <template>
   <aside
-    class="flex h-full flex-col gap-4 bg-gray-100 p-4 text-gray-800 dark:bg-gray-900 dark:text-gray-200"
+    class="sidebar-area flex h-full flex-col gap-4 bg-gray-100 px-4 text-gray-800 dark:bg-gray-900 dark:text-gray-200"
   >
     <div class="flex items-center justify-between">
       <h1 class="text-xl font-semibold">SRE Agent</h1>
@@ -77,5 +79,20 @@ function handleNewConversation() {
     <div class="min-h-0 flex-1 overflow-y-auto">
       <ConversationList @selected="isMobile && emit('close')" />
     </div>
+
+    <div class="flex items-center justify-between gap-2 border-t border-gray-200 pt-3 text-sm dark:border-gray-800">
+      <span class="min-w-0 truncate text-gray-600 dark:text-gray-400">
+        Signed in as <span class="font-medium text-gray-800 dark:text-gray-200">{{ auth.username }}</span>
+      </span>
+      <button
+        class="shrink-0 cursor-pointer rounded px-2 py-1 text-gray-700 hover:bg-gray-200 dark:text-gray-200 dark:hover:bg-gray-800"
+        @click="auth.signOut()"
+      >
+        Sign out
+      </button>
+    </div>
+    <p v-if="auth.signOutFailed" role="alert" class="text-sm text-red-700 dark:text-red-300">
+      Sign-out failed. Try again.
+    </p>
   </aside>
 </template>

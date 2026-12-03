@@ -1,11 +1,11 @@
 """Login and the session requirement through the real app (no signed-in override)."""
 
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import argon2
 import pytest
@@ -190,6 +190,35 @@ class TestLockout:
             client.cookies.set(name, value)
         # The owner's browser carries its device cookie, so its own counter applies.
         assert _login(client).status_code == 200
+
+
+class TestSlidingSession:
+    def test_a_session_used_after_a_day_slides_and_resends_the_cookie(self, client: TestClient) -> None:
+        _login(client)
+        assert "set-cookie" not in client.get("/auth/me").headers  # fresh: nothing to refresh
+
+        later = datetime.now(UTC) + timedelta(days=2)
+        with patch("src.api.auth._now", return_value=later):
+            resp = client.get("/auth/me")
+        assert resp.status_code == 200
+        cookie = resp.headers["set-cookie"].lower()
+        assert cookie.startswith("__host-sre_session=")
+        assert "max-age=2592000" in cookie
+
+    def test_an_expired_session_is_401(self, client: TestClient) -> None:
+        _login(client)
+        with patch("src.api.auth._now", return_value=datetime.now(UTC) + timedelta(days=31)):
+            assert client.get("/auth/me").status_code == 401
+
+
+def test_a_full_hasher_queue_answers_503_busy(client: TestClient) -> None:
+    from src.auth.login import Busy
+
+    with patch("src.api.auth.login", AsyncMock(return_value=Busy())):
+        resp = _login(client)
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["reason"] == "busy"
+    assert resp.headers["Retry-After"] == "1"
 
 
 class TestApiDocs:

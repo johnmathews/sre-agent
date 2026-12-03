@@ -86,6 +86,8 @@ _MAPPING: dict[str, tuple[str, str, str]] = {
     "ConversationSearchResult": ("src.api.main", "ConversationSearchResult", "response"),
     "SearchMatch": ("src.api.main", "SearchMatch", "response"),
     "ConversationTurn": ("src.agent.history", "Turn", "response"),
+    "LoginRequest": ("src.api.auth", "LoginRequest", "request"),
+    "AccountResponse": ("src.api.auth", "AccountResponse", "response"),
 }
 
 
@@ -138,9 +140,11 @@ def test_stream_event_types_match_ui() -> None:
 def test_error_reasons_the_ui_checks_exist_on_the_server() -> None:
     """The UI special-cases some `reason` values; each must still be one the server sends."""
     from src.agent.agent_errors import AgentErrorReason
+    from src.api.auth import AuthErrorReason
 
     source = "\n".join(p.read_text() for p in sorted(WEB_API.rglob("*")) if p.suffix in {".ts", ".vue"})
     checked = set(re.findall(r"reason\s*===\s*'([^']+)'", source))
     assert checked, "the UI checks no error reasons; drop this test or fix the pattern"
-    unknown = sorted(checked - {r.value for r in AgentErrorReason})
+    server = {r.value for r in AgentErrorReason} | {r.value for r in AuthErrorReason}
+    unknown = sorted(checked - server)
     assert not unknown, f"the UI checks reasons the server never sends: {unknown}"

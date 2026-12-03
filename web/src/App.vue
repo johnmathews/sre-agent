@@ -2,9 +2,14 @@
 import { ref, onUnmounted, onMounted, watch } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatWindow from './components/ChatWindow.vue'
+import SignIn from './components/SignIn.vue'
 import { useTheme } from './composables/useTheme'
+import { useAuthStore } from './stores/auth'
 
 useTheme()
+
+const auth = useAuthStore()
+void auth.check()
 
 const SIDEBAR_MIN = 200
 const SIDEBAR_MAX = 600
@@ -96,6 +101,14 @@ function stopDrag() {
 
 <template>
   <div
+    v-if="auth.status === 'checking'"
+    class="w-screen bg-gray-50 dark:bg-gray-900"
+    style="height: 100dvh"
+    aria-busy="true"
+  />
+  <SignIn v-else-if="auth.status !== 'signed-in'" />
+  <div
+    v-else
     class="flex w-screen overflow-hidden"
     :class="{ 'select-none': isDragging }"
     style="height: 100dvh; min-height: 100dvh"

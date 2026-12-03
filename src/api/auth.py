@@ -11,6 +11,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Annotated
 
 import argon2
@@ -29,6 +30,17 @@ DEVICE_COOKIE = "sre_device"
 DEVICE_COOKIE_MAX_AGE = 365 * 24 * 3600
 REFRESH_AFTER = timedelta(days=1)
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class AuthErrorReason(StrEnum):
+    """The ``detail.reason`` of every refusal here; the web UI branches on some (tests/test_web_contract.py)."""
+
+    UNAVAILABLE = "auth_unavailable"  # 503: no AUTH_DB_PATH
+    AUTH = "auth"  # 401: no live session
+    ORIGIN = "origin"  # 403: a write from an origin outside AUTH_PUBLIC_ORIGINS
+    INVALID = "invalid"  # 401 on login: wrong username or password
+    LOCKED = "locked"  # 423 on login: too many failures
+    BUSY = "busy"  # 503 on login: the password hasher's queue is full
 
 
 @dataclass
@@ -77,7 +89,9 @@ def _now() -> datetime:
 def _state(request: Request) -> AuthState:
     state: AuthState | None = getattr(request.app.state, "auth", None)
     if state is None:
-        raise HTTPException(status_code=503, detail={"reason": "auth_unavailable", "message": "Login is not set up"})
+        raise HTTPException(
+            status_code=503, detail={"reason": AuthErrorReason.UNAVAILABLE, "message": "Login is not set up"}
+        )
     return state
 
 
@@ -85,7 +99,9 @@ def _check_origin(request: Request, state: AuthState) -> None:
     if request.method in SAFE_METHODS:
         return
     if request.headers.get("origin") not in state.origins:
-        raise HTTPException(status_code=403, detail={"reason": "origin", "message": "Request origin not allowed"})
+        raise HTTPException(
+            status_code=403, detail={"reason": AuthErrorReason.ORIGIN, "message": "Request origin not allowed"}
+        )
 
 
 def _set_session_cookie(response: Response, state: AuthState, token: str) -> None:
@@ -111,7 +127,7 @@ def require_account(request: Request, response: Response) -> store.Account:
         else None
     )
     if found is None:
-        raise HTTPException(status_code=401, detail={"reason": "auth", "message": "Sign in to continue"})
+        raise HTTPException(status_code=401, detail={"reason": AuthErrorReason.AUTH, "message": "Sign in to continue"})
     if found.refreshed and token:
         _set_session_cookie(response, state, token)
     request.state.account = found.account
@@ -166,7 +182,7 @@ async def login_endpoint(body: LoginRequest, request: Request) -> Response:
         return JSONResponse(
             {
                 "detail": {
-                    "reason": "locked",
+                    "reason": AuthErrorReason.LOCKED,
                     "message": "Too many failed attempts",
                     "retry_after": result.retry_after_seconds,
                 }
@@ -176,13 +192,15 @@ async def login_endpoint(body: LoginRequest, request: Request) -> Response:
         )
     if isinstance(result, Busy):
         return JSONResponse(
-            {"detail": {"reason": "busy", "message": "Try again in a moment"}},
+            {"detail": {"reason": AuthErrorReason.BUSY, "message": "Try again in a moment"}},
             status_code=503,
             headers={"Retry-After": "1"},
         )
     assert isinstance(result, Invalid)
     logger.info("login failed")
-    return JSONResponse({"detail": {"reason": "invalid", "message": "Wrong username or password"}}, status_code=401)
+    return JSONResponse(
+        {"detail": {"reason": AuthErrorReason.INVALID, "message": "Wrong username or password"}}, status_code=401
+    )
 
 
 @router.post("/logout", status_code=204)

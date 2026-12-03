@@ -934,6 +934,16 @@ available"), so that Grafana does not push them itself. `src/digests/`, schedule
   nothing. Metrics: `sre_assistant_image_digest_runs_total{status}` (sent, skipped, error) and
   `sre_assistant_image_digest_last_success_timestamp` (seeded from the store at startup).
 
+## Accounts and sign-in
+
+The web UI's routes (`/ask*`, `/conversations*`, `/report`) need a signed-in account; `/health` stays
+open and `/mcp` keeps its own Access check. Accounts, hashed session tokens and the login lockout live
+in a SQLite store at `AUTH_DB_PATH` (`src/auth/`), and `src/api/auth.py` adds `/auth/login`,
+`/auth/logout`, `/auth/me` and the `require_account` dependency. Without `AUTH_DB_PATH` those routes
+answer 503. Writes must carry an `Origin` in `AUTH_PUBLIC_ORIGINS`. The FastAPI docs routes answer
+404 unless `API_DOCS_ENABLED`. Details, the lockout trade-off and the account CLI:
+[auth.md](auth.md).
+
 ## Configuration
 
 Settings are loaded from environment variables via `pydantic-settings`. The `Settings` class in `src/config.py` defines

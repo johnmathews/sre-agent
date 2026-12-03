@@ -34,6 +34,24 @@ export class NetworkError extends Error {
   }
 }
 
+/**
+ * Called when any API call answers 401 with reason 'auth' (the session is
+ * gone: expired, signed out elsewhere, or the account disabled). The auth
+ * store registers it and shows the sign-in screen.
+ */
+let onSignedOut: (() => void) | null = null
+
+export function setSignedOutHandler(handler: (() => void) | null): void {
+  onSignedOut = handler
+}
+
+/** Report a 401 response; signs the UI out when the session has ended. */
+export function noteUnauthorized(status: number, body: unknown): void {
+  if (status !== 401) return
+  const reason = (body as { detail?: { reason?: unknown } } | undefined)?.detail?.reason
+  if (reason === 'auth') onSignedOut?.()
+}
+
 type JsonBody = Record<string, unknown> | unknown[] | null
 
 type JsonRequestInit = Omit<RequestInit, 'body'> & {
@@ -85,6 +103,7 @@ export async function apiJson<T>(
     } catch {
       // body wasn't JSON
     }
+    noteUnauthorized(res.status, detail)
     throw new ApiError(res.status, `HTTP ${res.status} on ${path}`, detail)
   }
 

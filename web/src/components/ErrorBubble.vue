@@ -49,7 +49,7 @@ const explanation = computed(() => {
       return 'The streaming reply was interrupted (likely a network handoff or timeout). The reply may have been saved on the server — retrying will check.'
     case 'http-4xx':
       if (props.error.status === 401)
-        return 'Your authenticated session is no longer valid. Reload the page to re-authenticate.'
+        return 'Your session ended. Sign in again, then retry.'
       if (props.error.status === 429)
         return 'Too many requests in a short window. Wait a few seconds and retry.'
       return 'The agent rejected the request. Retrying without changes is unlikely to help — check the details.'

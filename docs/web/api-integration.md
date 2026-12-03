@@ -17,13 +17,38 @@ real origin.
 | PATCH  | `/conversations/{id}`          | Rename                          |
 | DELETE | `/conversations/{id}`          | Delete                          |
 | GET    | `/conversations/search?q=...`  | Full-text search                |
+| GET    | `/auth/me`                     | Who is signed in (on load)      |
+| POST   | `/auth/login`                  | Sign in                         |
+| POST   | `/auth/logout`                 | Sign out                        |
 
-All JSON payloads match the Pydantic models in `src/api/main.py`. See
-`web/src/api/*.ts` for the corresponding TypeScript types.
+All JSON payloads match the Pydantic models in `src/api/main.py` and
+`src/api/auth.py`. See `web/src/api/*.ts` for the corresponding TypeScript types.
 `tests/test_web_contract.py` checks the two against each other, along with
 the stream event types and the error `reason` values the UI special-cases,
 so a change to either side that breaks the other fails CI. Change both in
 the same PR.
+
+## Sign-in
+
+Every route above except `/health` needs a session (`docs/auth.md`). The
+session is an HttpOnly cookie, so the UI never reads it; the browser sends it
+on its own because every call is same-origin.
+
+- On load, `App.vue` calls `useAuthStore().check()` (`GET /auth/me`) and shows
+  nothing until it answers. Signed in: the app. 401: the sign-in form
+  (`SignIn.vue`). 503 `auth_unavailable`: "Sign-in is not set up on this
+  server." Anything else: "Couldn't reach the server" with Retry.
+- The form maps the login refusals: 401 `invalid` → "Wrong username or
+  password.", 423 `locked` → "Try again in N minutes" (from `retry_after`),
+  503 `busy` → "The server is busy". It clears the password after each try.
+- Any call that answers 401 with `detail.reason === "auth"` (the session
+  expired, was ended by a password change, or the account was disabled)
+  returns the UI to the sign-in form: `apiJson` and `streamAsk` both report it
+  through `noteUnauthorized` in `src/api/client.ts`.
+- The sidebar's last row shows "Signed in as …" and Sign out
+  (`POST /auth/logout`). If sign-out fails the UI stays signed in and says so.
+- The browser sends `Origin` on every POST, PATCH and DELETE; the server refuses
+  writes from an origin outside `AUTH_PUBLIC_ORIGINS` with 403 `origin`.
 
 ## Streaming (SSE over POST)
 
@@ -133,7 +158,7 @@ button). All classifications live in `src/api/stream.ts` as
 |---|---|---|---|---|
 | `network-before-headers` | `fetch()` rejects (DNS, TLS, offline) | 1× with 1s backoff | — | If still failing: ErrorBubble "Couldn't reach the agent" + Retry |
 | `network-midstream` | `reader.read()` rejects after some bytes; clean stream close with no `answer` event | 1× **after** persisted-answer recovery attempt | Yes — `GET /conversations/:session_id` and surface persisted assistant turn if found | ErrorBubble "Connection dropped mid-reply" + Retry |
-| `http-4xx` | Status 400-499 from `/ask/stream` | No | — | ErrorBubble with status; 401 → "Session expired"; 429 → "Rate limited" |
+| `http-4xx` | Status 400-499 from `/ask/stream` | No | — | ErrorBubble with status; 401 → "Session expired" (and a 401 `auth` also returns to the sign-in form); 429 → "Rate limited" |
 | `http-5xx` | Status 500+ from `/ask/stream` | 1× with 1s backoff | — | ErrorBubble "Agent unavailable (HTTP 5xx)" + Retry |
 | `sse-error-event` | Backend emits `{type: "error"}` | No | — | ErrorBubble "Agent reported an error" + Retry; cause shown under Details |
 | `no-body` | 200 OK but `res.body` is null (proxy bug) | No | — | ErrorBubble "Empty response from agent" |

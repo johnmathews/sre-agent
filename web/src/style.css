@@ -60,6 +60,14 @@ select {
   }
 }
 
+/* Sidebar — its last row (Signed in as … / Sign out) sits at the bottom of the
+   screen, so keep it clear of the home indicator and the status bar when the
+   sidebar slides over the chat on a phone. */
+.sidebar-area {
+  padding-block-start: max(1rem, var(--safe-area-inset-top, env(safe-area-inset-top)));
+  padding-block-end: max(1rem, var(--safe-area-inset-bottom, env(safe-area-inset-bottom)));
+}
+
 /* Mobile header — clear the iOS status bar when viewport-fit=cover is on
    AND the page is in standalone PWA mode (apple-mobile-web-app-capable=yes
    in index.html). Without the PWA meta tags iOS launches the bookmark in

@@ -49,6 +49,8 @@ services:
     volumes:
       - chroma_data:/app/.chroma_db
       - ${CONVERSATION_HISTORY_HOST_DIR:-./conversations}:/app/conversations
+      # Accounts and sessions for the web UI sign-in (AUTH_DB_PATH, docs/auth.md); owned by 1001:1001
+      - ${AUTH_HOST_DIR:-./auth}:/app/auth
       # Claude Agent SDK: OAuth credentials for LLM_PROVIDER=anthropic.
       # Read-write so the CLI can auto-refresh short-lived OAuth access tokens.
       # Harmless empty-dir mount when using LLM_PROVIDER=openai.

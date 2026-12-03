@@ -5,6 +5,11 @@
 - Node 22+ and npm 10+
 - The backend running at `http://localhost:8000` (`make serve` at the repo
   root) — only needed for live chat; the E2E test suite mocks the backend.
+  The UI needs a signed-in account (`docs/auth.md`). For the dev server, set
+  `AUTH_DB_PATH` to a local file (e.g. `~/.local/share/sre-agent/dev/auth.db`),
+  `AUTH_PUBLIC_ORIGINS=http://localhost:5173` and `AUTH_COOKIE_SECURE=false` in
+  `.env`, then create an account with
+  `uv run python -m src.auth --db "$AUTH_DB_PATH" add <username>`.
 
 From the repo root, `make web-install` runs `npm ci` and installs the
 Playwright browsers, `make web-dev` starts Vite, `make web-lint` runs ESLint,

@@ -3,12 +3,14 @@
 import glob
 import json
 import os
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from src.agent.history import (
+    ALL_OWNERS,
     _derive_title,
     _langchain_messages_to_turns,
     delete_conversation,
@@ -18,6 +20,7 @@ from src.agent.history import (
     load_turns,
     load_turns_as_langchain_messages,
     migrate_history_files,
+    owned_by,
     rename_conversation,
     save_turn,
     search_conversations,
@@ -35,6 +38,14 @@ def _read(filepath: str) -> dict[str, Any]:
     with open(filepath) as f:
         data: dict[str, Any] = json.load(f)
     return data
+
+
+@pytest.fixture(autouse=True)
+def _operator() -> Iterator[None]:
+    """These tests exercise the store itself, as the operator: every file, and new files record no owner.
+    Ownership has its own tests (test_history_ownership.py)."""
+    with owned_by(ALL_OWNERS):
+        yield
 
 
 class TestDeriveTitle:
@@ -314,17 +325,17 @@ class TestFormatHistoryAsPrompt:
 
 class TestListConversations:
     def test_empty_dir(self, tmp_path: Any) -> None:
-        assert list_conversations(str(tmp_path)) == []
+        assert list_conversations(str(tmp_path), owner=ALL_OWNERS) == []
 
     def test_missing_dir(self, tmp_path: Any) -> None:
-        assert list_conversations(str(tmp_path / "nope")) == []
+        assert list_conversations(str(tmp_path / "nope"), owner=ALL_OWNERS) == []
 
     def test_returns_metadata(self, tmp_path: Any) -> None:
         history_dir = str(tmp_path)
         save_turn(history_dir, "s1", "user", "question 1", "gpt-4o", "openai")
         save_turn(history_dir, "s2", "user", "question 2", "claude-sonnet", "anthropic")
 
-        result = list_conversations(history_dir)
+        result = list_conversations(history_dir, owner=ALL_OWNERS)
         assert len(result) == 2
         ids = {c["session_id"] for c in result}
         assert ids == {"s1", "s2"}
@@ -341,7 +352,7 @@ class TestListConversations:
         time.sleep(0.02)
         save_turn(history_dir, "newest", "user", "new", "m", "openai")
 
-        result = list_conversations(history_dir)
+        result = list_conversations(history_dir, owner=ALL_OWNERS)
         assert [c["session_id"] for c in result] == ["newest", "middle", "oldest"]
 
     def test_skips_corrupted_files(self, tmp_path: Any) -> None:
@@ -351,67 +362,67 @@ class TestListConversations:
         with open(os.path.join(history_dir, "2026_bad.json"), "w") as f:
             _ = f.write("not json")
 
-        result = list_conversations(history_dir)
+        result = list_conversations(history_dir, owner=ALL_OWNERS)
         assert len(result) == 1
         assert result[0]["session_id"] == "good"
 
 
 class TestGetConversation:
     def test_returns_none_for_missing(self, tmp_path: Any) -> None:
-        assert get_conversation(str(tmp_path), "nope") is None
+        assert get_conversation(str(tmp_path), "nope", owner=ALL_OWNERS) is None
 
     def test_returns_full_payload(self, tmp_path: Any) -> None:
         history_dir = str(tmp_path)
         save_turn(history_dir, "s1", "user", "question", "m", "openai")
         save_turn(history_dir, "s1", "assistant", "answer", "m", "openai")
 
-        result = get_conversation(history_dir, "s1")
+        result = get_conversation(history_dir, "s1", owner=ALL_OWNERS)
         assert result is not None
         assert result["session_id"] == "s1"
         assert len(result["turns"]) == 2
 
     def test_rejects_path_traversal(self, tmp_path: Any) -> None:
-        assert get_conversation(str(tmp_path), "../etc/passwd") is None
+        assert get_conversation(str(tmp_path), "../etc/passwd", owner=ALL_OWNERS) is None
 
 
 class TestDeleteConversation:
     def test_removes_file(self, tmp_path: Any) -> None:
         history_dir = str(tmp_path)
         save_turn(history_dir, "s1", "user", "q", "m", "openai")
-        assert delete_conversation(history_dir, "s1") is True
+        assert delete_conversation(history_dir, "s1", owner=ALL_OWNERS) is True
         assert load_turns(history_dir, "s1") == []
 
     def test_returns_false_for_missing(self, tmp_path: Any) -> None:
-        assert delete_conversation(str(tmp_path), "nope") is False
+        assert delete_conversation(str(tmp_path), "nope", owner=ALL_OWNERS) is False
 
     def test_rejects_path_traversal(self, tmp_path: Any) -> None:
-        assert delete_conversation(str(tmp_path), "../etc/passwd") is False
+        assert delete_conversation(str(tmp_path), "../etc/passwd", owner=ALL_OWNERS) is False
 
 
 class TestRenameConversation:
     def test_updates_title(self, tmp_path: Any) -> None:
         history_dir = str(tmp_path)
         save_turn(history_dir, "s1", "user", "original question", "m", "openai")
-        assert rename_conversation(history_dir, "s1", "My custom title") is True
+        assert rename_conversation(history_dir, "s1", "My custom title", owner=ALL_OWNERS) is True
 
-        convo = get_conversation(history_dir, "s1")
+        convo = get_conversation(history_dir, "s1", owner=ALL_OWNERS)
         assert convo is not None
         assert convo["title"] == "My custom title"
 
     def test_strips_whitespace(self, tmp_path: Any) -> None:
         history_dir = str(tmp_path)
         save_turn(history_dir, "s1", "user", "q", "m", "openai")
-        _ = rename_conversation(history_dir, "s1", "   spaced   ")
+        _ = rename_conversation(history_dir, "s1", "   spaced   ", owner=ALL_OWNERS)
 
-        convo = get_conversation(history_dir, "s1")
+        convo = get_conversation(history_dir, "s1", owner=ALL_OWNERS)
         assert convo is not None
         assert convo["title"] == "spaced"
 
     def test_returns_false_for_missing(self, tmp_path: Any) -> None:
-        assert rename_conversation(str(tmp_path), "nope", "title") is False
+        assert rename_conversation(str(tmp_path), "nope", "title", owner=ALL_OWNERS) is False
 
     def test_rejects_path_traversal(self, tmp_path: Any) -> None:
-        assert rename_conversation(str(tmp_path), "../etc", "title") is False
+        assert rename_conversation(str(tmp_path), "../etc", "title", owner=ALL_OWNERS) is False
 
 
 class TestMigrateHistoryFiles:
@@ -570,37 +581,37 @@ class TestSearchConversations:
     def test_search_by_title(self, tmp_path: Any) -> None:
         save_turn(str(tmp_path), "s1", "user", "What is the CPU usage?", "m", "p")
         save_turn(str(tmp_path), "s1", "assistant", "CPU is at 73%.", "m", "p")
-        results = search_conversations(str(tmp_path), "CPU")
+        results = search_conversations(str(tmp_path), "CPU", owner=ALL_OWNERS)
         assert len(results) == 1
         assert results[0]["session_id"] == "s1"
 
     def test_search_by_turn_content(self, tmp_path: Any) -> None:
         save_turn(str(tmp_path), "s1", "user", "Check disk status", "m", "p")
         save_turn(str(tmp_path), "s1", "assistant", "ZFS pool is healthy with 4TB free.", "m", "p")
-        results = search_conversations(str(tmp_path), "ZFS")
+        results = search_conversations(str(tmp_path), "ZFS", owner=ALL_OWNERS)
         assert len(results) == 1
         assert any("ZFS" in m["snippet"] for m in results[0]["matches"])
 
     def test_search_case_insensitive(self, tmp_path: Any) -> None:
         save_turn(str(tmp_path), "s1", "user", "Prometheus query", "m", "p")
-        results = search_conversations(str(tmp_path), "prometheus")
+        results = search_conversations(str(tmp_path), "prometheus", owner=ALL_OWNERS)
         assert len(results) == 1
 
     def test_search_no_results(self, tmp_path: Any) -> None:
         save_turn(str(tmp_path), "s1", "user", "Check disk status", "m", "p")
-        results = search_conversations(str(tmp_path), "kubernetes")
+        results = search_conversations(str(tmp_path), "kubernetes", owner=ALL_OWNERS)
         assert len(results) == 0
 
     def test_search_empty_query(self, tmp_path: Any) -> None:
         save_turn(str(tmp_path), "s1", "user", "Check disk status", "m", "p")
-        results = search_conversations(str(tmp_path), "")
+        results = search_conversations(str(tmp_path), "", owner=ALL_OWNERS)
         assert len(results) == 0
 
     def test_search_multiple_conversations(self, tmp_path: Any) -> None:
         save_turn(str(tmp_path), "s1", "user", "CPU spike on node1", "m", "p")
         save_turn(str(tmp_path), "s2", "user", "CPU alert firing", "m", "p")
         save_turn(str(tmp_path), "s3", "user", "Disk usage check", "m", "p")
-        results = search_conversations(str(tmp_path), "CPU")
+        results = search_conversations(str(tmp_path), "CPU", owner=ALL_OWNERS)
         assert len(results) == 2
         session_ids = {r["session_id"] for r in results}
         assert session_ids == {"s1", "s2"}
@@ -609,7 +620,7 @@ class TestSearchConversations:
         long_content = "A" * 100 + "TARGET_WORD" + "B" * 100
         save_turn(str(tmp_path), "s1", "user", "test", "m", "p")
         save_turn(str(tmp_path), "s1", "assistant", long_content, "m", "p")
-        results = search_conversations(str(tmp_path), "TARGET_WORD")
+        results = search_conversations(str(tmp_path), "TARGET_WORD", owner=ALL_OWNERS)
         assert len(results) == 1
         snippet = results[0]["matches"][0]["snippet"]
         assert "TARGET_WORD" in snippet
@@ -619,7 +630,7 @@ class TestSearchConversations:
     def test_search_respects_max_results(self, tmp_path: Any) -> None:
         for i in range(10):
             save_turn(str(tmp_path), f"s{i}", "user", "common term here", "m", "p")
-        results = search_conversations(str(tmp_path), "common", max_results=3)
+        results = search_conversations(str(tmp_path), "common", max_results=3, owner=ALL_OWNERS)
         assert len(results) == 3
 
 

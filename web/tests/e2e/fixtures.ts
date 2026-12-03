@@ -92,6 +92,27 @@ interface MockState {
   conversations: typeof sampleConversations
   deleted: Set<string>
   renamed: Map<string, string>
+  /** The signed-in username, or null when signed out. */
+  account: string | null
+  /** Bodies of POST /auth/login, in order. */
+  logins: { username: string; password: string }[]
+}
+
+/** The account the mocked login accepts. */
+export const MOCK_USERNAME = 'owner'
+export const MOCK_PASSWORD = 'correct horse battery'
+/** A second account the mocked login accepts (same password). */
+export const MOCK_OTHER_USERNAME = 'friend'
+
+/** Only GET /api/auth/me, signed in: for specs that mock the other routes themselves. */
+export async function mockSignedIn(page: Page): Promise<void> {
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ username: MOCK_USERNAME }),
+    }),
+  )
 }
 
 interface MockOptions {
@@ -99,6 +120,12 @@ interface MockOptions {
   conversations?: typeof sampleConversations
   streamEvents?: SseEvent[]
   streamBody?: string // escape hatch — takes precedence over streamEvents
+  /** Start signed out (default: signed in as MOCK_USERNAME). */
+  signedIn?: boolean
+  /** Answer every login with this refusal instead of checking the password. */
+  loginRefusal?: { status: number; detail: Record<string, unknown> }
+  /** Answer GET /auth/me with this status and detail (e.g. 503 auth_unavailable). */
+  meFailure?: { status: number; detail: Record<string, unknown> }
 }
 
 /**
@@ -114,12 +141,69 @@ export async function mockBackend(
     conversations: [...(options.conversations ?? sampleConversations)],
     deleted: new Set(),
     renamed: new Map(),
+    account: options.signedIn === false ? null : MOCK_USERNAME,
+    logins: [],
   }
 
   const healthPayload = options.health ?? sampleHealth
   const streamBody =
     options.streamBody ??
     buildSseBody(options.streamEvents ?? sampleStreamEvents)
+
+  // Every data route answers 401 {reason: 'auth'} while signed out, as the server does.
+  const signedOut = (route: Route) =>
+    route.fulfill({
+      status: 401,
+      contentType: 'application/json',
+      body: JSON.stringify({ detail: { reason: 'auth', message: 'Sign in to continue' } }),
+    })
+
+  await page.route('**/api/auth/me', (route) => {
+    if (options.meFailure) {
+      return route.fulfill({
+        status: options.meFailure.status,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: options.meFailure.detail }),
+      })
+    }
+    if (state.account === null) return signedOut(route)
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ username: state.account }),
+    })
+  })
+
+  await page.route('**/api/auth/login', (route) => {
+    const body = route.request().postDataJSON() as { username: string; password: string }
+    state.logins.push(body)
+    if (options.loginRefusal) {
+      return route.fulfill({
+        status: options.loginRefusal.status,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: options.loginRefusal.detail }),
+      })
+    }
+    const known = body.username === MOCK_USERNAME || body.username === MOCK_OTHER_USERNAME
+    if (!known || body.password !== MOCK_PASSWORD) {
+      return route.fulfill({
+        status: 401,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: { reason: 'invalid', message: 'Wrong username or password' } }),
+      })
+    }
+    state.account = body.username
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ username: body.username }),
+    })
+  })
+
+  await page.route('**/api/auth/logout', (route) => {
+    state.account = null
+    return route.fulfill({ status: 204, body: '' })
+  })
 
   await page.route('**/api/health', (route) => {
     return route.fulfill({
@@ -130,6 +214,7 @@ export async function mockBackend(
   })
 
   await page.route('**/api/conversations', (route) => {
+    if (state.account === null) return signedOut(route)
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -143,6 +228,7 @@ export async function mockBackend(
     const url = new URL(route.request().url())
     const sessionId = decodeURIComponent(url.pathname.split('/').pop() ?? '')
     const method = route.request().method()
+    if (state.account === null) return signedOut(route)
 
     if (method === 'GET') {
       if (state.deleted.has(sessionId)) {

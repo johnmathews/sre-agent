@@ -10,7 +10,7 @@ import json
 from langchain_core.tools import ToolException, tool
 from pydantic import BaseModel, Field
 
-from src.agent.history import get_conversation, list_conversations
+from src.agent.history import ALL_OWNERS, get_conversation, list_conversations
 from src.config import get_settings
 
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -63,7 +63,7 @@ def _history_dir() -> str:
 @tool("sre_agent_list_conversations", args_schema=ListConversationsInput)
 def sre_agent_list_conversations(limit: int = 20) -> str:
     """List recent SRE agent conversations, newest first."""
-    items = list_conversations(_history_dir())[:limit]
+    items = list_conversations(_history_dir(), owner=ALL_OWNERS)[:limit]  # the operator's view: every account
     if not items:
         return "No conversations found."
     lines = [f"Found {len(items)} conversation(s):\n"]
@@ -83,7 +83,7 @@ sre_agent_list_conversations.handle_tool_error = True
 @tool("sre_agent_get_conversation", args_schema=GetConversationInput)
 def sre_agent_get_conversation(session_id: str) -> str:
     """Return one SRE agent conversation as JSON."""
-    data = get_conversation(_history_dir(), session_id)
+    data = get_conversation(_history_dir(), session_id, owner=ALL_OWNERS)
     if data is None:
         return f"Conversation '{session_id}' not found."
     return json.dumps(data, indent=2, default=str)

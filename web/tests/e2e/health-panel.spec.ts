@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { mockBackend, degradedHealth } from './fixtures'
+import { mockBackend, mockSignedIn, degradedHealth } from './fixtures'
 
 test.describe('health panel', () => {
   test('shows healthy status collapsed by default', async ({ page }) => {
@@ -35,6 +35,7 @@ test.describe('health panel', () => {
   })
 
   test('shows error when backend is unreachable', async ({ page }) => {
+    await mockSignedIn(page)
     await page.route('**/api/health', (route) =>
       route.fulfill({ status: 500, body: 'boom' }),
     )

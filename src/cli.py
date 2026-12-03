@@ -12,6 +12,7 @@ import sys
 import uuid
 
 from src.agent.agent import build_agent, invoke_agent
+from src.agent.history import ALL_OWNERS, owned_by
 
 logging.basicConfig(
     level=logging.WARNING,
@@ -48,7 +49,8 @@ async def main() -> None:
             break
 
         try:
-            response = await invoke_agent(agent, question, session_id=session_id)
+            with owned_by(ALL_OWNERS):  # the operator, as on /mcp
+                response = await invoke_agent(agent, question, session_id=session_id)
             print(f"\nAssistant: {response}\n")
         except Exception as e:
             print(f"\nError: {e}\n")

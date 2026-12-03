@@ -51,6 +51,33 @@ def _no_dotenv(request: pytest.FixtureRequest) -> Generator[None]:
         get_settings.cache_clear()
 
 
+TEST_ACCOUNT_USERNAME = "tester"
+
+
+@pytest.fixture(autouse=True)
+def signed_in(request: pytest.FixtureRequest) -> Generator[None]:
+    """Every API test runs as a signed-in account unless marked ``real_auth``.
+
+    Overrides ``require_account`` (src/api/auth.py) on the app, which skips the session and Origin checks; the
+    ``real_auth`` tests in ``tests/test_auth_api_integration.py`` cover those.
+    """
+    if "real_auth" in request.keywords:
+        yield
+        return
+    from datetime import UTC, datetime
+
+    from src.api.auth import require_account
+    from src.api.main import app
+    from src.auth.store import Account
+
+    account = Account(
+        id=1, username=TEST_ACCOUNT_USERNAME, password_hash="", disabled=False, created_at=datetime.now(UTC)
+    )
+    app.dependency_overrides[require_account] = lambda: account
+    yield
+    app.dependency_overrides.pop(require_account, None)
+
+
 @pytest.fixture
 def mock_settings() -> Generator[Any]:
     """Provide fake settings so tests don't need a .env file.
@@ -102,6 +129,12 @@ def mock_settings() -> Generator[Any]:
             "report_lookback_days": 7,
             # Conversation history
             "conversation_history_dir": "",
+            # Accounts and login (off: tests sign in through the signed_in fixture or the real_auth marker)
+            "auth_db_path": "",
+            "auth_public_origins": "",
+            "auth_cookie_secure": True,
+            "auth_session_days": 30,
+            "api_docs_enabled": False,
             # Agent memory store
             "memory_db_path": "",
             # Request timeout

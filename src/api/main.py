@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, field_validator
 from starlette.middleware import Middleware
@@ -32,16 +33,21 @@ from src.agent.history import (
     get_conversation,
     list_conversations,
     migrate_history_files,
+    owned_by,
+    owner_conflict,
     rename_conversation,
     search_conversations,
 )
 from src.agent.retrieval.index import index_state, keep_index_current
 from src.agent.tool_registry import enabled_count
+from src.api.auth import CurrentAccount, open_auth
+from src.api.auth import router as auth_router
 from src.api.incidents import log_incident_explainer_status, missing_incident_settings, start_incident_recovery
 from src.api.incidents import router as incidents_router
 from src.api.mcp_access import McpAccessCheck, mcp_access_config
 from src.api.upgrades import router as upgrades_router
 from src.api.upgrades import warn_if_approval_unconfigured
+from src.auth.store import Account
 from src.config import get_settings
 from src.memory.store import log_memory_status
 from src.observability.logs import configure_app_logging
@@ -259,6 +265,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             keep_index_current(settings.runbook_index_check_interval_s, settings.runbook_index_auto_rebuild)
         )
 
+        # Accounts and login (docs/auth.md). None = not configured: the protected routes answer 503.
+        app.state.auth = open_auth(settings)
+        if app.state.auth is not None:
+            stack.callback(app.state.auth.conn.close)
+        app.state.api_docs_enabled = settings.api_docs_enabled
+        if settings.api_docs_enabled:
+            logger.warning("API docs enabled at /docs, /redoc and /openapi.json (API_DOCS_ENABLED)")
+
         start_scheduler()
         warn_if_approval_unconfigured()
         log_incident_explainer_status()
@@ -281,7 +295,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Shutting down SRE assistant")
 
 
-app = FastAPI(title="HomeLab SRE Assistant", lifespan=lifespan)
+# FastAPI's docs routes are defined below and answer 404 unless API_DOCS_ENABLED (settings load lazily).
+app = FastAPI(title="HomeLab SRE Assistant", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def _docs_enabled() -> None:
+    """The docs routes answer 404 unless API_DOCS_ENABLED (read at startup)."""
+    if not getattr(app.state, "api_docs_enabled", False):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@app.get("/openapi.json", include_in_schema=False, dependencies=[Depends(_docs_enabled)])
+async def openapi_json() -> JSONResponse:
+    return JSONResponse(app.openapi())
+
+
+@app.get("/docs", include_in_schema=False, dependencies=[Depends(_docs_enabled)])
+async def swagger_docs() -> Response:
+    return get_swagger_ui_html(openapi_url="/openapi.json", title=app.title)
+
+
+@app.get("/redoc", include_in_schema=False, dependencies=[Depends(_docs_enabled)])
+async def redoc_docs() -> Response:
+    return get_redoc_html(openapi_url="/openapi.json", title=app.title)
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +364,8 @@ app.add_middleware(TrailingSlashForMCP)
 app.include_router(upgrades_router)
 # Gatus incident webhook (503 unless INCIDENT_WEBHOOK_TOKEN and INCIDENT_DB_PATH are set).
 app.include_router(incidents_router)
+# Login: /auth/login, /auth/logout, /auth/me (src/api/auth.py).
+app.include_router(auth_router)
 
 
 # ---------------------------------------------------------------------------
@@ -406,9 +444,18 @@ async def metrics() -> Response:
     return Response(content=await asyncio.to_thread(generate_latest), media_type=CONTENT_TYPE_LATEST)
 
 
+def _refuse_another_accounts_session(session_id: str | None, account: Account) -> None:
+    """404 when ``session_id`` names a conversation the account does not own (another's, or one not yet claimed)."""
+    history_dir = get_settings().conversation_history_dir
+    if session_id and history_dir and owner_conflict(history_dir, session_id, account.username):
+        logger.warning("Refused session_id %s: not a conversation of account %s", session_id, account.username)
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+
 @app.post("/ask", response_model=AskResponse)
-async def ask(request: AskRequest) -> AskResponse:
+async def ask(request: AskRequest, account: CurrentAccount) -> AskResponse:
     """Send a question to the SRE assistant and get a response."""
+    _refuse_another_accounts_session(request.session_id, account)
     session_id = request.session_id or uuid4().hex[:8]
     settings = get_settings()
     REQUESTS_IN_PROGRESS.labels(endpoint="/ask").inc()
@@ -417,7 +464,7 @@ async def ask(request: AskRequest) -> AskResponse:
     from src.agent.tools.clock import request_user_timezone
 
     try:
-        with request_user_timezone(request.user_timezone):
+        with request_user_timezone(request.user_timezone), owned_by(account.username):
             coro = invoke_agent(
                 app.state.agent,
                 request.question,
@@ -453,12 +500,13 @@ async def ask(request: AskRequest) -> AskResponse:
 
 
 @app.post("/ask/stream")
-async def ask_stream(request: AskRequest) -> StreamingResponse:
+async def ask_stream(request: AskRequest, account: CurrentAccount) -> StreamingResponse:
     """Stream agent progress as Server-Sent Events.
 
     Events are JSON objects with ``type`` (status/tool_start/tool_end/answer/error)
     and ``content`` fields, sent in SSE ``data:`` format.
     """
+    _refuse_another_accounts_session(request.session_id, account)
     session_id = request.session_id or uuid4().hex[:8]
     REQUESTS_IN_PROGRESS.labels(endpoint="/ask").inc()
     start = time.monotonic()
@@ -467,7 +515,7 @@ async def ask_stream(request: AskRequest) -> StreamingResponse:
 
     async def event_generator() -> AsyncIterator[str]:
         try:
-            with request_user_timezone(request.user_timezone):
+            with request_user_timezone(request.user_timezone), owned_by(account.username):
                 raw_events = stream_agent(
                     app.state.agent,
                     request.question,
@@ -721,20 +769,24 @@ def _require_history_dir() -> str:
 
 
 @app.get("/conversations", response_model=list[ConversationSummary])
-async def list_conversations_endpoint() -> list[ConversationSummary]:
-    """List all stored conversations, most-recently-updated first."""
+async def list_conversations_endpoint(account: CurrentAccount) -> list[ConversationSummary]:
+    """List the account's conversations, most-recently-updated first."""
     history_dir = _require_history_dir()
-    items: list[ConversationMetadata] = list_conversations(history_dir)
+    items: list[ConversationMetadata] = list_conversations(history_dir, owner=account.username)
     return [ConversationSummary(**item) for item in items]
 
 
 @app.get("/conversations/search", response_model=list[ConversationSearchResult])
-async def search_conversations_endpoint(q: str = "", limit: int = 20) -> list[ConversationSearchResult]:
-    """Full-text search across all conversation titles and turn content."""
+async def search_conversations_endpoint(
+    account: CurrentAccount,
+    q: str = "",
+    limit: int = 20,
+) -> list[ConversationSearchResult]:
+    """Full-text search across the account's conversation titles and turn content."""
     if not q.strip():
         return []
     history_dir = _require_history_dir()
-    results = search_conversations(history_dir, q, max_results=min(limit, 50))
+    results = search_conversations(history_dir, q, max_results=min(limit, 50), owner=account.username)
     return [
         ConversationSearchResult(
             session_id=r["session_id"],
@@ -751,45 +803,49 @@ async def search_conversations_endpoint(q: str = "", limit: int = 20) -> list[Co
 
 
 @app.get("/conversations/{session_id}", response_model=ConversationDetail)
-async def get_conversation_endpoint(session_id: str) -> ConversationDetail:
-    """Fetch a single conversation by session_id."""
+async def get_conversation_endpoint(session_id: str, account: CurrentAccount) -> ConversationDetail:
+    """Fetch one of the account's conversations by session_id (404 for anyone else's)."""
     _validate_session_id(session_id)
     history_dir = _require_history_dir()
-    data = get_conversation(history_dir, session_id)
+    data = get_conversation(history_dir, session_id, owner=account.username)
     if data is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return ConversationDetail(**data)
 
 
 @app.delete("/conversations/{session_id}", status_code=204)
-async def delete_conversation_endpoint(session_id: str) -> Response:
-    """Delete a conversation by session_id."""
+async def delete_conversation_endpoint(session_id: str, account: CurrentAccount) -> Response:
+    """Delete one of the account's conversations by session_id (404 for anyone else's)."""
     _validate_session_id(session_id)
     history_dir = _require_history_dir()
-    removed = delete_conversation(history_dir, session_id)
+    removed = delete_conversation(history_dir, session_id, owner=account.username)
     if not removed:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return Response(status_code=204)
 
 
 @app.patch("/conversations/{session_id}", response_model=ConversationDetail)
-async def rename_conversation_endpoint(session_id: str, request: RenameRequest) -> ConversationDetail:
-    """Update the title of a conversation."""
+async def rename_conversation_endpoint(
+    session_id: str,
+    request: RenameRequest,
+    account: CurrentAccount,
+) -> ConversationDetail:
+    """Update the title of one of the account's conversations (404 for anyone else's)."""
     _validate_session_id(session_id)
     if not request.title.strip():
         raise HTTPException(status_code=422, detail="Title must not be empty")
     history_dir = _require_history_dir()
-    updated = rename_conversation(history_dir, session_id, request.title)
+    updated = rename_conversation(history_dir, session_id, request.title, owner=account.username)
     if not updated:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    data = get_conversation(history_dir, session_id)
+    data = get_conversation(history_dir, session_id, owner=account.username)
     if data is None:  # pragma: no cover - raced deletion
         raise HTTPException(status_code=404, detail="Conversation not found")
     return ConversationDetail(**data)
 
 
 @app.post("/report", response_model=ReportResponse)
-async def report(request: ReportRequest | None = None) -> ReportResponse:
+async def report(account: CurrentAccount, request: ReportRequest | None = None) -> ReportResponse:  # noqa: ARG001
     """Generate a reliability report on demand."""
     lookback_days = request.lookback_days if request else None
     start = time.monotonic()

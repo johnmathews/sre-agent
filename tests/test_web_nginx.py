@@ -28,6 +28,9 @@ UI_PATHS = [
     "/api/conversations",
     "/api/conversations/search",
     "/api/conversations/3f2a9c1e-session",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/auth/me",
 ]
 # The Upgrade Advisor's approval link and its two forms (src/api/upgrades.py).
 APPROVAL_PATHS = [
@@ -50,6 +53,10 @@ REFUSED_PATHS = [
     "/api/conversations/a/b",
     "/api/healthz",
     "/api/health/extra",
+    "/api/auth",
+    "/api/auth/",
+    "/api/auth/users",
+    "/api/auth/me/extra",
     "/api/",
 ]
 
@@ -106,9 +113,11 @@ def test_every_server_route_is_either_forwarded_on_purpose_or_refused(mock_setti
 
     allowed = {"/health", "/ask/stream", "/conversations", "/conversations/search", "/conversations/{session_id}"}
     allowed |= {"/upgrades/batches/{batch_id}", "/upgrades/batches/{batch_id}/view"}
-    for route in app.routes:
-        path = getattr(route, "path", None)
-        if path is None:
-            continue
+    allowed |= {"/auth/login", "/auth/logout", "/auth/me"}
+    # include_router() adds a wrapper with no path; its routes are on original_router.
+    routes = [r for route in app.routes for r in getattr(getattr(route, "original_router", None), "routes", [route])]
+    paths = {getattr(r, "path", None) for r in routes} - {None}
+    assert allowed <= paths, f"allowed paths the server no longer has: {allowed - paths}"
+    for path in paths:
         concrete = "/api" + re.sub(r"\{[^}]+\}", "x1", path)
         assert _forwards(concrete) == (path in allowed), path

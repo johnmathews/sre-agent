@@ -25,6 +25,7 @@ dependencies = [
     "starlette>=1.3.1,<2",
     "langchain-core>=1.7,<2",
     "langgraph>=1.2,<2",
+    "argon2-cffi>=25.1,<26",
 ]
 
 [dependency-groups]
@@ -67,4 +68,5 @@ markers = [
     "integration: tests that mock external HTTP APIs (run by default)",
     "e2e: tests that hit real services and cost money (skipped by default, run with --run-e2e)",
     "real_context: upgrade review tests that read real context files (skip the _load_context stub)",
+    "real_auth: API tests that go through the real login (skip the signed-in default in tests/conftest.py)",
 ]

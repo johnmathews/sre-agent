@@ -18,7 +18,7 @@
 // them — see `streamWithRecovery.ts` for the retry / recovery logic that
 // builds on this generator.
 
-import { API_BASE } from './client'
+import { API_BASE, noteUnauthorized } from './client'
 import { getDeviceTimezone } from './timezone'
 
 export type StreamEventType =
@@ -168,6 +168,7 @@ export async function* streamAsk(
     } catch {
       // body unreadable — leave detail undefined
     }
+    noteUnauthorized(res.status, detail)
     throw new StreamError(
       res.status >= 500 ? 'http-5xx' : 'http-4xx',
       `HTTP ${res.status} on /ask/stream`,

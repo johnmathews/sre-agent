@@ -934,6 +934,16 @@ available"), so that Grafana does not push them itself. `src/digests/`, schedule
   nothing. Metrics: `sre_assistant_image_digest_runs_total{status}` (sent, skipped, error) and
   `sre_assistant_image_digest_last_success_timestamp` (seeded from the store at startup).
 
+## Accounts and sign-in
+
+The web UI's routes (`/ask*`, `/conversations*`, `/report`) need a signed-in account; `/health` stays
+open and `/mcp` keeps its own Access check. Accounts, hashed session tokens and the login lockout live
+in a SQLite store at `AUTH_DB_PATH` (`src/auth/`), and `src/api/auth.py` adds `/auth/login`,
+`/auth/logout`, `/auth/me` and the `require_account` dependency. Without `AUTH_DB_PATH` those routes
+answer 503. Writes must carry an `Origin` in `AUTH_PUBLIC_ORIGINS`. The FastAPI docs routes answer
+404 unless `API_DOCS_ENABLED`. Details, the lockout trade-off and the account CLI:
+[auth.md](auth.md).
+
 ## Configuration
 
 Settings are loaded from environment variables via `pydantic-settings`. The `Settings` class in `src/config.py` defines
@@ -947,7 +957,9 @@ using a unified turn-based format shared by both LangGraph and SDK agent paths. 
 and past conversations can be resumed in a fresh session.
 
 - **File format:** `{datetime}_{session_id}.json` with unified schema (`session_id`, `title`, `created_at`,
-  `updated_at`, `turn_count`, `model`, `provider`, `turns[]`). Tool calls are not preserved in `turns`.
+  `updated_at`, `turn_count`, `model`, `provider`, `owner`, `turns[]`). Tool calls are not preserved in `turns`.
+- **Ownership:** `owner` is the web UI account that started the conversation; the web UI's routes and `/ask*` see
+  only that account's files ([conversation-history.md](conversation-history.md), "Ownership").
 - **Append-per-turn:** each call to `save_turn()` loads the file, appends one turn, re-writes atomically.
 - **Atomic writes:** `tempfile.mkstemp()` + `os.replace()` to avoid partial files on crash.
 - **Error-safe:** all errors are logged and swallowed.

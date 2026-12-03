@@ -58,6 +58,16 @@ relies on either Vite's proxy (dev) or nginx's `API_UPSTREAM` upstream (prod).
 - `GET /conversations`, `GET /conversations/:session_id`, `DELETE /conversations/:session_id`
 - `POST /ask/stream` — Server-Sent Events; chunks of assistant text plus
   tool-progress events parsed in `src/api/stream.ts`
+- `GET /auth/me`, `POST /auth/login`, `POST /auth/logout` — sign-in
+  (`src/api/auth.ts`, `src/stores/auth.ts`, `src/components/SignIn.vue`)
+
+Every endpoint but `/health` needs a session (repo root `docs/auth.md`). A 401
+with reason `auth` from any call returns the UI to the sign-in form
+(`noteUnauthorized` in `src/api/client.ts`). Playwright's `mockBackend` starts
+signed in; pass `{ signedIn: false }` to start at the form, and call
+`mockSignedIn(page)` in a spec that mocks its routes by hand. A new UI path
+also goes in the nginx allowlist (`docker/nginx.conf.template`) and repo
+root `tests/test_web_nginx.py`.
 
 When changing endpoints, change the backend (repo root `src/api/main.py`), the
 types in `src/api/*.ts` and repo root `docs/web/api-integration.md` in the same

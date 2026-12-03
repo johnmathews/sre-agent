@@ -566,12 +566,14 @@ sre-agent/
 │   ├── archive/               # superseded design docs
 │   ├── web/                   # the web UI: architecture, API integration, deployment, development
 │   ├── architecture.md        # components, data flow, MCP, observability, deployment
+│   ├── auth.md                # web UI accounts, sessions, login lockout, account CLI
 │   ├── code-flow.md           # request lifecycle, tool registration, metrics flow
 │   ├── conversation-history.md # conversation file format and resume
 │   ├── dependencies.md        # Python packages and external services
 │   ├── eval-quality.md        # eval judge limits and case-writing rules
 │   ├── incident-explainer.md  # Gatus outage explanations
 │   ├── mcp-clients.md         # connecting an MCP client
+│   ├── public-demo-data.md    # why the public demo runs on made-up data
 │   └── tool-reference.md      # every tool, its parameters and output
 ├── journal/                   # dated development journal
 ├── runbooks/                  # operational runbooks, ingested into Chroma
@@ -583,7 +585,8 @@ sre-agent/
 │   └── smoke_image.sh         # smoke-test a built image
 ├── src/
 │   ├── agent/                 # tool registry, tools, SDK and LangGraph agents, retrieval, history
-│   ├── api/                   # FastAPI app, MCP server and access check, upgrade and incident routes
+│   ├── api/                   # FastAPI app, MCP server and access check, sign-in, upgrade and incident routes
+│   ├── auth/                  # web UI accounts: store, login and lockout, account CLI
 │   ├── eval/                  # eval runner, judge and YAML cases
 │   ├── incidents/             # incident explainer
 │   ├── memory/                # SQLite memory store and its tools

@@ -52,7 +52,7 @@ Streamlit UI could not give us.
 | Layer        | Responsibility                           | Files                              |
 |--------------|------------------------------------------|------------------------------------|
 | `api/`       | Wire protocol: fetch, SSE parse          | `client.ts`, `stream.ts`, etc.     |
-| `stores/`    | Reactive state, orchestration            | `chat.ts`, `conversations.ts`, `health.ts` |
+| `stores/`    | Reactive state, orchestration            | `auth.ts`, `chat.ts`, `conversations.ts`, `health.ts` |
 | `components/`| DOM + interaction                        | `Sidebar.vue`, `ChatWindow.vue`, etc. |
 | `lib/`       | Pure helpers                             | `markdown.ts`                      |
 
@@ -75,6 +75,11 @@ Each Pinia store owns a slice:
 - **`useConversationsStore`** — the sidebar list of past conversations:
   `items`, `loading`, `error`, plus `refresh / rename / remove` actions.
 - **`useHealthStore`** — the health panel snapshot; polled every 30s.
+- **`useAuthStore`** — who is signed in: the account from `GET /auth/me`, or none, which shows the sign-in
+  screen. It also holds `demo` (this is a demo visitor), `demoAvailable` (from `GET /auth/demo`, which decides
+  whether the sign-in screen offers the demo) and `demoRefusal`, and `startDemo()`. With `demo` set, the sidebar
+  hides the conversation list, search, session id and health panel, and the chat skips the list refresh after an
+  answer. Details: [api-integration.md](api-integration.md), "Sign-in" and "The public demo".
 
 Cross-store coordination is minimal: when a conversation is deleted and it
 was the active one, the conversation list store emits no signal — the

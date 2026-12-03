@@ -7,7 +7,7 @@ lockout work, how to configure them, and how to manage accounts.
 
 | Needs a session | Open | Own check |
 |---|---|---|
-| `/ask`, `/ask/stream`, `/conversations*`, `/report`, `GET /auth/me` | `/health`, `/metrics`, `POST /auth/login`, `POST /auth/logout`, `GET` and `POST /auth/demo` (the public demo), the docs routes (404 unless `API_DOCS_ENABLED`) | `/mcp` (Cloudflare Access JWT, `docs/mcp-clients.md`), `/upgrades/batches/*` (Access JWT + approver list + single-use token), `/incidents/gatus` (bearer token) |
+| `/ask`, `/ask/stream`, `/conversations*`, `/report`, `GET /auth/me` (a demo visitor may use the first two and the last, see "The public demo") | `/health`, `/metrics`, `POST /auth/login`, `POST /auth/logout`, `GET` and `POST /auth/demo` (the public demo), the docs routes (404 unless `API_DOCS_ENABLED`) | `/mcp` (Cloudflare Access JWT, `docs/mcp-clients.md`), `/upgrades/batches/*` (Access JWT + approver list + single-use token), `/incidents/gatus` (bearer token) |
 
 `tests/test_auth_api_integration.py::test_every_route_needs_a_session_or_is_listed_public` walks every
 entry of `app.routes`, included routers too. FastAPI routes must take the `CurrentAccount` dependency or be
@@ -25,6 +25,10 @@ Refusals carry `detail.reason` (`AuthErrorReason` in `src/api/auth.py`):
 | 401 | `invalid` | Login: wrong username or password (the same answer for both) |
 | 423 | `locked` | Login: too many failures; `retry_after` and the `Retry-After` header give the seconds |
 | 503 | `busy` | Login: the password hasher's queue is full; retry after 1 second |
+| 403 | `demo` | A demo visitor on a route the demo does not offer |
+| 404 | `demo_unavailable` | `POST /auth/demo` while the demo is off |
+| 503 | `demo_unavailable` | `/ask` or `/ask/stream` for a demo visitor when the demo agent is not running |
+| 429 | `demo_cap` | The day's demo questions (per address or in total) or demo sessions (per address) are used up |
 
 ## Conversations
 
@@ -49,7 +53,7 @@ homelab, with daily caps. Details: [demo.md](demo.md).
 | `AUTH_DB_PATH` | empty | SQLite file for accounts, sessions and the lockout counters. Empty: the routes above answer 503 (fail closed). |
 | `AUTH_PUBLIC_ORIGINS` | empty | Comma-separated origins (`https://host[:port]`) the browser signs in from. Empty: every login and write gets 403. |
 | `AUTH_COOKIE_SECURE` | `true` | Secure cookies with the `__Host-` prefix. Set `false` only for plain-http local use. |
-| `AUTH_SESSION_DAYS` | `30` | Session length; it slides forward on use. |
+| `AUTH_SESSION_DAYS` | `30` | Session length; it slides forward on use, up to 90 days after sign-in. |
 | `API_DOCS_ENABLED` | `false` | Serve `/docs`, `/redoc` and `/openapi.json`. |
 
 In Docker the store lives on its own bind mount, `${AUTH_HOST_DIR:-./auth}:/app/auth`, with
@@ -66,6 +70,11 @@ file with mode 0600, and SQLite gives its `-wal` and `-shm` files the same mode.
   database cannot be replayed as a login.
 - A session lasts `AUTH_SESSION_DAYS`. A request more than a day after the last refresh moves the
   expiry to `AUTH_SESSION_DAYS` from now and re-sends the cookie.
+- However often it is used, a session ends 90 days after sign-in (`SESSION_MAX_AGE` in
+  `src/auth/store.py`). The sliding refresh never moves the expiry past that, and near the end the
+  re-sent cookie lasts only until it. Then the user signs in again. The cap counts from each
+  session's stored sign-in time, so sessions started before the cap existed end 90 days after their
+  own sign-in too.
 - A password change or a disabled account ends that account's sessions immediately. Sign-out ends
   the current session.
 - Passwords are hashed with argon2id (`argon2-cffi` defaults). A login with a hash made under older

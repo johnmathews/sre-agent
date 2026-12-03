@@ -21,8 +21,9 @@ Node 22+ is required.
 ```
 src/
   api/          fetch wrappers; SSE parser in stream.ts
-  stores/       Pinia: chat (messages + streaming), conversations, health
-  components/   Sidebar, ChatWindow, ChatMessage, ToolProgress, ConversationList/Row/Search, HealthPanel
+  stores/       Pinia: auth (session, demo), chat (messages + streaming), conversations, health
+  components/   SignIn, Sidebar, ChatWindow, ChatMessage, ErrorBubble, ToolProgress, ConversationList/Row/Search,
+                HealthPanel
   composables/  useTheme (light/dark)
   lib/          markdown renderer
   App.vue       root layout (sidebar + chat), mobile breakpoint, visualViewport tracking

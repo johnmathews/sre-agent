@@ -107,7 +107,11 @@ proxies `/api` to `make serve` on `:8000`. `make web-check` runs its typecheck, 
 
 Web UI docs: [architecture](docs/web/architecture.md), [API integration](docs/web/api-integration.md),
 [deployment](docs/web/deployment.md), [development](docs/web/development.md) and the
-[stream-failure runbook](runbooks/triaging-webapp-stream-failures.md).
+[stream-failure runbook](runbooks/triaging-webapp-stream-failures.md). Accounts and sign-in:
+[docs/auth.md](docs/auth.md).
+
+A public demo, off by default, lets a visitor with no account ask about a made-up homelab:
+[docs/demo.md](docs/demo.md), and the decision in [ADR 0009](docs/adr/0009-the-public-demo-runs-in-the-production-instance.md).
 
 ### macOS: Local Network Access
 
@@ -568,9 +572,9 @@ sre-agent/
 │   ├── web/                   # the web UI: architecture, API integration, deployment, development
 │   ├── architecture.md        # components, data flow, MCP, observability, deployment
 │   ├── auth.md                # web UI accounts, sessions, login lockout, account CLI
-│   ├── demo.md                # the public demo: made-up data, caps, how it stays isolated
 │   ├── code-flow.md           # request lifecycle, tool registration, metrics flow
 │   ├── conversation-history.md # conversation file format and resume
+│   ├── demo.md                # the public demo: made-up data, caps, how it stays isolated
 │   ├── dependencies.md        # Python packages and external services
 │   ├── eval-quality.md        # eval judge limits and case-writing rules
 │   ├── incident-explainer.md  # Gatus outage explanations

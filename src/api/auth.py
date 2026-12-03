@@ -113,11 +113,12 @@ def _check_origin(request: Request, state: AuthState) -> None:
         )
 
 
-def _set_session_cookie(response: Response, state: AuthState, token: str) -> None:
+def _set_session_cookie(response: Response, state: AuthState, token: str, lifetime: timedelta) -> None:
+    """The session cookie, kept by the browser for ``lifetime``: until the session itself ends."""
     response.set_cookie(
         state.cookie_name(SESSION_COOKIE),
         token,
-        max_age=int(state.policy.session_ttl.total_seconds()),
+        max_age=max(0, int(lifetime.total_seconds())),
         path="/",
         secure=state.secure,
         httponly=True,
@@ -136,7 +137,7 @@ def _account_session(request: Request, response: Response, state: AuthState) -> 
     if found is None:
         return None
     if found.refreshed and token:
-        _set_session_cookie(response, state, token)
+        _set_session_cookie(response, state, token, found.expires_at - _now())
     request.state.account = found.account
     return found.account
 
@@ -222,7 +223,7 @@ async def login_endpoint(body: LoginRequest, request: Request) -> Response:
     )
     if isinstance(result, Success):
         response = JSONResponse({"username": result.account.username})
-        _set_session_cookie(response, state, result.token)
+        _set_session_cookie(response, state, result.token, min(state.policy.session_ttl, store.SESSION_MAX_AGE))
         response.set_cookie(
             state.cookie_name(DEVICE_COOKIE),
             result.device_id,

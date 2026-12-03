@@ -97,6 +97,17 @@ route to the internet or to another network, and no service publishes a port:
 | demo Prometheus | `prom/prometheus`, scraping only the fixture (`demo/prometheus.yml`, generated from `src/demo_fixture/targets.py`). On its first start it loads two days of history (a week for disk states) from `/backfill` with `promtool`. Retention is 7 days. |
 | demo Loki | `grafana/loki`, single binary, 7 days of retention (`demo/loki.yml`). The fixture backfills six hours of logs when it starts. |
 
+The fixture reads its own environment, set in the compose file. These are not server settings, so `.env.example`
+leaves them out:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DEMO_PROMETHEUS_UPSTREAM` | empty | The demo Prometheus. Empty: its proxied paths answer 503. |
+| `DEMO_LOKI_UPSTREAM` | empty | The demo Loki. Empty: its proxied paths answer 503 and no logs are pushed. |
+| `DEMO_PUSH_LOGS` | `true` | Push the made-up logs to Loki every 15 seconds. |
+| `DEMO_FIXTURE_PORT` | `8090` | The port the agent calls. |
+| `DEMO_FIXTURE_SCRAPE_PORT` | `8091` | The port the demo Prometheus scrapes. |
+
 `DEMO_FIXTURE_URL` points at the fixture's port 8090; the agent's settings in a demo request route every backend
 through it (`/prometheus`, `/loki`, `/proxmox`, `/pbs`, `/grafana`).
 

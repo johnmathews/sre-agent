@@ -157,6 +157,12 @@ modifying eval cases.
 - `src/report/` — Weekly reliability report generator, email delivery, APScheduler cron scheduling
 - `src/upgrades/` — Upgrade Advisor: allowlist, WUD/registry/GitHub clients, review, store, deploy, verify, email; the
   approval endpoint is `src/api/upgrades.py`, the daily job is scheduled in `src/report/scheduler.py`
+- `src/auth/` — Web UI accounts: the SQLite store (accounts, sessions, lockout counters), the login steps and the
+  account CLI (`python -m src.auth`); the routes are `src/api/auth.py` (see `docs/auth.md`)
+- `src/demo_fixture/` — The public demo's made-up homelab (off by default): scenario, exporters, logs, and the
+  fixture server and its query proxy. The demo agent and its outbound guard are `src/agent/demo.py`, its routes
+  `src/api/demo.py`. `demo/` holds the demo Prometheus and Loki config and a local compose file;
+  `scripts/demo_check.py` runs every demo tool against it (see `docs/demo.md`)
 - `src/incidents/` — Incident explainer: evidence, verdict, message, pushover, job, store, `__main__` dry run; the
   webhook is `src/api/incidents.py`, shared models and the Gatus endpoint key are in `models.py` and `gatus.py` (see
   `docs/incident-explainer.md`)

@@ -35,3 +35,19 @@ session should end 90 days after sign-in, however often it is used. The 30-day s
 - **No setting for the cap.** See above.
 - **No message in the UI about the cap.** When it is reached, the next request gets 401 and the sign-in
   screen shows, the same as for any ended session.
+
+## Also in this PR: the docs audit of the merged demo
+
+`/done`'s docs audit of the merged demo (sre-agent#68), run by a separate reviewer against the shipped code, found
+no wrong claim about limits, ports, settings, routes or the CSP. It found gaps, fixed here in docs only:
+
+- `CLAUDE.md`'s Source Layout had no `src/auth/`, `src/demo_fixture/` or `demo/`;
+- `web/CLAUDE.md` and `docs/web/architecture.md` left out the auth store (and its demo state), `SignIn` and
+  `ErrorBubble`;
+- `docs/auth.md`'s refusal table had no `demo`, `demo_unavailable` or `demo_cap` rows;
+- `docs/demo.md` did not list the fixture's own environment variables;
+- `readme.md` linked `docs/demo.md` only from its file tree, and the tree was out of order;
+- the demo banner says "Up to 10 questions a day" in fixed text, while `DEMO_DAILY_PER_ADDRESS` can change. This
+  is now noted in `docs/web/api-integration.md`. Making the banner read the setting is left as a follow-up.
+
+`make check` passed after the docs changes, with 2843 tests.

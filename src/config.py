@@ -1,7 +1,10 @@
+import contextlib
 import os
 import re
+from collections.abc import Iterator
+from contextvars import ContextVar
 from functools import lru_cache
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import field_validator, model_validator
@@ -106,6 +109,16 @@ class Settings(BaseSettings):
     auth_session_days: int = 30
     # FastAPI's /docs, /redoc and /openapi.json. Off in production.
     api_docs_enabled: bool = False
+
+    # Public demo (docs/demo.md, ADR-0009): anonymous visitors, made-up data only. Off unless DEMO_ENABLED; with it on,
+    # a missing key, model or fixture URL keeps the demo off (503), never falls back to production's.
+    demo_enabled: bool = False
+    demo_fixture_url: str = ""  # the fixture server; the only host a demo request may reach
+    demo_anthropic_api_key: str = ""  # the demo's own spend-limited key
+    demo_model: str = "claude-sonnet-5-5"
+    demo_max_turns: int = 8
+    demo_daily_per_address: int = 10  # questions per client address per UTC day
+    demo_daily_total: int = 100  # questions per UTC day, all visitors together
 
     # Agent memory store (optional — empty string means disabled)
     memory_db_path: str = ""
@@ -265,7 +278,82 @@ class Settings(BaseSettings):
     )
 
 
+# True while a request from a demo visitor runs; ``get_settings`` then answers with ``demo_view``.
+demo_request: ContextVar[bool] = ContextVar("demo_request", default=False)
+
+
+@contextlib.contextmanager
+def demo_context() -> Iterator[None]:
+    """Run the enclosed code as the public demo: settings, tools and history see only ``demo_view``."""
+    token = demo_request.set(True)
+    try:
+        yield
+    finally:
+        demo_request.reset(token)
+
+
+# The only fields the demo view takes from production settings. Everything else is a default or a fixture value.
+DEMO_KEPT_FIELDS: frozenset[str] = frozenset(
+    {
+        "user_timezone",
+        "log_level",
+        "request_timeout_seconds",
+        "demo_enabled",
+        "demo_fixture_url",
+        "demo_anthropic_api_key",
+        "demo_model",
+        "demo_max_turns",
+        "demo_daily_per_address",
+        "demo_daily_total",
+    }
+)
+
+
+def demo_view(source: Any) -> Settings:
+    """Settings for a demo request, built from an allowlist (``DEMO_KEPT_FIELDS``), never by copying ``source``.
+
+    Every backend points at its path on the fixture server; every token is a placeholder; history, memory, the
+    documentation MCP, the Upgrade Advisor, email and Pushover are off (their defaults).
+    """
+    kept: dict[str, Any] = {name: getattr(source, name) for name in DEMO_KEPT_FIELDS if hasattr(source, name)}
+    base = str(kept.get("demo_fixture_url", "")).rstrip("/")
+    return Settings.model_construct(
+        **kept,
+        llm_provider="anthropic",
+        anthropic_api_key=kept.get("demo_anthropic_api_key", ""),
+        anthropic_model=kept.get("demo_model", ""),
+        prometheus_url=f"{base}/prometheus",
+        grafana_url=f"{base}/grafana",
+        grafana_service_account_token="demo",
+        loki_url=f"{base}/loki",
+        proxmox_url=f"{base}/proxmox",
+        proxmox_api_token="demo@pve!demo=demo",
+        proxmox_node="pve",
+        proxmox_verify_ssl=False,
+        proxmox_ca_cert="",
+        truenas_url=f"{base}/truenas",
+        truenas_api_key="demo",
+        truenas_verify_ssl=False,
+        truenas_ca_cert="",
+        pbs_url=f"{base}/pbs",
+        pbs_api_token="demo@pbs!demo=demo",
+        pbs_node="localhost",
+        pbs_default_datastore="backups",
+        pbs_verify_ssl=False,
+        pbs_ca_cert="",
+        conversation_history_dir="",  # the one default that names a place; the rest default to empty (tested)
+    )
+
+
 @lru_cache(maxsize=1)
-def get_settings() -> Settings:
-    """Lazily load and cache settings. Fails at first call, not at import time."""
+def _load_settings() -> Settings:
     return Settings()  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue] — fields loaded from env
+
+
+def get_settings() -> Settings:
+    """Lazily load and cache settings (fails at first call, not at import time); the demo view in a demo request."""
+    real = _load_settings()
+    return demo_view(real) if demo_request.get() else real
+
+
+get_settings.cache_clear = _load_settings.cache_clear  # type: ignore[attr-defined]

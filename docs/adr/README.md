@@ -25,6 +25,7 @@
 | [ADR-0006](0006-the-web-ui-lives-in-this-repo.md) | The web UI lives in this repo under `web/` | 2026-11-12 |
 | [ADR-0007](0007-mcp-and-the-web-ui-are-both-first-class.md) | `/mcp` and the web UI are both first-class interfaces | 2026-11-12 |
 | [ADR-0008](0008-the-public-demo-runs-on-made-up-data.md) | The public demo runs on made-up data | 2026-12-03 |
+| [ADR-0009](0009-the-public-demo-runs-in-the-production-instance.md) | The public demo runs in the production instance, without a login | 2026-12-03 |
 
 ## 3. Superseded
 

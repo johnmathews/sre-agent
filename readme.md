@@ -567,6 +567,7 @@ sre-agent/
 │   ├── web/                   # the web UI: architecture, API integration, deployment, development
 │   ├── architecture.md        # components, data flow, MCP, observability, deployment
 │   ├── auth.md                # web UI accounts, sessions, login lockout, account CLI
+│   ├── demo.md                # the public demo: made-up data, caps, how it stays isolated
 │   ├── code-flow.md           # request lifecycle, tool registration, metrics flow
 │   ├── conversation-history.md # conversation file format and resume
 │   ├── dependencies.md        # Python packages and external services

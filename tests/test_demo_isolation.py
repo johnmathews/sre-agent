@@ -1,0 +1,221 @@
+"""The public demo reads made-up data only (ADR-0008, ADR-0009): settings, outbound guard, tools and the demo agent."""
+
+import os
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+import pytest
+import respx
+
+from src.agent.demo import (
+    DEMO_REFUSED,
+    DEMO_TOOLS,
+    DemoEgressRefusedError,
+    build_demo_agent,
+    demo_context,
+    install_egress_guard,
+)
+from src.agent.tool_registry import TOOL_SPECS, run_tool
+from src.config import DEMO_KEPT_FIELDS, Settings, demo_request, demo_view, get_settings
+
+FIXTURE = "http://demo-fixtures.test:8099"
+FIXTURE_HOST = "demo-fixtures.test"
+
+# One valid call per demo tool; each must reach the fixture host (and only it) or be refused.
+DEMO_CALLS: dict[str, dict[str, Any]] = {
+    "get_current_time": {},
+    "prometheus_search_metrics": {"search_term": "cpu"},
+    "prometheus_instant_query": {"query": "up"},
+    "prometheus_range_query": {"query": "up"},
+    "scrape_targets": {},
+    "container_status": {},
+    "grafana_get_alerts": {},
+    "grafana_get_alert_rules": {},
+    "grafana_get_dashboard": {"dashboard": "node"},
+    "grafana_search_dashboards": {"query": "node"},
+    "service_health": {"name": "jellyfin"},
+    "proxmox_list_guests": {},
+    "proxmox_get_guest_config": {"vmid": 100},
+    "proxmox_node_status": {},
+    "proxmox_list_tasks": {},
+    "hdd_power_status": {},
+    "loki_query_logs": {"query": '{app="x"}'},
+    "loki_metric_query": {"query": 'count_over_time({app="x"}[5m])'},
+    "loki_list_label_values": {"label": "app"},
+    "loki_correlate_changes": {"reference_time": "now"},
+    "pbs_datastore_status": {},
+    "pbs_list_backups": {},
+    "pbs_list_tasks": {},
+}
+
+
+@pytest.fixture(autouse=True)
+def _guard() -> None:
+    install_egress_guard()
+
+
+@pytest.fixture
+def demo_settings(mock_settings: Any) -> Any:
+    mock_settings.demo_enabled = True
+    mock_settings.demo_fixture_url = FIXTURE
+    mock_settings.demo_anthropic_api_key = "sk-ant-demo-key"
+    mock_settings.demo_model = "claude-sonnet-5-5"
+    mock_settings.demo_max_turns = 8
+    mock_settings.demo_daily_per_address = 10
+    mock_settings.demo_daily_total = 100
+    return mock_settings
+
+
+class TestDemoSettings:
+    def test_nothing_real_reaches_the_demo_view(self, demo_settings: Any) -> None:
+        """Every real field set to a marker; only the listed demo fields may carry one into the demo view."""
+        for name, field in Settings.model_fields.items():
+            if name not in DEMO_KEPT_FIELDS and field.annotation is str:
+                setattr(demo_settings, name, f"REAL-{name}")
+        view = demo_view(demo_settings)
+        leaked = {
+            name: value for name, value in view.model_dump().items() if isinstance(value, str) and "REAL-" in value
+        }
+        assert leaked == {}
+
+    def test_backends_point_at_the_fixture_server_and_the_rest_is_off(self, demo_settings: Any) -> None:
+        view = demo_view(demo_settings)
+        assert view.prometheus_url == f"{FIXTURE}/prometheus"
+        assert view.proxmox_url == f"{FIXTURE}/proxmox"
+        assert view.pbs_url == f"{FIXTURE}/pbs"
+        assert view.loki_url == f"{FIXTURE}/loki"
+        assert view.anthropic_api_key == "sk-ant-demo-key"
+        assert view.anthropic_model == "claude-sonnet-5-5"
+        assert view.conversation_history_dir == ""
+        assert view.memory_db_path == ""
+        assert view.documentation_mcp_url == ""
+        assert view.upgrade_advisor_db_path == ""
+
+    def test_get_settings_switches_inside_a_demo_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The real get_settings (no mock): its cache holds production settings, the switch sits above it."""
+        for key, value in {
+            "PROMETHEUS_URL": "http://prometheus.real:9090",
+            "GRAFANA_URL": "http://grafana.real:3000",
+            "GRAFANA_SERVICE_ACCOUNT_TOKEN": "real-token",
+            "LLM_PROVIDER": "anthropic",
+            "ANTHROPIC_API_KEY": "real-key",
+            "DEMO_FIXTURE_URL": FIXTURE,
+            "DEMO_ANTHROPIC_API_KEY": "sk-ant-demo-key",
+        }.items():
+            monkeypatch.setenv(key, value)
+        get_settings.cache_clear()  # type: ignore[attr-defined]
+        try:
+            assert get_settings().prometheus_url == "http://prometheus.real:9090"
+            with demo_context():
+                assert demo_request.get() is True
+                assert get_settings().prometheus_url == f"{FIXTURE}/prometheus"
+                assert get_settings().grafana_service_account_token != "real-token"
+                assert get_settings().anthropic_api_key == "sk-ant-demo-key"
+            assert get_settings().anthropic_api_key == "real-key"
+        finally:
+            get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
+class TestEgressGuard:
+    async def test_a_demo_request_cannot_reach_another_host(self, demo_settings: Any) -> None:
+        with demo_context(), pytest.raises(DemoEgressRefusedError):
+            async with httpx.AsyncClient() as client:
+                await client.get("http://prometheus.real:9090/api/v1/query")
+
+    def test_the_sync_client_is_guarded_too(self, demo_settings: Any) -> None:
+        with demo_context(), pytest.raises(DemoEgressRefusedError), httpx.Client() as client:
+            client.get("http://prometheus.real:9090/api/v1/query")
+
+    @respx.mock
+    async def test_the_fixture_host_is_allowed_and_production_is_untouched(self, demo_settings: Any) -> None:
+        respx.get(f"{FIXTURE}/prometheus/api/v1/query").respond(200, json={})
+        respx.get("http://prometheus.real:9090/api/v1/query").respond(200, json={})
+        async with httpx.AsyncClient() as client:
+            with demo_context():
+                assert (await client.get(f"{FIXTURE}/prometheus/api/v1/query")).status_code == 200
+            assert (await client.get("http://prometheus.real:9090/api/v1/query")).status_code == 200
+
+    async def test_with_no_fixture_url_everything_is_refused(self, demo_settings: Any) -> None:
+        demo_settings.demo_fixture_url = ""
+        with demo_context(), pytest.raises(DemoEgressRefusedError):
+            async with httpx.AsyncClient() as client:
+                await client.get("http://anything.test/")
+
+
+class TestDemoTools:
+    def test_every_tool_is_either_offered_or_refused(self) -> None:
+        """A new tool fails here until it is classified (and offered tools get a fixture-host test below)."""
+        names = {spec.name for spec in TOOL_SPECS}
+        assert DEMO_TOOLS.isdisjoint(DEMO_REFUSED)
+        assert set(DEMO_TOOLS) | set(DEMO_REFUSED) == names
+        assert set(DEMO_CALLS) == set(DEMO_TOOLS)
+        for refused in ("runbook_search", "upgrade_status", "memory_record_incident", "sre_agent_get_conversation"):
+            assert refused in DEMO_REFUSED
+
+    @pytest.mark.parametrize("name", sorted(DEMO_CALLS))
+    async def test_each_demo_tool_reaches_only_the_fixture_host(self, demo_settings: Any, name: str) -> None:
+        spec = next(s for s in TOOL_SPECS if s.name == name)
+        with respx.mock(assert_all_called=False) as router:
+            router.route(host=FIXTURE_HOST).respond(200, json={})
+            with demo_context():
+                try:
+                    await run_tool(spec, DEMO_CALLS[name])
+                except DemoEgressRefusedError:
+                    pytest.fail(f"{name} reached for a host other than the fixture server")
+                except Exception:  # noqa: BLE001 - the fixtures here are empty; only where it went matters
+                    pass
+            hosts = {call.request.url.host for call in router.calls}  # read before respx resets on exit
+        assert hosts <= {FIXTURE_HOST}
+        if name != "get_current_time":
+            assert hosts, f"{name} made no call: it did not read the demo settings"
+
+    async def test_the_demo_tool_server_runs_every_tool_as_the_demo(self, demo_settings: Any) -> None:
+        from src.agent.mcp_tools import build_sdk_tools
+
+        seen: list[bool] = []
+
+        async def record(*_: Any) -> str:
+            seen.append(demo_request.get())
+            return "ok"
+
+        tools = build_sdk_tools(demo_view(demo_settings), demo=True)
+        assert {t.name for t in tools} <= DEMO_TOOLS
+        assert "runbook_search" not in {t.name for t in tools}
+        with patch("src.agent.mcp_tools.run_tool", record):
+            await tools[0].handler({})
+        assert seen == [True]
+        assert demo_request.get() is False
+
+
+class TestDemoAgent:
+    def test_built_with_its_own_key_model_turns_and_no_production_login(
+        self, demo_settings: Any, tmp_path: Path
+    ) -> None:
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+        options = agent.sdk_options
+        assert options is not None
+        assert options.model == "claude-sonnet-5-5"
+        assert options.max_turns == 8
+        assert set(options.mcp_servers) == {"sre"}  # no documentation MCP
+        env = options.env
+        assert env["ANTHROPIC_API_KEY"] == "sk-ant-demo-key"
+        assert env["ANTHROPIC_AUTH_TOKEN"] == ""
+        assert env["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+        config_dir = env["CLAUDE_CONFIG_DIR"]
+        assert os.path.isdir(config_dir)
+        assert os.listdir(config_dir) == []  # no credentials to fall back to
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("demo_enabled", False), ("demo_anthropic_api_key", ""), ("demo_model", ""), ("demo_fixture_url", "")],
+    )
+    def test_missing_demo_settings_mean_no_demo_agent(
+        self, demo_settings: Any, field: str, value: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        setattr(demo_settings, field, value)
+        assert build_demo_agent(demo_settings) is None
+        if field != "demo_enabled":
+            assert any(r.levelname == "ERROR" for r in caplog.records)

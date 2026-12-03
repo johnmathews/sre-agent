@@ -21,7 +21,7 @@ from fastmcp.exceptions import ToolError
 from langchain_core.tools import ToolException
 
 from src.agent.tool_registry import ToolSpec, enabled_specs, input_schema, run_tool
-from src.config import Settings, get_settings
+from src.config import Settings, demo_context, get_settings
 from src.observability.tool_calls import Outcome, classify_tool_error, observe_tool_call
 
 logger = logging.getLogger(__name__)
@@ -41,13 +41,17 @@ def _text_result(text: str, is_error: bool = False) -> dict[str, Any]:
     return result
 
 
-def _handler(spec: ToolSpec) -> Handler:
+def _handler(spec: ToolSpec, demo: bool = False) -> Handler:
     async def handle(arguments: dict[str, Any]) -> dict[str, Any]:
         start = time.monotonic()
         outcome: Outcome = "success"
         failure: BaseException | None = None
         try:
-            text = await run_tool(spec, arguments)
+            if demo:  # the demo's tool server: always the demo view, whatever context the SDK runs this in
+                with demo_context():
+                    text = await run_tool(spec, arguments)
+            else:
+                text = await run_tool(spec, arguments)
             result = _text_result(text)
         except (ToolError, ToolException) as e:
             # Invalid arguments, or the tool's own failure message (an upstream error, a bad name).
@@ -75,23 +79,33 @@ def _handler(spec: ToolSpec) -> Handler:
     return handle
 
 
-def build_sdk_tools(settings: Settings, exclude: Collection[str] = ()) -> list[SdkMcpTool[Any]]:
-    """One ``SdkMcpTool`` per spec on the registry's ``agent`` surface that ``settings`` enables."""
+def build_sdk_tools(settings: Settings, exclude: Collection[str] = (), demo: bool = False) -> list[SdkMcpTool[Any]]:
+    """One ``SdkMcpTool`` per spec on the registry's ``agent`` surface that ``settings`` enables.
+
+    With ``demo``, only ``DEMO_TOOLS``, each run inside ``demo_context`` (src/agent/demo.py).
+    """
+    specs = enabled_specs(settings, "agent", exclude)
+    if demo:
+        from src.agent.demo import DEMO_TOOLS
+
+        specs = [spec for spec in specs if spec.name in DEMO_TOOLS]
     return [
         SdkMcpTool(
             name=spec.name,
             description=spec.tool.description,
             input_schema=input_schema(spec),
-            handler=_handler(spec),
+            handler=_handler(spec, demo),
         )
-        for spec in enabled_specs(settings, "agent", exclude)
+        for spec in specs
     ]
 
 
-def build_mcp_server(settings: Settings | None = None, exclude: Collection[str] = ()) -> McpSdkServerConfig:
-    """Build the in-process ``sre`` server for the SDK agent, minus the tools named in ``exclude``."""
+def build_mcp_server(
+    settings: Settings | None = None, exclude: Collection[str] = (), demo: bool = False
+) -> McpSdkServerConfig:
+    """Build the in-process ``sre`` server for the SDK agent, minus the tools named in ``exclude`` (demo: see above)."""
     if settings is None:
         settings = get_settings()
-    tools = build_sdk_tools(settings, exclude)
+    tools = build_sdk_tools(settings, exclude, demo)
     logger.info("SDK MCP server: %d tools registered", len(tools))
     return create_sdk_mcp_server("sre", tools=tools)

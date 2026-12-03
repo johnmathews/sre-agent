@@ -1,0 +1,78 @@
+# The public demo
+
+The demo lets anyone try the agent without an account. It answers from a made-up homelab, never from the real one
+([ADR-0008](adr/0008-the-public-demo-runs-on-made-up-data.md)). It runs inside the production instance, and
+visitors start it without a login ([ADR-0009](adr/0009-the-public-demo-runs-in-the-production-instance.md)).
+
+## Turning it on
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `DEMO_ENABLED` | `false` | Off: `POST /auth/demo` answers 404 and every demo session ends. |
+| `DEMO_FIXTURE_URL` | empty | The fixture server. It is the one host a demo request may reach. |
+| `DEMO_ANTHROPIC_API_KEY` | empty | The demo's own key, with a spend limit set at Anthropic. |
+| `DEMO_MODEL` | `claude-sonnet-5-5` | The demo's model. |
+| `DEMO_MAX_TURNS` | `8` | Agent turns per question. |
+| `DEMO_DAILY_PER_ADDRESS` | `10` | Questions per client address per UTC day. |
+| `DEMO_DAILY_TOTAL` | `100` | Questions per UTC day, all visitors together. |
+
+The demo also needs the accounts store (`AUTH_DB_PATH`), which holds its sessions and counts. With
+`DEMO_ENABLED=true` but no key, model or fixture URL, the server logs an ERROR and demo questions answer 503. They
+never fall back to production's key or model.
+
+## What a visitor can do
+
+- `POST /auth/demo` starts an anonymous demo session (the `sre_demo` cookie, one day). It needs an allowed
+  `Origin`. One client address may start 20 demo sessions a day, after which it answers 429 `demo_cap`.
+- `POST /ask`, `POST /ask/stream` and `GET /auth/me` admit a demo visitor. `/auth/me` answers
+  `{"username": "demo", "demo": true}`.
+- Every other route that needs a session answers 403 `demo`: `/conversations*`, `/report` and anything added
+  later. The Upgrade Advisor's pages and `/mcp` keep their own Cloudflare Access checks.
+- The demo keeps no history. Each question starts a new session id, and no conversation file is written.
+- A question past either cap answers 429 `demo_cap` before any model call. A missing demo agent answers 503
+  `demo_unavailable`.
+
+## How the demo stays on made-up data
+
+The demo shares the process that holds the real backends' URLs and tokens, so `src/agent/demo.py` keeps it away
+from them in layers. Each layer fails closed, and `tests/test_demo_isolation.py` tests each one:
+
+1. **Its own agent.** The demo agent uses the demo key and model, `DEMO_MAX_TURNS`, and no documentation MCP. Its
+   CLI gets an empty config directory, so a spent or wrong key fails instead of finding production's login. Its
+   tool server offers only `DEMO_TOOLS`, and every handler on it runs inside the demo context, whatever context the
+   SDK calls it from. Production's OAuth refresh is skipped in demo requests.
+2. **Its own settings.** Inside the demo context, `get_settings()` returns `demo_view()`. That is built from an
+   allowlist of fields (`DEMO_KEPT_FIELDS`), never by copying production's settings. Every backend URL becomes a
+   path on the fixture server (`/prometheus`, `/grafana`, `/loki`, `/proxmox`, `/pbs`, `/truenas`), every token a
+   placeholder, and history, memory, the documentation MCP and the Upgrade Advisor are off. The production settings
+   stay cached underneath, and every tool reads `get_settings()` at call time: no tool keeps a client, header or
+   setting from startup.
+3. **An outbound guard.** Inside the demo context, an `httpx` request (async or sync) to any host but the fixture
+   server raises `DemoEgressRefusedError` before it is sent, and logs an ERROR.
+4. **Tools by name.** Every tool in the registry is either in `DEMO_TOOLS` or in `DEMO_REFUSED` with a reason, and
+   a test fails on any tool in neither. Each demo tool is run in the demo context against a mocked fixture
+   server: it must reach that host and no other. Refused:
+   - runbook search, which embeds through a third-party API;
+   - the memory tools, which hold the owner's data;
+   - the upgrade status tool, which is owner-only;
+   - the conversation tools, which are MCP only;
+   - the TrueNAS tools until the fixture server serves https, because they send their key only over https.
+
+## Client addresses
+
+The per-address counts use `CF-Connecting-IP`, which Cloudflare sets. A missing or unparseable value counts as a
+single shared address, so leaving the header off gains nothing. The value can only be trusted when the web UI's
+container is reachable through cloudflared alone. That is a requirement on the infra VM's compose file, as for the
+other public hosts. The daily total, and the key's spend limit at Anthropic, bound the cost whatever any header
+says.
+
+## Turning it off
+
+Set `DEMO_ENABLED=false` and restart. `POST /auth/demo` then answers 404, and existing demo cookies are no longer
+accepted (401).
+
+## Source
+
+`src/agent/demo.py` (tools, guard, demo agent), `src/config.py` (`demo_view`, `demo_context`), `src/api/demo.py`
+(sessions, caps, client address), `src/api/auth.py` (`POST /auth/demo`, `require_visitor`), `src/api/main.py`
+(`/ask` and `/ask/stream`).

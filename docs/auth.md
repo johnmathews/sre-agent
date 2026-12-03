@@ -35,6 +35,12 @@ gives them to an account. Details: [conversation-history.md](conversation-histor
 
 `/report` is not scoped: any signed-in account can run it.
 
+## The public demo
+
+`POST /auth/demo` starts an anonymous demo session when `DEMO_ENABLED` is on. A demo visitor may use `/ask`,
+`/ask/stream` and `/auth/me`; every other route here answers 403 `demo`. Demo answers come from a made-up
+homelab, with daily caps. Details: [demo.md](demo.md).
+
 ## Configuration
 
 | Setting | Default | Meaning |

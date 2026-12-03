@@ -30,7 +30,7 @@ from src.agent.history import (
 )
 from src.agent.mcp_tools import build_mcp_server
 from src.agent.tool_registry import TOOL_SPECS, tool_label
-from src.config import Settings, get_settings
+from src.config import Settings, demo_request, get_settings
 from src.observability.metrics import AGENT_ERRORS_TOTAL
 from src.observability.sdk_metrics import extract_tool_names, record_sdk_llm_error, record_sdk_metrics
 
@@ -104,12 +104,18 @@ def _get_memory_context() -> str:
         return ""
 
 
+_DEMO_PREFACE = (
+    "This is the public demo. Every system, metric, log and backup you can query belongs to a made-up homelab "
+    "built for the demo; say so if asked. You cannot reach runbooks, memory or past conversations here.\n\n"
+)
+
+
 def _build_system_prompt() -> str:
     """Build a fresh system prompt with current timestamps and SDK tool name prefixes."""
     from src.agent.tools.clock import render_prompt_time_fields
 
     fields = render_prompt_time_fields(get_settings())
-    prompt = _SYSTEM_PROMPT_TEMPLATE
+    prompt = (_DEMO_PREFACE if demo_request.get() else "") + _SYSTEM_PROMPT_TEMPLATE
     for key, value in fields.items():
         prompt = prompt.replace("{" + key + "}", value)
     # Add MCP tool name prefixes for the SDK path
@@ -123,22 +129,24 @@ def build_sdk_options(
     settings: Settings | None = None,
     model_override: str | None = None,
     exclude: Collection[str] = (),
+    demo: bool = False,
 ) -> ClaudeAgentOptions:
     """Build ClaudeAgentOptions for the SDK agent, its tool server minus the tools named in ``exclude``.
 
-    The system prompt is built fresh each call with current timestamps.
+    The system prompt is built fresh each call with current timestamps. ``demo`` builds the public demo's agent
+    (src/agent/demo.py, which also sets its key): demo tools only, ``DEMO_MAX_TURNS``, no documentation MCP.
     """
     if settings is None:
         settings = get_settings()
 
     model = model_override or settings.anthropic_model
     system_prompt = _build_system_prompt()
-    mcp_server = build_mcp_server(settings, exclude=exclude)
+    mcp_server = build_mcp_server(settings, exclude=exclude, demo=demo)
 
     mcp_servers: dict[str, McpServerConfig] = {"sre": mcp_server}
     allowed_tools = [f"{_MCP_PREFIX}*"]
 
-    if settings.documentation_mcp_url:
+    if settings.documentation_mcp_url and not demo:
         docs_server: McpHttpServerConfig = {
             "type": "http",
             "url": settings.documentation_mcp_url,
@@ -153,7 +161,7 @@ def build_sdk_options(
         allowed_tools=allowed_tools,
         disallowed_tools=_BLOCKED_BUILTINS,
         permission_mode="bypassPermissions",
-        max_turns=25,
+        max_turns=settings.demo_max_turns if demo else 25,
         # Strip ANTHROPIC_API_KEY from the CLI subprocess environment.
         # The app's Settings validator requires this env var, but the CLI
         # must NOT see it: the CLI treats ANTHROPIC_API_KEY as an X-Api-Key
@@ -213,7 +221,8 @@ async def invoke_sdk_agent(
     """
     from src.agent.oauth_refresh import ensure_valid_token
 
-    await ensure_valid_token()
+    if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
+        await ensure_valid_token()
     settings = get_settings()
 
     # Rebuild system prompt with fresh timestamps each call
@@ -366,7 +375,8 @@ async def stream_sdk_agent(
     from src.agent.oauth_refresh import ensure_valid_token
 
     yield {"type": "status", "content": "Initializing..."}
-    await ensure_valid_token()
+    if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
+        await ensure_valid_token()
     settings = get_settings()
 
     # Rebuild system prompt with fresh timestamps

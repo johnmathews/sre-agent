@@ -1,0 +1,154 @@
+"""The public demo: anonymous visitors, made-up data only (ADR-0008, ADR-0009, docs/demo.md).
+
+The demo runs inside the production process, so "made-up data only" rests on code, in layers:
+
+1. The demo agent is its own SDK agent: the demo's key and model, a low turn limit, an empty Claude config
+   directory (no production login to fall back to), and a tool server offering only ``DEMO_TOOLS``, whose
+   handlers always run inside ``demo_context``.
+2. Inside ``demo_context``, ``get_settings`` answers with ``demo_view``: every backend on the fixture server,
+   placeholder tokens, history, memory and the documentation MCP off.
+3. The outbound guard: an HTTP request made inside ``demo_context`` to any host but the fixture server raises
+   ``DemoEgressRefusedError`` before it is sent.
+
+Tools that reach out by anything but HTTP to ``get_settings`` URLs, or that hold the owner's own data, are in
+``DEMO_REFUSED`` and never offered to the demo.
+"""
+
+import logging
+import tempfile
+from typing import Any
+
+import httpx
+
+import src.config as config
+from src.config import Settings, demo_context, demo_request, demo_view
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DEMO_REFUSED",
+    "DEMO_TOOLS",
+    "DemoEgressRefusedError",
+    "build_demo_agent",
+    "demo_context",
+    "install_egress_guard",
+]
+
+# Tools the demo offers: each reads only the URLs and tokens in get_settings() at call time
+# (tests/test_demo_isolation.py).
+DEMO_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_current_time",
+        "prometheus_search_metrics",
+        "prometheus_instant_query",
+        "prometheus_range_query",
+        "scrape_targets",
+        "container_status",
+        "grafana_get_alerts",
+        "grafana_get_alert_rules",
+        "grafana_get_dashboard",
+        "grafana_search_dashboards",
+        "service_health",
+        "proxmox_list_guests",
+        "proxmox_get_guest_config",
+        "proxmox_node_status",
+        "proxmox_list_tasks",
+        "hdd_power_status",
+        "loki_query_logs",
+        "loki_metric_query",
+        "loki_list_label_values",
+        "loki_correlate_changes",
+        "pbs_datastore_status",
+        "pbs_list_backups",
+        "pbs_list_tasks",
+    }
+)
+
+# Tools the demo never gets, and why.
+DEMO_REFUSED: dict[str, str] = {
+    "upgrade_status": "the Upgrade Advisor stays owner-only, and it reads a local database",
+    "truenas_pool_status": "TrueNAS tools send their key over https only; the fixture server is http until W12b",
+    "truenas_list_shares": "TrueNAS tools send their key over https only; the fixture server is http until W12b",
+    "truenas_snapshots": "TrueNAS tools send their key over https only; the fixture server is http until W12b",
+    "truenas_system_status": "TrueNAS tools send their key over https only; the fixture server is http until W12b",
+    "truenas_apps": "TrueNAS tools send their key over https only; the fixture server is http until W12b",
+    "runbook_search": "a local vector store, embedded through a third-party API on production's key",
+    "memory_search_incidents": "memory is the owner's",
+    "memory_record_incident": "memory is the owner's",
+    "memory_get_previous_report": "memory is the owner's",
+    "memory_check_baseline": "memory is the owner's",
+    "sre_agent_list_conversations": "every account's conversations (MCP only)",
+    "sre_agent_get_conversation": "every account's conversations (MCP only)",
+}
+
+
+class DemoEgressRefusedError(RuntimeError):
+    """A demo request tried to reach a host other than the fixture server."""
+
+
+def _check_egress(url: httpx.URL) -> None:
+    if not demo_request.get():
+        return
+    fixture = config.get_settings().demo_fixture_url
+    allowed = httpx.URL(fixture) if fixture else None
+    if allowed is None or (url.scheme, url.host, url.port) != (allowed.scheme, allowed.host, allowed.port):
+        logger.error("Demo request refused an outbound call to %s://%s (not the fixture server)", url.scheme, url.host)
+        raise DemoEgressRefusedError(f"The demo may only reach its fixture server, not {url.host}")
+
+
+_installed = False
+
+
+def install_egress_guard() -> None:
+    """Wrap httpx's client ``send`` (async and sync) with the demo's host check. Idempotent; installed at startup."""
+    global _installed
+    if _installed:
+        return
+    async_send = httpx.AsyncClient.send
+    sync_send = httpx.Client.send
+
+    async def guarded_async_send(self: httpx.AsyncClient, request: httpx.Request, *args: Any, **kwargs: Any) -> Any:
+        _check_egress(request.url)
+        return await async_send(self, request, *args, **kwargs)
+
+    def guarded_sync_send(self: httpx.Client, request: httpx.Request, *args: Any, **kwargs: Any) -> Any:
+        _check_egress(request.url)
+        return sync_send(self, request, *args, **kwargs)
+
+    httpx.AsyncClient.send = guarded_async_send  # type: ignore[method-assign]
+    httpx.Client.send = guarded_sync_send  # type: ignore[method-assign]
+    _installed = True
+
+
+def build_demo_agent(settings: Settings) -> Any:
+    """The demo's SDK agent, or None (with an ERROR) when the demo is on but its key, model or fixture URL is unset."""
+    if not settings.demo_enabled:
+        return None
+    missing = [
+        name.upper()
+        for name in ("demo_fixture_url", "demo_anthropic_api_key", "demo_model")
+        if not getattr(settings, name, "")
+    ]
+    if missing:
+        logger.error("Demo unavailable: %s not set; demo questions answer 503", ", ".join(missing))
+        return None
+    from src.agent.agent import SREAgent
+    from src.agent.sdk_agent import build_sdk_options
+
+    install_egress_guard()
+    with demo_context():  # the system prompt and tool server are built from the demo view
+        view = demo_view(settings)
+        options = build_sdk_options(view, model_override=view.demo_model, exclude=frozenset(DEMO_REFUSED), demo=True)
+    options.env.update(
+        {
+            "ANTHROPIC_API_KEY": view.demo_anthropic_api_key,
+            "ANTHROPIC_AUTH_TOKEN": "",
+            "CLAUDE_CODE_OAUTH_TOKEN": "",
+            # An empty config directory: the CLI finds no stored login, so a bad or spent key fails, never falls back.
+            "CLAUDE_CONFIG_DIR": tempfile.mkdtemp(prefix="sre-demo-claude-"),
+        }
+    )
+    logger.info(
+        "Demo agent ready: model=%s, max_turns=%d, %d tools", view.demo_model, view.demo_max_turns, len(DEMO_TOOLS)
+    )
+    return SREAgent(provider="anthropic", sdk_options=options)

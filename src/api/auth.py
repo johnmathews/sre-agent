@@ -1,10 +1,13 @@
 """Login routes and the session dependency for the web UI's routes (`docs/auth.md`).
 
-- ``POST /auth/login``, ``POST /auth/logout``, ``GET /auth/me``.
-- ``require_account``: the dependency on ``/ask*``, ``/conversations*`` and ``/report``. It answers 503 when login is
-  not configured (no ``AUTH_DB_PATH``: fail closed), 401 without a live session, and 403 when a write (any method
-  but GET/HEAD) carries an ``Origin`` outside ``AUTH_PUBLIC_ORIGINS``. SameSite=Lax alone would let sibling hosts
-  of the same site send writes.
+- ``POST /auth/login``, ``POST /auth/logout``, ``GET /auth/me``, and ``POST /auth/demo`` (the public demo,
+  docs/demo.md).
+- ``require_account``: the dependency on ``/conversations*`` and ``/report``. It answers 503 when login is not
+  configured (no ``AUTH_DB_PATH``: fail closed), 401 without a live session, 403 ``demo`` to a demo visitor, and
+  403 when a write (any method but GET/HEAD) carries an ``Origin`` outside ``AUTH_PUBLIC_ORIGINS``. SameSite=Lax
+  alone would let sibling hosts of the same site send writes.
+- ``require_visitor``: the same, but a demo visitor is admitted too. Only ``/ask``, ``/ask/stream`` and ``/auth/me``
+  use it (tests/test_demo_api_integration.py keeps that list).
 """
 
 import logging
@@ -19,6 +22,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from src.api import demo
+from src.api.demo import DemoVisitor
 from src.auth import store
 from src.auth.login import Busy, Hasher, Invalid, Locked, LoginPolicy, Success, login
 from src.config import Settings
@@ -41,6 +46,9 @@ class AuthErrorReason(StrEnum):
     INVALID = "invalid"  # 401 on login: wrong username or password
     LOCKED = "locked"  # 423 on login: too many failures
     BUSY = "busy"  # 503 on login: the password hasher's queue is full
+    DEMO = "demo"  # 403: a demo visitor on a route the demo does not offer
+    DEMO_UNAVAILABLE = "demo_unavailable"  # 404 on /auth/demo (demo off), 503 on /ask* (no demo agent)
+    DEMO_CAP = "demo_cap"  # 429: the day's demo questions or demo sessions are spent
 
 
 @dataclass
@@ -71,6 +79,7 @@ def open_auth(settings: Settings) -> AuthState | None:
     origins = frozenset(o.strip() for o in settings.auth_public_origins.split(",") if o.strip())
     if not origins:
         logger.warning("AUTH_PUBLIC_ORIGINS is empty: every login and every write is refused with 403")
+    demo.ensure_tables(conn)
     count = len(store.list_accounts(conn))
     logger.info("Login enabled: %d account(s); writes accepted from %s", count, ", ".join(sorted(origins)) or "none")
     return AuthState(
@@ -116,10 +125,8 @@ def _set_session_cookie(response: Response, state: AuthState, token: str) -> Non
     )
 
 
-def require_account(request: Request, response: Response) -> store.Account:
-    """The signed-in account; refreshes the cookie when the session slid forward."""
-    state = _state(request)
-    _check_origin(request, state)
+def _account_session(request: Request, response: Response, state: AuthState) -> store.Account | None:
+    """The signed-in account, if any; refreshes the cookie when the session slid forward."""
     token = request.cookies.get(state.cookie_name(SESSION_COOKIE))
     found = (
         store.lookup_session(state.conn, token, now=_now(), ttl=state.policy.session_ttl, refresh_after=REFRESH_AFTER)
@@ -127,14 +134,59 @@ def require_account(request: Request, response: Response) -> store.Account:
         else None
     )
     if found is None:
-        raise HTTPException(status_code=401, detail={"reason": AuthErrorReason.AUTH, "message": "Sign in to continue"})
+        return None
     if found.refreshed and token:
         _set_session_cookie(response, state, token)
     request.state.account = found.account
     return found.account
 
 
+def demo_enabled(request: Request) -> bool:
+    return bool(getattr(request.app.state, "demo_enabled", False))
+
+
+def _demo_session(request: Request, state: AuthState) -> DemoVisitor | None:
+    """The demo visitor, if the demo is on and the demo cookie names a live demo session."""
+    token = request.cookies.get(state.cookie_name(demo.DEMO_COOKIE))
+    if not token or not demo_enabled(request):
+        return None
+    return demo.find_session(state.conn, token, now=_now())
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(status_code=401, detail={"reason": AuthErrorReason.AUTH, "message": "Sign in to continue"})
+
+
+def require_account(request: Request, response: Response) -> store.Account:
+    """The signed-in account. A demo visitor gets 403 ``demo``: this route is not part of the demo."""
+    state = _state(request)
+    _check_origin(request, state)
+    account = _account_session(request, response, state)
+    if account is not None:
+        return account
+    if _demo_session(request, state) is not None:
+        raise HTTPException(
+            status_code=403, detail={"reason": AuthErrorReason.DEMO, "message": "The demo cannot do this"}
+        )
+    raise _unauthorized()
+
+
+def require_visitor(request: Request, response: Response) -> store.Account | DemoVisitor:
+    """The signed-in account or, failing that, a demo visitor. Only for the routes the demo offers."""
+    state = _state(request)
+    _check_origin(request, state)
+    account = _account_session(request, response, state)
+    if account is not None:
+        return account
+    visitor = _demo_session(request, state)
+    if visitor is not None:
+        request.state.demo_visitor = visitor
+        return visitor
+    raise _unauthorized()
+
+
 CurrentAccount = Annotated[store.Account, Depends(require_account)]
+CurrentVisitor = Annotated[store.Account | DemoVisitor, Depends(require_visitor)]
 
 
 class LoginRequest(BaseModel):
@@ -144,6 +196,7 @@ class LoginRequest(BaseModel):
 
 class AccountResponse(BaseModel):
     username: str
+    demo: bool = False
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -211,11 +264,44 @@ async def logout_endpoint(request: Request) -> Response:
     token = request.cookies.get(name)
     if token:
         store.delete_session(state.conn, token)
+    demo_name = state.cookie_name(demo.DEMO_COOKIE)
+    demo_token = request.cookies.get(demo_name)
+    if demo_token:
+        demo.end_session(state.conn, demo_token)
     response = Response(status_code=204)
     response.delete_cookie(name, path="/", secure=state.secure, httponly=True, samesite="lax")
+    response.delete_cookie(demo_name, path="/", secure=state.secure, httponly=True, samesite="lax")
     return response
 
 
 @router.get("/me", response_model=AccountResponse)
-async def me_endpoint(account: CurrentAccount) -> AccountResponse:
-    return AccountResponse(username=account.username)
+async def me_endpoint(visitor: CurrentVisitor) -> AccountResponse:
+    return AccountResponse(username=visitor.username, demo=isinstance(visitor, DemoVisitor))
+
+
+@router.post("/demo", response_model=AccountResponse)
+async def demo_endpoint(request: Request) -> Response:
+    """Start an anonymous demo session (docs/demo.md). 404 unless DEMO_ENABLED; 429 past the address's day share."""
+    state = _state(request)
+    _check_origin(request, state)
+    if not demo_enabled(request):
+        raise HTTPException(
+            status_code=404, detail={"reason": AuthErrorReason.DEMO_UNAVAILABLE, "message": "There is no demo here"}
+        )
+    token = demo.start_session(state.conn, demo.client_address(request), now=_now())
+    if token is None:
+        raise HTTPException(
+            status_code=429, detail={"reason": AuthErrorReason.DEMO_CAP, "message": "Try the demo again tomorrow"}
+        )
+    response = JSONResponse({"username": "demo", "demo": True})
+    response.set_cookie(
+        state.cookie_name(demo.DEMO_COOKIE),
+        token,
+        max_age=int(demo.DEMO_SESSION_TTL.total_seconds()),
+        path="/",
+        secure=state.secure,
+        httponly=True,
+        samesite="lax",
+    )
+    logger.info("demo session started")
+    return response

@@ -30,6 +30,15 @@ sidebar's last row shows the account and Sign out. Any 401 with reason `auth` re
 The nginx allowlist gained `/api/auth/(login|logout|me)`. The sidebar now pads its top and bottom
 by the iPhone safe-area insets, since its new last row sits at the bottom of the screen.
 
+## Gate round 1
+
+The gate review asked for two fixes. The route census looked only at FastAPI routes, so a mount, a websocket or a
+plain Starlette route could have opened an endpoint without failing it. It now walks every entry and
+lists the `/mcp` mount with its guard. Login also wrote a failure counter for any username string, so a
+script could grow the store without bound. Login now refuses impossible usernames before any write,
+sweeps spent counters on each failure and forgets devices unseen for a year. The store file is created
+0600.
+
 ## Found on the way
 
 `tests/test_web_nginx.py` checked every server route against the allowlist, but routes added with

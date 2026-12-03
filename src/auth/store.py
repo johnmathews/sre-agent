@@ -6,6 +6,7 @@ database cannot be replayed as a login. Datetimes are fixed-width ISO-8601 UTC s
 """
 
 import hashlib
+import os
 import re
 import secrets
 import sqlite3
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
+# A login device not seen for this long is forgotten (the device cookie lives as long).
+DEVICE_MAX_AGE = timedelta(days=365)
 
 _SCHEMA_SQL = """\
 CREATE TABLE IF NOT EXISTS accounts (
@@ -33,17 +36,20 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account_id);
 CREATE TABLE IF NOT EXISTS login_devices (
-    device_hash TEXT NOT NULL,
-    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    created_at  TEXT NOT NULL,
+    device_hash  TEXT NOT NULL,
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    created_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
     PRIMARY KEY (device_hash, account_id)
 );
+CREATE INDEX IF NOT EXISTS idx_login_devices_seen ON login_devices(last_seen_at);
 CREATE TABLE IF NOT EXISTS login_failures (
     key          TEXT PRIMARY KEY,
     count        INTEGER NOT NULL,
     first_at     TEXT NOT NULL,
     locked_until TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_login_failures_first ON login_failures(first_at);
 """
 
 
@@ -71,7 +77,13 @@ class SessionLookup:
 
 
 def connect(path: str) -> sqlite3.Connection:
-    """Open the store (WAL mode, foreign keys on) and create the schema idempotently."""
+    """Open the store (WAL mode, foreign keys on) and create the schema idempotently.
+
+    The file is made readable by its owner only; SQLite gives the -wal and -shm files the same mode.
+    """
+    if path != ":memory:":
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+        os.chmod(path, 0o600)
     conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -239,10 +251,15 @@ def delete_session(conn: sqlite3.Connection, token: str) -> None:
 
 
 def remember_device(conn: sqlite3.Connection, device_id: str, account_id: int, *, now: datetime) -> None:
-    conn.execute(
-        "INSERT OR IGNORE INTO login_devices (device_hash, account_id, created_at) VALUES (?, ?, ?)",
-        (hash_token(device_id), account_id, _to_str(now)),
-    )
+    """Record a successful login from this browser, and forget devices not seen for ``DEVICE_MAX_AGE``."""
+    stamp = _to_str(now)
+    with _immediate(conn):
+        conn.execute("DELETE FROM login_devices WHERE last_seen_at < ?", (_to_str(now - DEVICE_MAX_AGE),))
+        conn.execute(
+            "INSERT INTO login_devices (device_hash, account_id, created_at, last_seen_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (device_hash, account_id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+            (hash_token(device_id), account_id, stamp, stamp),
+        )
 
 
 def is_known_device(conn: sqlite3.Connection, device_id: str, account_id: int) -> bool:
@@ -266,10 +283,15 @@ def record_failure(
 ) -> datetime | None:
     """Count one failed login against ``key``. Returns the lock's end if this failure locks it, else None.
 
-    Failures count within ``window`` of the first one; an older count starts again at one.
+    Failures count within ``window`` of the first one; an older count starts again at one. Counters past their
+    window and not locked are swept first, so made-up usernames cannot grow the table beyond one window's worth.
     """
     stamp = _to_str(now)
     with _immediate(conn):
+        conn.execute(
+            "DELETE FROM login_failures WHERE first_at < ? AND (locked_until IS NULL OR locked_until <= ?)",
+            (_to_str(now - window), stamp),
+        )
         row = conn.execute("SELECT count, first_at FROM login_failures WHERE key = ?", (key,)).fetchone()
         if row is None or now - _from_str(row["first_at"]) > window:
             conn.execute(

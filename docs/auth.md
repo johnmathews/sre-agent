@@ -9,9 +9,11 @@ lockout work, how to configure them, and how to manage accounts.
 |---|---|---|
 | `/ask`, `/ask/stream`, `/conversations*`, `/report`, `GET /auth/me` | `/health`, `/metrics`, `POST /auth/login`, `POST /auth/logout`, the docs routes (404 unless `API_DOCS_ENABLED`) | `/mcp` (Cloudflare Access JWT, `docs/mcp-clients.md`), `/upgrades/batches/*` (Access JWT + approver list + single-use token), `/incidents/gatus` (bearer token) |
 
-`tests/test_auth_api_integration.py::test_every_route_needs_a_session_or_is_listed_public` lists the
-open and own-check routes. A new route fails that test until it takes the `CurrentAccount`
-dependency or joins the list with its reason.
+`tests/test_auth_api_integration.py::test_every_route_needs_a_session_or_is_listed_public` walks every
+entry of `app.routes`, included routers too. FastAPI routes must take the `CurrentAccount` dependency or be
+in `PUBLIC_ROUTES` with a reason; anything else (a mount, a websocket, a plain Starlette route) must be in
+`OTHER_ROUTES` with what guards it, which today holds only the `/mcp` mount. A new route of any kind
+fails that test until it does one or the other.
 
 Refusals carry `detail.reason` (`AuthErrorReason` in `src/api/auth.py`):
 
@@ -36,7 +38,8 @@ Refusals carry `detail.reason` (`AuthErrorReason` in `src/api/auth.py`):
 
 In Docker the store lives on its own bind mount, `${AUTH_HOST_DIR:-./auth}:/app/auth`, with
 `AUTH_DB_PATH=/app/auth/auth.db`. The container runs as uid 1001, so the host directory must be
-owned by `1001:1001`, or the store does not open and the routes answer 503.
+owned by `1001:1001`, or the store does not open and the routes answer 503. The server creates the
+file with mode 0600, and SQLite gives its `-wal` and `-shm` files the same mode.
 
 ## Sessions
 
@@ -73,6 +76,14 @@ problem than a lockout. Tests: `test_a_stranger_cannot_lock_the_owner_out_of_a_k
 (`tests/test_auth_api_integration.py`).
 
 A successful login clears its key's counter.
+
+The store stays small under a flood of guesses:
+
+- A username that no account could have (outside the rules in "Managing accounts") gets the wrong-password
+  answer after the same hashing cost, and nothing is written.
+- Each failure first deletes counters whose window has passed and that are not locked, so made-up but
+  well-formed usernames leave at most one window's worth of rows.
+- Each successful login forgets login devices not seen for a year, the device cookie's lifetime.
 
 ## Writes need the right Origin
 

@@ -133,6 +133,15 @@ async def login(
     now: datetime,
     policy: LoginPolicy,
 ) -> Success | Invalid | Locked | Busy:
+    if not store.USERNAME_RE.fullmatch(username):
+        # No account can have this name: answer as for a wrong password, after the same hashing cost, and write
+        # nothing, so made-up names cannot grow the failure table.
+        try:
+            await hasher.dummy_verify(password)
+        except HasherBusyError:
+            return Busy()
+        return Invalid()
+
     account = store.find_account(conn, username)
     known = bool(device_id) and account is not None and store.is_known_device(conn, device_id or "", account.id)
     key = _device_key(device_id or "", account.id) if known and account else _shared_key(username)

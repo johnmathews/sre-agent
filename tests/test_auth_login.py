@@ -60,6 +60,15 @@ async def test_wrong_password_and_unknown_user_look_the_same(conn: sqlite3.Conne
     assert isinstance(await _login(conn, hasher, "x", None, T0, user="nobody"), Invalid)
 
 
+@pytest.mark.parametrize("name", ["", "x" * 65, "bad name", "owner\n", "ünïcode", "-leading", "a/b"])
+async def test_malformed_usernames_are_refused_before_any_write(
+    conn: sqlite3.Connection, hasher: Hasher, name: str
+) -> None:
+    for i in range(6):
+        assert isinstance(await _login(conn, hasher, "guess", None, T0 + timedelta(seconds=i), user=name), Invalid)
+    assert conn.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0] == 0
+
+
 async def test_disabled_account_cannot_log_in(conn: sqlite3.Connection, hasher: Hasher) -> None:
     store.set_disabled(conn, "owner", disabled=True)
     assert isinstance(await _login(conn, hasher, "right horse", None, T0), Invalid)

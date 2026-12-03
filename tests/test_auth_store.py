@@ -64,6 +64,16 @@ class TestAccounts:
         assert [a.username for a in store.list_accounts(conn)] == ["b", "a"]
 
 
+def test_the_store_file_is_private(tmp_path: Path) -> None:
+    path = tmp_path / "auth.db"
+    conn = store.connect(str(path))
+    store.create_account(conn, "owner", "h", now=T0)
+    assert path.stat().st_mode & 0o777 == 0o600
+    wal = tmp_path / "auth.db-wal"
+    assert wal.exists()
+    assert wal.stat().st_mode & 0o777 == 0o600
+
+
 class TestSessions:
     def test_token_is_stored_hashed(self, conn: sqlite3.Connection) -> None:
         account = store.create_account(conn, "owner", "h", now=T0)
@@ -125,6 +135,16 @@ class TestDevices:
         other = store.create_account(conn, "friend", "h", now=T0)
         assert not store.is_known_device(conn, "dev-1", other.id)
 
+    def test_devices_not_seen_for_a_year_are_swept(self, conn: sqlite3.Connection) -> None:
+        account = store.create_account(conn, "owner", "h", now=T0)
+        store.remember_device(conn, "dev-1", account.id, now=T0)
+        store.remember_device(conn, "dev-2", account.id, now=T0 + timedelta(days=200))
+        store.remember_device(conn, "dev-1", account.id, now=T0 + timedelta(days=300))  # seen again
+        store.remember_device(conn, "dev-3", account.id, now=T0 + timedelta(days=600))
+        assert store.is_known_device(conn, "dev-1", account.id)  # last seen 300 days before
+        assert not store.is_known_device(conn, "dev-2", account.id)  # last seen 400 days before
+        assert store.is_known_device(conn, "dev-3", account.id)
+
     def test_device_id_is_stored_hashed(self, conn: sqlite3.Connection) -> None:
         account = store.create_account(conn, "owner", "h", now=T0)
         store.remember_device(conn, "dev-1", account.id, now=T0)
@@ -157,6 +177,18 @@ class TestFailures:
         assert store.locked_until(conn, "b", now=T0) is None
         store.clear_failures(conn, "a")
         assert store.locked_until(conn, "a", now=T0 + timedelta(seconds=10)) is None
+
+    def test_spent_counters_are_swept(self, conn: sqlite3.Connection) -> None:
+        for name in ("a", "b", "c"):
+            self._fail(conn, name, T0)
+        for i in range(5):  # "k" locks until T0 + 19 min
+            self._fail(conn, "k", T0 + timedelta(minutes=i))
+        self._fail(conn, "d", T0 + timedelta(minutes=17))
+        keys = {r[0] for r in conn.execute("SELECT key FROM login_failures")}
+        assert keys == {"k", "d"}  # a, b, c are past their window; k is still locked
+        self._fail(conn, "e", T0 + timedelta(minutes=50))
+        keys = {r[0] for r in conn.execute("SELECT key FROM login_failures")}
+        assert keys == {"e"}
 
     def test_naive_datetime_refused(self, conn: sqlite3.Connection) -> None:
         with pytest.raises(ValueError, match="naive"):

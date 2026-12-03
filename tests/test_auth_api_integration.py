@@ -252,18 +252,40 @@ PUBLIC_ROUTES = {
 }
 
 
-def _all_routes() -> list[Any]:
+# Entries of app.routes that are not FastAPI routes (mounts, websockets, plain Starlette routes). Each answers without
+# the session dependency, so each is listed with what guards it. Anything else of that kind fails the census.
+OTHER_ROUTES = {
+    ("Mount", "/mcp"),  # Cloudflare Access JWT checked in-app (src/api/mcp_access.py, docs/mcp-clients.md)
+}
+
+
+def _census(app: Any, require: Any) -> tuple[list[tuple[str, str]], set[tuple[str, str]]]:
+    """(unguarded entries, every entry seen) over all of ``app.routes``, walking into included routers."""
     from fastapi.routing import APIRoute
 
-    from src.api.main import app
+    unguarded: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
 
-    routes: list[Any] = []
-    for route in app.routes:
-        if isinstance(route, APIRoute):
-            routes.append(route)
-        elif hasattr(route, "original_router"):
-            routes.extend(r for r in route.original_router.routes if isinstance(r, APIRoute))
-    return routes
+    def walk(routes: list[Any]) -> None:
+        for route in routes:
+            inner = getattr(route, "original_router", None)
+            if inner is not None:  # include_router() wrapper: its routes are on the original router
+                walk(list(inner.routes))
+                continue
+            if isinstance(route, APIRoute):
+                for method in sorted(route.methods):
+                    key = (method, route.path)
+                    seen.add(key)
+                    if key not in PUBLIC_ROUTES and not _depends_on(route.dependant, require):
+                        unguarded.append(key)
+                continue
+            key = (type(route).__name__, str(getattr(route, "path", repr(route))))
+            seen.add(key)
+            if key not in OTHER_ROUTES:
+                unguarded.append(key)
+
+    walk(list(app.routes))
+    return unguarded, seen
 
 
 def _depends_on(dependant: Any, target: Any) -> bool:
@@ -271,16 +293,40 @@ def _depends_on(dependant: Any, target: Any) -> bool:
 
 
 def test_every_route_needs_a_session_or_is_listed_public() -> None:
-    """A census: a new route fails here until it requires a session or joins PUBLIC_ROUTES with a reason."""
+    """A census: a new route fails here until it requires a session or joins PUBLIC_ROUTES / OTHER_ROUTES."""
     from src.api.auth import require_account
+    from src.api.main import app
 
-    seen: set[tuple[str, str]] = set()
-    unguarded: list[tuple[str, str]] = []
-    for route in _all_routes():
-        for method in route.methods:
-            key = (method, route.path)
-            seen.add(key)
-            if key not in PUBLIC_ROUTES and not _depends_on(route.dependant, require_account):
-                unguarded.append(key)
-    assert not unguarded, f"routes with no session check and no PUBLIC_ROUTES entry: {unguarded}"
-    assert seen >= PUBLIC_ROUTES, f"PUBLIC_ROUTES lists routes that no longer exist: {PUBLIC_ROUTES - seen}"
+    unguarded, seen = _census(app, require_account)
+    assert not unguarded, f"routes with no session check and no PUBLIC_ROUTES/OTHER_ROUTES entry: {unguarded}"
+    listed = PUBLIC_ROUTES | OTHER_ROUTES
+    assert seen >= listed, f"listed routes that no longer exist: {listed - seen}"
+
+
+def test_the_census_sees_mounts_websockets_and_plain_routes() -> None:
+    """The census must not pass an open endpoint just because it is not a FastAPI route."""
+    from fastapi import APIRouter, Depends, FastAPI, WebSocket
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    def require() -> None: ...
+
+    async def ws(websocket: WebSocket) -> None: ...
+
+    async def plain(request: Any) -> PlainTextResponse:
+        return PlainTextResponse("open")
+
+    scratch = FastAPI()
+    scratch.mount("/files", FastAPI())
+    scratch.add_api_websocket_route("/ws", ws)
+    scratch.router.routes.append(Route("/plain", plain))
+    scratch.get("/open")(lambda: None)
+    scratch.get("/guarded", dependencies=[Depends(require)])(lambda: None)
+    included = APIRouter()
+    included.get("/inner-open")(lambda: None)
+    scratch.include_router(included)
+
+    unguarded, _ = _census(scratch, require)
+    names = {path for _, path in unguarded}
+    assert {"/files", "/ws", "/plain", "/open", "/inner-open"} <= names
+    assert "/guarded" not in names

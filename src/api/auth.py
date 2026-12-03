@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "sre_session"
 DEVICE_COOKIE = "sre_device"
-DEVICE_COOKIE_MAX_AGE = 365 * 24 * 3600
+DEVICE_COOKIE_MAX_AGE = int(store.DEVICE_MAX_AGE.total_seconds())
 REFRESH_AFTER = timedelta(days=1)
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 

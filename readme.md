@@ -372,7 +372,7 @@ explainer, which the Gatus webhook starts. [docs/architecture.md](docs/architect
 
 ## Capabilities
 
-`/mcp` serves up to 36 tools, the agent up to 34. The registry turns each group on only when its settings exist:
+`/mcp` serves up to 37 tools, the agent up to 35. The registry turns each group on only when its settings exist:
 
 | Group         | Tools | Enabled when                                   | Covers                                                                                                   |
 | ------------- | ----- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -382,6 +382,7 @@ explainer, which the Gatus webhook starts. [docs/architecture.md](docs/architect
 | loki          | 4     | `LOKI_URL`                                     | Log queries, log metrics, label values, change correlation                                               |
 | pbs           | 3     | `PBS_URL`                                      | Datastores, backups, tasks                                                                               |
 | memory        | 4     | `MEMORY_DB_PATH`                               | Past incidents (search and record), previous report, metric baselines                                   |
+| changes       | 1     | any of `UPGRADE_ADVISOR_DB_PATH`, `PROXMOX_URL`, `LOKI_URL` | One timeline of upgrade deploys, Proxmox tasks and container lifecycle events                  |
 | conversations | 2     | `CONVERSATION_HISTORY_DIR` (default set)       | The chat agent's stored conversations. `/mcp` only                                                       |
 
 Every tool reads, except `memory_record_incident`, which writes one incident record. [docs/tool-reference.md](docs/tool-reference.md)
@@ -394,6 +395,7 @@ Typical questions:
 - "Which scrape targets are down?" (`scrape_targets`)
 - "Which images have updates waiting, and what did the advisor decide?" (`upgrade_status`)
 - "What errors appeared before this alert fired?" (`loki_correlate_changes`)
+- "What changed on media since yesterday?" (`what_changed`)
 - "Is the tank pool healthy, and how much space is left?" (`truenas_pool_status`)
 
 Beyond the tools:

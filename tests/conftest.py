@@ -204,6 +204,7 @@ def mock_settings() -> Generator[Any]:
         "src.agent.tools.clock.get_settings",
         "src.agent.tools.conversations.get_settings",
         "src.agent.tools.upgrade_status.get_settings",
+        "src.agent.tools.what_changed.get_settings",
         "src.agent.tools.service_health.get_settings",
         "src.agent.retrieval.embeddings.get_settings",
         "src.api.main.get_settings",

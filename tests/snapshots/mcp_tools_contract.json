@@ -716,6 +716,27 @@
           "type": "integer"
         }
       }
+    },
+    "what_changed": {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "parameters": {
+        "host": {
+          "default": null,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_. -]+$",
+          "required": false,
+          "type": "string|null"
+        },
+        "since": {
+          "default": "24h",
+          "maxLength": 64,
+          "required": false,
+          "type": "string"
+        }
+      }
     }
   }
 }

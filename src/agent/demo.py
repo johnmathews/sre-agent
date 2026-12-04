@@ -71,6 +71,7 @@ DEMO_TOOLS: frozenset[str] = frozenset(
 # Tools the demo never gets, and why.
 DEMO_REFUSED: dict[str, str] = {
     "upgrade_status": "the Upgrade Advisor stays owner-only, and it reads a local database",
+    "what_changed": "it reads the Upgrade Advisor's local database, which stays owner-only",
     "truenas_pool_status": "TrueNAS tools send their key over https only; the fixture server is http until W12b",
     "truenas_list_shares": "TrueNAS tools send their key over https only; the fixture server is http until W12b",
     "truenas_snapshots": "TrueNAS tools send their key over https only; the fixture server is http until W12b",

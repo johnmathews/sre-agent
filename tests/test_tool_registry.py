@@ -51,6 +51,7 @@ EXPECTED_NAMES = [
     "pbs_datastore_status",
     "pbs_list_backups",
     "pbs_list_tasks",
+    "what_changed",
     "runbook_search",
     "memory_search_incidents",
     "memory_record_incident",

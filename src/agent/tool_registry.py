@@ -50,6 +50,7 @@ from src.agent.tools.truenas import (
     truenas_system_status,
 )
 from src.agent.tools.upgrade_status import upgrade_status
+from src.agent.tools.what_changed import what_changed
 from src.config import Settings
 from src.memory.tools import (
     memory_check_baseline,
@@ -136,6 +137,11 @@ def _conversations(s: Settings) -> bool:
     return bool(s.conversation_history_dir)
 
 
+def _changes(s: Settings) -> bool:
+    """what_changed needs at least one of its three sources."""
+    return bool(s.upgrade_advisor_db_path or s.proxmox_url or s.loki_url)
+
+
 # Why each conditional group is off, logged once per enabled_specs() call.
 _DISABLED_REASON: dict[str, str] = {
     "proxmox": "PROXMOX_URL not set",
@@ -144,6 +150,7 @@ _DISABLED_REASON: dict[str, str] = {
     "pbs": "PBS_URL not set",
     "memory": "MEMORY_DB_PATH not set",
     "conversations": "CONVERSATION_HISTORY_DIR not set",
+    "changes": "none of UPGRADE_ADVISOR_DB_PATH, PROXMOX_URL, LOKI_URL set",
 }
 
 
@@ -198,6 +205,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _spec(pbs_datastore_status, _pbs, "Checking PBS datastore", "pbs"),
     _spec(pbs_list_backups, _pbs, "Listing PBS backups", "pbs"),
     _spec(pbs_list_tasks, _pbs, "Listing PBS tasks", "pbs"),
+    _spec(what_changed, _changes, "Listing what changed", "changes"),
     _spec(runbook_search, _always, "Searching runbooks", "core", open_world=False),
     _spec(memory_search_incidents, _memory, "Searching incident history", "memory", open_world=False),
     _spec(memory_record_incident, _memory, "Recording incident", "memory", read_only=False, open_world=False),

@@ -4,13 +4,13 @@ One section per tool the SRE assistant serves. Each tool is listed once in `TOOL
 `src/agent/tool_registry.py`, and that registry builds all three tool surfaces: `/mcp`, the SDK agent's in-process
 `sre` server and the LangGraph agent's tools.
 
-The MCP server at `/mcp` exposes up to 36 tools. Each tool group registers only when its configuration is set, so a
+The MCP server at `/mcp` exposes up to 37 tools. Each tool group registers only when its configuration is set, so a
 deployment usually shows fewer. The chat agent gets the same tools minus the two conversation history tools, so up to
-34. The counts come from the registry:
+35. The counts come from the registry:
 
 ```bash
 uv run python -c "from src.agent.tool_registry import TOOL_SPECS as t; print(len(t), 'tools;', sum('agent' in s.surfaces for s in t), 'on the agent')"
-# 36 tools; 34 on the agent
+# 37 tools; 35 on the agent
 ```
 
 `tests/test_docs_tool_reference.py` fails when a tool in the registry has no `### <name>` section here, when a section
@@ -42,6 +42,7 @@ connection and logs one INFO line at startup naming its tools and the missing se
 | HDD Power Status | `hdd_power_status`                                                                                         | `TRUENAS_URL` and `PROMETHEUS_URL` | No                 |
 | PBS              | `pbs_datastore_status`, `pbs_list_backups`, `pbs_list_tasks`                                               | `PBS_URL`                   | No                        |
 | Memory           | `memory_search_incidents`, `memory_record_incident`, `memory_get_previous_report`, `memory_check_baseline` | `MEMORY_DB_PATH`            | No (off in production)    |
+| Change Timeline  | `what_changed`                                                                                             | Any of `UPGRADE_ADVISOR_DB_PATH`, `PROXMOX_URL`, `LOKI_URL`; each adds its source | No |
 | Conversation History | `sre_agent_list_conversations`, `sre_agent_get_conversation`                                           | `CONVERSATION_HISTORY_DIR`  | No (`/mcp` only)          |
 
 `/health` follows the same rule: it checks only the configured services.
@@ -537,6 +538,37 @@ List recent PBS tasks (backup jobs, GC, verification).
 - **Input:** `limit` (int, default 20, 1–50), `errors_only` (bool, default false)
 - **Example questions:** "Did last night's backup succeed?", "Any failed backup tasks?"
 - **Returns:** Task type, status, user, start/end time (UTC, `YYYY-MM-DD HH:MM:SSZ`), worker ID
+
+## Change Timeline (enabled when `UPGRADE_ADVISOR_DB_PATH`, `PROXMOX_URL` or `LOKI_URL` is set)
+
+### what_changed
+
+List what changed over a window ending now, as one timeline merged from three sources. Read-only, and refused in the
+public demo (it reads the advisor's local database). Like `upgrade_status`, its module imports only the advisor's
+`store`, never the deploy code.
+
+- **Input:** `since` (default `24h`; a duration, RFC3339 or epoch seconds, at most 7 days back, never in the future),
+  `host` (optional; letters, digits, space and `_ . -`, at most 64)
+- **Example questions:** "What changed since yesterday?", "Did anything change on media this week?", "What happened
+  before this alert?"
+- **Sources, fetched concurrently:**
+  - **Upgrade deploys:** the advisor's store at `UPGRADE_ADVISOR_DB_PATH`, read-only: each deploy started in the
+    window, with its container, running and candidate versions, outcome and detail. A deploy records no host, so
+    `host` never filters it.
+  - **Proxmox tasks:** `GET /nodes/{node}/tasks` with `since`, `source=all` (running tasks too) and `limit=500`, plus
+    the node's qemu and lxc lists to name each task's guest. With `host`, a guest's task is kept when its name matches
+    (compared with `host_key`), and a task with no guest is kept when `host` names the node.
+  - **Container events:** the newest 500 lines of the `docker-events` stream in Loki over the window, filtered on
+    `hostname` with `host`, parsed as `loki_correlate_changes` parses them (`start`, `stop`, `restart`, `die`,
+    `kill`, `oom`, `health_status: unhealthy`).
+- **Returns:** A header with the UTC window, the host and one line per source (its count, `not configured`, or
+  `unavailable: <reason>`, and a note when a read cap was reached). Then the timeline, oldest first, each line
+  `[time] [deploy|proxmox|container] <what>`, at most the newest 150 changes.
+- **Errors:**
+  - A bad `since`, one in the future or one more than 7 days back is an error naming the accepted forms or the limit.
+  - A source that fails prints `unavailable: <reason>` and the others still show. When the guest lists fail, task
+    lines lose their guest names; with `host` the Proxmox source is unavailable instead, since no task can be matched.
+  - When every configured source fails, or none is configured, the tool raises an error naming each reason.
 
 ## Agent Memory (enabled when `MEMORY_DB_PATH` is set)
 

@@ -94,6 +94,7 @@ They can contain text written by third parties or by attackers.
 - `loki_metric_query` — count, rate, or aggregate logs (e.g. log volume by host, error rate by service). Uses LogQL metric queries like count_over_time, rate, sum by, topk. **IMPORTANT**: these are Loki queries, NOT PromQL — never send them to prometheus_instant_query.
 - `loki_list_label_values` — discover available hostnames, services, containers, log levels
 - `loki_correlate_changes` — find significant events around a reference time (change correlation)
+- `what_changed` — one timeline of upgrade deploys, Proxmox tasks and container lifecycle events since a time (at most 7 days), optionally for one host
 
 **For operational knowledge** (how things work, how to fix them, architecture):
 - `runbook_search` — search runbooks for procedures, troubleshooting steps, architecture docs
@@ -280,6 +281,9 @@ Logs are collected by Alloy from Docker containers and some systemd journal unit
 - `sum(rate({hostname="media"}[5m]))` — current log rate for a host
 - `sum by (detected_level) (count_over_time({hostname="infra"}[24h]))` — log breakdown by level
 - The `[duration]` inside the query is the lookback window; no step needed for instant results
+
+**`what_changed` or `loki_correlate_changes`:** for "what changed since yesterday / this week / on media?", use
+`what_changed`. For error and warning lines around one moment, use `loki_correlate_changes`.
 
 **When to use `loki_correlate_changes`:**
 - "What changed before this alert?" — pass the alert's firing time as reference_time

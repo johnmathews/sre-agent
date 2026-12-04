@@ -22,7 +22,7 @@ LLM in between, so a call costs nothing and usually answers in well under a seco
 - **Server name:** `sre-assistant`. The `initialize` reply carries server instructions: what the tools cover, that
   `memory_record_incident` is the only tool that writes, to call `get_current_time` before building a time range, and
   the accepted time forms.
-- **Tools:** up to 36, read-only except `memory_record_incident`. Which ones a client sees depends on the server's
+- **Tools:** up to 37, read-only except `memory_record_incident`. Which ones a client sees depends on the server's
   settings (§6). The deploy capability is never a tool.
 - **Stateless:** the server keeps no MCP session between requests, so nothing needs resuming after a restart.
 - **Authentication:** Cloudflare Access at the edge (a service token per client), plus an in-app check of the Access
@@ -243,6 +243,7 @@ server registers the enabled ones, and logs each disabled group once, for exampl
 | loki (4) | `LOKI_URL` set | `loki_query_logs`, `loki_metric_query`, `loki_list_label_values`, `loki_correlate_changes` |
 | pbs (3) | `PBS_URL` set | `pbs_datastore_status`, `pbs_list_backups`, `pbs_list_tasks` |
 | memory (4) | `MEMORY_DB_PATH` set (empty by default) | `memory_search_incidents`, `memory_record_incident` (writes one incident record), `memory_get_previous_report`, `memory_check_baseline` |
+| changes (1) | any of `UPGRADE_ADVISOR_DB_PATH`, `PROXMOX_URL`, `LOKI_URL` set | `what_changed` |
 | conversations (2) | `CONVERSATION_HISTORY_DIR` set (default `/app/conversations`) | `sre_agent_list_conversations`, `sre_agent_get_conversation`. On `/mcp` only, the chat agent doesn't get them |
 
 To print the list from the code:
@@ -265,6 +266,7 @@ These tools are listed, but what they return depends on a setting or on data out
 | `upgrade_status` | `UPGRADE_ADVISOR_DB_PATH` | Prints `Upgrade Advisor not configured (UPGRADE_ADVISOR_DB_PATH is empty): no verdicts or deploy history`, and still shows the exporter's outdated images from Prometheus. |
 | `service_health` | `LOKI_URL` | The Loki source reads `unavailable: LOKI_URL not set`. The other four sources still decide the verdict. |
 | `runbook_search` | the Chroma store, which sre-agent rebuilds when its runbooks change | An error result: `Runbook search failed: ...` says the index is not built yet, is empty, or can't be read (for example a permission error on its directory). |
+| `what_changed` | `UPGRADE_ADVISOR_DB_PATH`, `PROXMOX_URL`, `LOKI_URL` | Each source not set prints `not configured` and the others still show. |
 | `container_status`, `service_health`, `upgrade_status` | the container-status exporter's metrics in Prometheus | The line for that source reads `unavailable: <reason>` and the rest still prints. |
 | `pbs_list_backups` without `datastore` | `PBS_DEFAULT_DATASTORE` | `No datastore specified and PBS_DEFAULT_DATASTORE is not configured. ...` |
 | `truenas_*`, and the TrueNAS part of `hdd_power_status` | an `https://` `TRUENAS_URL` | `TrueNAS URL must be https; refusing to send the API key over plain http`. |
@@ -295,7 +297,7 @@ call against the schema before the tool runs. Results are plain text, with no ou
 | An upstream error | e.g. `Prometheus API error: HTTP 400 - ...` | `error` |
 | A bug in the server | an error result | `internal` (logged at ERROR with a traceback) |
 
-`container_status`, `service_health` and `upgrade_status` read several sources. When one source fails, the call still
+`container_status`, `service_health`, `upgrade_status` and `what_changed` read several sources. When one source fails, the call still
 succeeds, and that source's line reads `unavailable: <reason>`.
 
 **HTTP-level answers**, before any tool runs:

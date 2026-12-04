@@ -115,8 +115,8 @@ Search for available Prometheus metric names matching a substring.
 
 List Prometheus scrape targets and their health (`GET /api/v1/targets?state=active`).
 
-- **Input:** `job` (optional; letters, digits and `_ : . -`, at most 100; sent as `scrapePool` and applied again to
-  `labels.job`), `only_down` (default `false`; list only targets whose health is `down`)
+- **Input:** `job` (optional; letters, digits and `_ : . -`, at most 100; matched against each target's `job` label,
+  not its scrape pool, which relabelling can name differently), `only_down` (default `false`; list only targets whose health is `down`)
 - **Example questions:** "Which scrape targets are down?", "Is the fastapi job being scraped?"
 - **Returns:** A summary line (`N targets, M down across K jobs`), then one line per target with down targets first, then
   unknown, then up: job, instance, hostname, health, last scrape in UTC with its age, scrape duration and `lastError` cut
@@ -311,9 +311,12 @@ verdict.
   the reasons that decided them; `UP` names the sources that matched; `UP` and `UNKNOWN` also name any unavailable
   source. Then one line per source: `ok: …`, `no match` or `unavailable: <reason>`.
 - **Errors:** An HTTP or response failure in one source makes that source `unavailable` and the verdict still renders.
-  The containers source is `unavailable` only when `container_state` fails. Any other failed container query is
-  noted in its line (`ok: …; container_image_info unavailable: HTTP 500 - …`) and the containers still decide, so a
-  container that is not running still gives `DOWN`. Any other exception propagates.
+  The containers source is `unavailable` when `container_state` fails, or when the container exporter is stale (as
+  `container_status` flags it: `up` is 0 or missing, or its last collection is over 5 minutes old). Stale states may
+  be old, so they decide nothing: the line reads `unavailable: exporter STALE (<reasons>); last known: <containers>`,
+  and the verdict line names Containers as unavailable, so stale data alone never reads `UP`. Any other failed
+  container query is noted in its line (`ok: …; container_image_info unavailable: HTTP 500 - …`) and the containers
+  still decide, so a container that is not running still gives `DOWN`. Any other exception propagates.
 
 ## Loki (enabled when `LOKI_URL` is set)
 

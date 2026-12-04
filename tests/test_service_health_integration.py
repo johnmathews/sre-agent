@@ -228,9 +228,10 @@ class TestServiceHealth:
 
         assert lines[0] == (
             "UNKNOWN: jellyfin over 1h: no source matched; "
-            "unavailable: Gatus, Blackbox probes, Grafana alerts, Loki errors"
+            "unavailable: Gatus, Containers, Blackbox probes, Grafana alerts, Loki errors"
         )
         assert lines[1] == "Gatus: unavailable: HTTP 503 - down"
+        assert lines[2].startswith("Containers: unavailable: exporter STALE (no up series")  # no exporter data at all
         assert lines[3] == "Blackbox probes: unavailable: HTTP 503 - down"
         assert lines[4].startswith("Grafana alerts: unavailable: Grafana API error: HTTP 500")
         assert lines[5].startswith("Loki errors: unavailable: cannot connect")

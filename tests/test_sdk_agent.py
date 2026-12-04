@@ -1,5 +1,6 @@
 """Tests for the Claude Agent SDK agent path."""
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -295,13 +296,23 @@ async def _error_result_query(**kwargs: object):  # type: ignore[no-untyped-def]
     )
 
 
-def _sdk_patches(query_fn: Any, options: MagicMock) -> Any:
+async def _cancelled_query(**kwargs: object):  # type: ignore[no-untyped-def]
+    raise asyncio.CancelledError
+    yield  # pragma: no cover — makes this an async generator
+
+
+async def _slow_query(**kwargs: object):  # type: ignore[no-untyped-def]
+    await asyncio.sleep(10)
+    yield  # pragma: no cover — the /ask timeout cancels the sleep
+
+
+def _sdk_patches(query_fn: Any, options: MagicMock, token: AsyncMock | None = None) -> Any:
     """Patch everything around ``query`` except the metrics, so the real counters move."""
     from contextlib import ExitStack
 
     stack = ExitStack()
     stack.enter_context(patch("src.agent.sdk_agent.query", side_effect=query_fn))
-    stack.enter_context(patch("src.agent.oauth_refresh.ensure_valid_token", new_callable=AsyncMock))
+    stack.enter_context(patch("src.agent.oauth_refresh.ensure_valid_token", token or AsyncMock()))
     stack.enter_context(patch("src.agent.sdk_agent._build_system_prompt", return_value="test prompt"))
     stack.enter_context(patch("src.agent.sdk_agent.ClaudeAgentOptions", return_value=options))
     stack.enter_context(patch("src.agent.sdk_agent._post_response_actions", return_value=""))
@@ -355,3 +366,51 @@ class TestSdkLlmCallStatus:
 
         assert _llm_calls("error") - errors == 1.0
         assert _llm_calls("success") - successes == 0.0
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("path", ["stream", "invoke"])
+    async def test_cancelled_query_counts_llm_error(self, mock_settings: Any, path: str) -> None:
+        """A cancelled query records one LLM error and stays cancelled (#52)."""
+        options = _options()
+        errors, successes = _llm_calls("error"), _llm_calls("success")
+
+        with _sdk_patches(_cancelled_query, options), pytest.raises(asyncio.CancelledError):
+            if path == "stream":
+                _ = [ev async for ev in stream_sdk_agent(options, "hi")]
+            else:
+                await invoke_sdk_agent(options, "hi")
+
+        assert _llm_calls("error") - errors == 1.0
+        assert _llm_calls("success") - successes == 0.0
+
+    @pytest.mark.integration
+    async def test_ask_timeout_counts_llm_error(self, mock_settings: Any) -> None:
+        """/ask wraps the call in asyncio.wait_for; its timeout cancels the query mid-flight (#52)."""
+        options = _options()
+        errors = _llm_calls("error")
+
+        with _sdk_patches(_slow_query, options), pytest.raises(TimeoutError):
+            await asyncio.wait_for(invoke_sdk_agent(options, "hi"), timeout=0.05)
+
+        assert _llm_calls("error") - errors == 1.0
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("path", ["stream", "invoke"])
+    @pytest.mark.parametrize(
+        "failure", [RuntimeError("refresh crashed"), asyncio.CancelledError()], ids=["raises", "cancelled"]
+    )
+    async def test_token_step_failure_counts_llm_error(
+        self, mock_settings: Any, path: str, failure: BaseException
+    ) -> None:
+        """The token check runs before the query; when it fails or is cancelled, that is the request's LLM error."""
+        options = _options()
+        errors = _llm_calls("error")
+        token = AsyncMock(side_effect=failure)
+
+        with _sdk_patches(_error_result_query, options, token), pytest.raises(type(failure)):
+            if path == "stream":
+                _ = [ev async for ev in stream_sdk_agent(options, "hi")]
+            else:
+                await invoke_sdk_agent(options, "hi")
+
+        assert _llm_calls("error") - errors == 1.0

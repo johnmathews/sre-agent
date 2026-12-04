@@ -284,13 +284,19 @@ def test_enforce_mode_accepts_service_token(mock_settings: Any) -> None:
 @respx.mock
 @pytest.mark.parametrize(
     ("aud", "team", "named"),
-    [("", TEAM, "MCP_CF_ACCESS_AUD"), (AUD, "", "CF_ACCESS_TEAM_DOMAIN")],
-    ids=["no-aud", "no-team-domain"],
+    [
+        ("", TEAM, "MCP_CF_ACCESS_AUD"),
+        (AUD, "", "CF_ACCESS_TEAM_DOMAIN"),
+        (AUD, "https://team.cloudflareaccess.com/", "CF_ACCESS_TEAM_DOMAIN is not a bare"),
+    ],
+    ids=["no-aud", "no-team-domain", "malformed-team-domain"],
 )
 def test_enforce_misconfigured_returns_503(
     mock_settings: Any, caplog: pytest.LogCaptureFixture, aud: str, team: str, named: str
 ) -> None:
-    """Enforce mode without an AUD or team domain: an ERROR at startup, 503 on /mcp, the rest of the app up."""
+    """Enforce mode without an AUD or a usable team domain: an ERROR at startup, 503 on /mcp, the rest of the app up.
+
+    A malformed team domain is caught at startup too, not per request with a 403 (#52)."""
     _configure(mock_settings, "enforce", aud=aud, team=team)
     certs = _certs()
     before = _requests("unknown", "unconfigured")

@@ -97,12 +97,20 @@ def _config_error(reason: str, context: _Context) -> AccessDenied:
     return AccessDenied(reason)
 
 
+def team_domain_problem(team: str) -> str | None:
+    """Why ``team`` cannot be used as CF_ACCESS_TEAM_DOMAIN, or None when it is a bare *.cloudflareaccess.com host."""
+    if not team:
+        return "CF_ACCESS_TEAM_DOMAIN is empty"
+    if len(team) > 253 or not _TEAM_DOMAIN_RE.fullmatch(team):
+        return "CF_ACCESS_TEAM_DOMAIN is not a bare *.cloudflareaccess.com hostname"
+    return None
+
+
 def _team_domain(context: _Context) -> str:
     team = get_settings().cf_access_team_domain
-    if not team:
-        raise _config_error("CF_ACCESS_TEAM_DOMAIN is empty", context)
-    if len(team) > 253 or not _TEAM_DOMAIN_RE.fullmatch(team):
-        raise _config_error("CF_ACCESS_TEAM_DOMAIN is not a bare *.cloudflareaccess.com hostname", context)
+    problem = team_domain_problem(team)
+    if problem:
+        raise _config_error(problem, context)
     return team
 
 

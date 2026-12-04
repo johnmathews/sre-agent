@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from src.agent.tools import grafana_alerts, loki, prometheus
 from src.agent.tools._common import ERROR_LEVELS, parse_duration, promql_string, regex_literal
 from src.agent.tools.containers import SOURCE_LABELS as CONTAINER_SOURCE_LABELS
-from src.agent.tools.containers import ContainerReport, Sample, collect_containers
+from src.agent.tools.containers import ContainerRecord, ContainerReport, Sample, collect_containers
 from src.agent.tools.grafana_alerts import GrafanaAlert, GrafanaAlertGroup
 from src.config import get_settings
 
@@ -194,13 +194,19 @@ def gatus_source(now: list[Sample], ratio: list[Sample], name: str, window: str)
 def container_source(report: ContainerReport, window: str) -> SourceResult:
     """Matched containers; not running is DOWN, unhealthy or restarted in the window is DEGRADED.
 
-    The source is unavailable only when ``container_state`` failed. Other failed queries are noted
-    in the line and the containers still decide; a fact whose query failed is simply unknown.
+    The source is unavailable when ``container_state`` failed, or when the exporter is stale: its states may be old,
+    so they decide nothing, and the line names what they last showed. Other failed queries are noted in the line and
+    the containers still decide; a fact whose query failed is simply unknown.
     """
     if not report.state_available:
         reasons = "; ".join(f"{CONTAINER_SOURCE_LABELS[key]}: {why}" for key, why in report.unavailable.items())
         return SourceResult("unavailable", reasons)
     notes = [f"{CONTAINER_SOURCE_LABELS[key]} unavailable: {why}" for key, why in report.unavailable.items()]
+    if report.exporter.stale:
+        stale = f"exporter STALE ({'; '.join(report.exporter.reasons)})"
+        seen = [_container_facts(record, window) for record in report.containers]
+        last_known = [f"last known: {', '.join(seen)}"] if seen else []
+        return SourceResult("unavailable", "; ".join([stale, *last_known, *notes]))
     if not report.containers:
         return SourceResult("no match", "; ".join(notes))
 
@@ -208,12 +214,7 @@ def container_source(report: ContainerReport, window: str) -> SourceResult:
     parts: list[str] = []
     for record in report.containers:
         where = f"{record.host}/{record.name}"
-        facts = [record.state]
-        if record.health:
-            facts.append(record.health)
-        if record.restarts_in_window is not None:
-            facts.append(f"{_plural(record.restarts_in_window, 'restart')} in {window}")
-        parts.append(f"{where} {', '.join(facts)}")
+        parts.append(_container_facts(record, window))
         if record.state != "running":
             result.down.append(f"container {where} is {record.state}")
         if record.health == "unhealthy":
@@ -222,10 +223,18 @@ def container_source(report: ContainerReport, window: str) -> SourceResult:
             result.degraded.append(
                 f"container {where} restarted {_plural(record.restarts_in_window, 'time')} in {window}"
             )
-    if report.exporter.stale:
-        parts.append(f"exporter STALE ({'; '.join(report.exporter.reasons)})")
     result.detail = "; ".join(parts + notes)
     return result
+
+
+def _container_facts(record: ContainerRecord, window: str) -> str:
+    """``host/name state[, health][, N restarts in <window>]`` for the Containers line."""
+    facts = [record.state]
+    if record.health:
+        facts.append(record.health)
+    if record.restarts_in_window is not None:
+        facts.append(f"{_plural(record.restarts_in_window, 'restart')} in {window}")
+    return f"{record.host}/{record.name} {', '.join(facts)}"
 
 
 # --- Blackbox probes ---
@@ -419,7 +428,8 @@ TOOL_DESCRIPTION = (
     "running), DEGRADED (container unhealthy or restarted in the window, Gatus success below 100% over the window, "
     "a probe failing now, an active alert not labelled severity info or none, or Loki error lines), UP (something "
     "matched and none of those), UNKNOWN (nothing matched). Then one line per source: 'ok: ...', 'no match' or "
-    "'unavailable: reason'. window (5m to 7d, default 1h) sets the restart, Gatus ratio and Loki error range. "
+    "'unavailable: reason'; a stale container exporter makes Containers unavailable, since its states may be old. "
+    "window (5m to 7d, default 1h) sets the restart, Gatus ratio and Loki error range. "
     "Drill down with container_status, grafana_get_alerts or loki_query_logs."
 )
 

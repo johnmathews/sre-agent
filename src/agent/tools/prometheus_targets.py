@@ -111,9 +111,9 @@ async def scrape_targets(job: str | None = None, only_down: bool = False) -> str
             f"Invalid job {job!r}: use letters, digits and _ : . - only, at most {MAX_JOB_LENGTH} characters"
         )
 
+    # No scrapePool parameter: relabelling can give targets a job label other than their pool's name, and job is the
+    # label every query and alert uses, so the filter below is the only one.
     params = {"state": "active"}
-    if job:
-        params["scrapePool"] = job
     logger.info("Prometheus scrape targets: job=%s only_down=%s", job, only_down)
     try:
         payload = await _get_prometheus_raw("/api/v1/targets", params=params)

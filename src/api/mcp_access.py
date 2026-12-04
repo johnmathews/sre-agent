@@ -11,8 +11,9 @@ failure does:
   ``WARN_INTERVAL_SECONDS``.
 - ``enforce``: the same check, but a request without a valid JWT gets 403.
 
-The mode is read once, when the lifespan builds the MCP app (``mcp_access_config``). ``enforce`` with no AUD or team
-domain logs an ERROR there and answers 503 on ``/mcp``; ``log`` with either missing warns there and checks nothing.
+The mode is read once, when the lifespan builds the MCP app (``mcp_access_config``). ``enforce`` with no AUD, or a team
+domain that is empty or malformed, logs an ERROR there and answers 503 on ``/mcp``; ``log`` with either unusable warns
+there and checks nothing.
 
 The client label goes into ``scope["state"]["mcp_client"]``, and for a verified caller ``identity_ref`` into
 ``scope["state"]["mcp_identity_ref"]``; ``ToolCallObserver`` (``src/api/mcp_server.py``) reads both through
@@ -30,7 +31,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from src.api.mcp_identity import client_label, identity_ref, mcp_audiences
 from src.config import get_settings, parse_client_names
 from src.observability.metrics import MCP_HTTP_REQUESTS_TOTAL
-from src.upgrades.access import AccessDenied, verify_access_identity
+from src.upgrades.access import AccessDenied, team_domain_problem, verify_access_identity
 from src.upgrades.textutil import clean_text
 
 logger = logging.getLogger(__name__)
@@ -64,15 +65,17 @@ class McpAccessConfig:
     mode: Mode
     audiences: tuple[str, ...]
     team_domain_configured: bool
+    team_domain_problem: str | None = None
 
     @property
     def configured(self) -> bool:
-        """Both an AUD and a team domain are set, so a JWT can be verified."""
-        return bool(self.audiences) and self.team_domain_configured
+        """An AUD is set and the team domain is a usable hostname, so a JWT can be verified."""
+        return bool(self.audiences) and self.team_domain_problem is None
 
-    def missing_settings(self) -> list[str]:
-        missing = [] if self.audiences else ["MCP_CF_ACCESS_AUD"]
-        return missing if self.team_domain_configured else [*missing, "CF_ACCESS_TEAM_DOMAIN"]
+    def problems(self) -> list[str]:
+        """Why a JWT cannot be verified: each setting that is empty or malformed."""
+        found = [] if self.audiences else ["MCP_CF_ACCESS_AUD is empty"]
+        return found if self.team_domain_problem is None else [*found, self.team_domain_problem]
 
 
 def _yes_no(value: bool) -> str:
@@ -87,6 +90,8 @@ def mcp_access_config() -> McpAccessConfig:
         mode=settings.mcp_access_mode,
         audiences=tuple(mcp_audiences()),
         team_domain_configured=bool(settings.cf_access_team_domain),
+        # Checked here as well as per request, so a malformed domain is a 503 "misconfigured", not a 403 per call.
+        team_domain_problem=team_domain_problem(settings.cf_access_team_domain),
     )
     logger.info(
         "MCP access check: mode=%s aud_configured=%s team_domain_configured=%s client_names=%d",
@@ -96,14 +101,12 @@ def mcp_access_config() -> McpAccessConfig:
         len(parse_client_names(settings.mcp_client_names)),
     )
     if config.mode != "off" and not config.configured:
-        missing = " and ".join(config.missing_settings())
+        problems = " and ".join(config.problems())
         if config.mode == "enforce":
-            logger.error(
-                "MCP access check misconfigured: MCP_ACCESS_MODE=enforce but %s is empty; /mcp answers 503", missing
-            )
+            logger.error("MCP access check misconfigured: MCP_ACCESS_MODE=enforce but %s; /mcp answers 503", problems)
         else:
             logger.warning(
-                "MCP access check inactive: MCP_ACCESS_MODE=log but %s is empty; /mcp callers are not verified", missing
+                "MCP access check inactive: MCP_ACCESS_MODE=log but %s; /mcp callers are not verified", problems
             )
     return config
 

@@ -1,17 +1,22 @@
-"""LangChain tools for querying the TrueNAS SCALE REST API."""
+"""LangChain tools for TrueNAS SCALE, over its JSON-RPC 2.0 API (``truenas_rpc``).
+
+TrueNAS removes its REST API in 27; these tools call the JSON-RPC methods that REST mapped onto, so each answer keeps
+the shape it had over REST. Method per tool: ``pool.query`` and ``pool.dataset.query``; ``sharing.nfs.query``,
+``sharing.smb.query`` and ``smb.status``; ``pool.snapshottask.query``, ``replication.query`` and
+``pool.snapshot.query`` (``zfs.snapshot.query`` on 25.04); ``system.info``, ``alert.list``, ``core.get_jobs`` and
+``disk.query``; ``app.query``.
+"""
 
 import asyncio
 import logging
-import ssl
 from datetime import UTC, datetime
 from typing import TypedDict
-from urllib.parse import urlsplit
 
-import httpx
 from langchain_core.tools import ToolException, tool  # pyright: ignore[reportUnknownVariableType]
 from pydantic import BaseModel, Field
 
 from src.agent.tools._common import format_age, format_bytes, format_utc
+from src.agent.tools.truenas_rpc import TruenasClient, TruenasError, TruenasMethodNotFoundError, truenas_session
 from src.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -19,88 +24,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_SECONDS = 15
 MAX_SNAPSHOTS = 50
 MAX_JOBS = 30
+SNAPSHOT_PROPERTIES = ["creation", "used"]
+"""The ZFS properties the snapshot listing shows; asking for these alone keeps the listing small."""
 
 
-# --- SSL helper ---
-
-
-def _truenas_ssl_verify() -> ssl.SSLContext | bool:
-    """Build the SSL verification parameter for httpx.
-
-    Returns False (skip verification) by default.
-    If verify_ssl is True and a CA cert path is provided, returns an SSLContext.
-    If verify_ssl is True with no cert, returns True (system CA bundle).
-    """
-    settings = get_settings()
-    if not settings.truenas_verify_ssl:
-        return False
-    if settings.truenas_ca_cert:
-        ctx = ssl.create_default_context(cafile=settings.truenas_ca_cert)
-        return ctx
-    return True
-
-
-def _truenas_headers() -> dict[str, str]:
-    """Build authorization headers for the TrueNAS SCALE API."""
-    return {
-        "Authorization": f"Bearer {get_settings().truenas_api_key}",
-        "Accept": "application/json",
-    }
-
-
-# --- HTTP helper ---
-
-HTTPS_REQUIRED_MESSAGE = "TrueNAS URL must be https; refusing to send the API key over plain http"
-
-
-def _truenas_api_url(path: str) -> str:
-    """Build the REST v2.0 URL, refusing any base URL that is not https.
-
-    The API key is a bearer token: sent over plain http (or ws://) it can be read on the wire, and
-    TrueNAS revokes a key it sees used insecurely. The check runs before any client is built.
-    """
-    base = get_settings().truenas_url
-    if urlsplit(base).scheme.lower() != "https":
-        raise ToolException(HTTPS_REQUIRED_MESSAGE)
-    return f"{base}/api/v2.0{path}"
-
-
-async def _truenas_get(
-    path: str,
-    params: dict[str, str] | None = None,
-    timeout: int | None = None,
-) -> object:
-    """Make an authenticated GET request to the TrueNAS SCALE API.
-
-    TrueNAS returns plain JSON (arrays, objects or, for ``count=true``, a bare integer),
-    NOT wrapped in ``{"data": ...}``. Raises ``ToolException`` for a non-https URL.
-    """
-    url = _truenas_api_url(path)
-    async with httpx.AsyncClient(
-        timeout=timeout or DEFAULT_TIMEOUT_SECONDS,
-        verify=_truenas_ssl_verify(),
-    ) as client:
-        response = await client.get(url, headers=_truenas_headers(), params=params)
-        _ = response.raise_for_status()
-        data: object = response.json()  # pyright: ignore[reportAny]
-        return data
-
-
-async def _truenas_post(path: str, body: dict[str, object] | None = None) -> object:
-    """Make an authenticated POST request to the TrueNAS SCALE API.
-
-    Some TrueNAS middleware methods (e.g. smb.status) require POST. Raises ``ToolException``
-    for a non-https URL.
-    """
-    url = _truenas_api_url(path)
-    async with httpx.AsyncClient(
-        timeout=DEFAULT_TIMEOUT_SECONDS,
-        verify=_truenas_ssl_verify(),
-    ) as client:
-        response = await client.post(url, headers=_truenas_headers(), json=body or {})
-        _ = response.raise_for_status()
-        data: object = response.json()  # pyright: ignore[reportAny]
-        return data
+def _as_list(value: object) -> list[object]:
+    return value if isinstance(value, list) else []  # pyright: ignore[reportUnknownVariableType]
 
 
 # --- Response TypedDicts ---
@@ -158,7 +87,7 @@ class TruenasSmbShareConnection(TypedDict, total=False):
 
 
 class TruenasSmbSessionEntry(TypedDict, total=False):
-    """A single active SMB session from POST /smb/status."""
+    """A single active SMB session from ``smb.status("SESSIONS")``."""
 
     session_id: str
     uid: int
@@ -174,7 +103,7 @@ class TruenasSmbSessionEntry(TypedDict, total=False):
 
 
 class TruenasSnapshotEntry(TypedDict, total=False):
-    """One entry of GET /zfs/snapshot. ``properties`` maps a ZFS property name to
+    """One entry of ``pool.snapshot.query``. ``properties`` maps a ZFS property name to
     ``{"value": str, "rawvalue": str, ...}``; ``createtxg`` is a string, never sort on it."""
 
     id: str
@@ -363,9 +292,10 @@ def _format_shares(
     nfs_shares: list[TruenasNfsShareEntry],
     smb_shares: list[TruenasSmbShareEntry],
     share_type: str | None,
-    smb_sessions: list[TruenasSmbSessionEntry] | None = None,
+    smb_sessions: list[TruenasSmbSessionEntry] | str | None = None,
 ) -> str:
-    """Format NFS and SMB shares into a readable string."""
+    """Format NFS and SMB shares into a readable string. ``smb_sessions`` is the sessions, the reason they are
+    unavailable, or ``None`` when they were not asked for."""
     lines: list[str] = []
 
     if share_type in (None, "nfs"):
@@ -399,7 +329,9 @@ def _format_shares(
             comment_str = f" — {comment}" if comment else ""
             lines.append(f"  {name} -> {path} ({status}{ro_str}){comment_str}")
 
-    if smb_sessions is not None:
+    if isinstance(smb_sessions, str):
+        lines.append(f"\nActive SMB sessions: unavailable: {smb_sessions}")
+    elif smb_sessions is not None:
         lines.append(f"\nActive SMB sessions ({len(smb_sessions)}):")
         if not smb_sessions:
             lines.append("  (none)")
@@ -528,7 +460,7 @@ def _format_snapshots(
 ) -> str:
     """Format snapshot counts, periodic snapshot tasks with their last run, and replication.
 
-    ``pool_counts`` and ``dataset_counts`` come from ``GET /zfs/snapshot?count=true``; a dataset
+    ``pool_counts`` and ``dataset_counts`` come from ``pool.snapshot.query`` with ``count``; a dataset
     count covers that dataset only, not its children.
     """
     lines: list[str] = ["Snapshot counts (from TrueNAS count queries):"]
@@ -807,34 +739,46 @@ TOOL_DESCRIPTION_APPS = (
 
 # --- Tools ---
 
+NOT_CONFIGURED_MESSAGE = "TrueNAS is not configured (TRUENAS_URL is empty)."
+
+
+def _require_configured() -> None:
+    if not get_settings().truenas_url:
+        raise ToolException(NOT_CONFIGURED_MESSAGE)
+
 
 @tool("truenas_pool_status", args_schema=PoolStatusInput)  # pyright: ignore[reportUnknownParameterType]
 async def truenas_pool_status() -> str:
     """Get ZFS pool health and dataset usage. See TOOL_DESCRIPTION_POOL_STATUS."""
-    settings = get_settings()
-    if not settings.truenas_url:
-        raise ToolException("TrueNAS is not configured (TRUENAS_URL is empty).")
-
+    _require_configured()
     logger.info("Fetching TrueNAS pool status")
 
-    try:
-        pools_raw = await _truenas_get("/pool")
-        pools: list[TruenasPoolEntry] = pools_raw if isinstance(pools_raw, list) else []
-
-        datasets_raw = await _truenas_get("/pool/dataset")
-        datasets: list[TruenasDatasetEntry] = datasets_raw if isinstance(datasets_raw, list) else []
-    except httpx.ConnectError as e:
-        raise ToolException(f"Cannot connect to TrueNAS at {settings.truenas_url}: {e}") from e
-    except httpx.TimeoutException as e:
-        raise ToolException(f"TrueNAS request timed out after {DEFAULT_TIMEOUT_SECONDS}s: {e}") from e
-    except httpx.HTTPStatusError as e:
-        raise ToolException(f"TrueNAS API error: HTTP {e.response.status_code} - {e.response.text[:500]}") from e
-
+    async with truenas_session() as client:
+        pools_raw, datasets_raw = await asyncio.gather(client.call("pool.query"), client.call("pool.dataset.query"))
+    pools: list[TruenasPoolEntry] = _as_list(pools_raw)  # type: ignore[assignment]
+    datasets: list[TruenasDatasetEntry] = _as_list(datasets_raw)  # type: ignore[assignment]
     return _format_pools(pools, datasets)
 
 
 truenas_pool_status.description = TOOL_DESCRIPTION_POOL_STATUS
 truenas_pool_status.handle_tool_error = True
+
+
+async def _smb_sessions(client: TruenasClient) -> list[TruenasSmbSessionEntry] | str:
+    """``smb.status("ALL")``: the sessions, each with its ``share_connections``, or the reason they are unavailable.
+
+    Only the ``ALL`` level attaches ``share_connections``; ``SESSIONS`` returns the bare sessions (middleware
+    ``plugins/smb_/status.py``). ``ALL`` is also what REST's ``POST /smb/status`` with no body asked for.
+    """
+    try:
+        raw = await client.call("smb.status", "ALL")
+    except TruenasError as e:
+        logger.warning("Could not fetch SMB sessions from smb.status: %s", e)
+        return str(e)
+    if not isinstance(raw, list):
+        logger.warning("smb.status returned %s, not a list", type(raw).__name__)
+        return "unexpected TrueNAS response (expected a list)"
+    return raw
 
 
 @tool("truenas_list_shares", args_schema=ListSharesInput)  # pyright: ignore[reportUnknownParameterType]
@@ -843,38 +787,20 @@ async def truenas_list_shares(
     include_sessions: bool = False,
 ) -> str:
     """List NFS and SMB shares. See TOOL_DESCRIPTION_LIST_SHARES."""
-    settings = get_settings()
-    if not settings.truenas_url:
-        raise ToolException("TrueNAS is not configured (TRUENAS_URL is empty).")
-
+    _require_configured()
     logger.info("Listing TrueNAS shares (type=%s, include_sessions=%s)", share_type, include_sessions)
 
     nfs_shares: list[TruenasNfsShareEntry] = []
     smb_shares: list[TruenasSmbShareEntry] = []
-    smb_sessions: list[TruenasSmbSessionEntry] | None = None
+    smb_sessions: list[TruenasSmbSessionEntry] | str | None = None
 
-    try:
+    async with truenas_session() as client:
         if share_type in (None, "nfs"):
-            nfs_raw = await _truenas_get("/sharing/nfs")
-            nfs_shares = nfs_raw if isinstance(nfs_raw, list) else []
-
+            nfs_shares = _as_list(await client.call("sharing.nfs.query"))  # type: ignore[assignment]
         if share_type in (None, "smb"):
-            smb_raw = await _truenas_get("/sharing/smb")
-            smb_shares = smb_raw if isinstance(smb_raw, list) else []
-
+            smb_shares = _as_list(await client.call("sharing.smb.query"))  # type: ignore[assignment]
         if include_sessions and share_type != "nfs":
-            try:
-                sessions_raw = await _truenas_post("/smb/status")
-                smb_sessions = sessions_raw if isinstance(sessions_raw, list) else []
-            except (httpx.HTTPStatusError, httpx.ConnectError):
-                logger.warning("Could not fetch SMB sessions from /smb/status")
-                smb_sessions = []
-    except httpx.ConnectError as e:
-        raise ToolException(f"Cannot connect to TrueNAS at {settings.truenas_url}: {e}") from e
-    except httpx.TimeoutException as e:
-        raise ToolException(f"TrueNAS request timed out after {DEFAULT_TIMEOUT_SECONDS}s: {e}") from e
-    except httpx.HTTPStatusError as e:
-        raise ToolException(f"TrueNAS API error: HTTP {e.response.status_code} - {e.response.text[:500]}") from e
+            smb_sessions = await _smb_sessions(client)
 
     return _format_shares(nfs_shares, smb_shares, share_type, smb_sessions)
 
@@ -886,52 +812,62 @@ truenas_list_shares.handle_tool_error = True
 SNAPSHOT_COUNT_TIMEOUT_SECONDS = 30
 SNAPSHOT_LIST_TIMEOUT_SECONDS = 45
 
-
-def _describe_error(exc: Exception, timeout: int) -> str:
-    """A short reason for a failed TrueNAS request, for an 'unavailable: <reason>' line."""
-    if isinstance(exc, httpx.TimeoutException):
-        return f"TrueNAS request timed out after {timeout}s"
-    if isinstance(exc, httpx.ConnectError):
-        return f"cannot connect to TrueNAS: {exc}"
-    if isinstance(exc, httpx.HTTPStatusError):
-        return f"TrueNAS API error: HTTP {exc.response.status_code} - {exc.response.text[:200]}"
-    if isinstance(exc, httpx.HTTPError):
-        return f"TrueNAS request failed ({type(exc).__name__}: {exc})"
-    if isinstance(exc, ValueError):
-        return "TrueNAS response was not JSON"
-    return str(exc)
+SNAPSHOT_QUERY_METHODS: list[str] = ["pool.snapshot.query", "zfs.snapshot.query"]
+"""The snapshot query, by TrueNAS version: 25.04 has only ``zfs.snapshot.query``, 25.10 renamed it
+``pool.snapshot.query`` and kept both, 26 dropped the old name. The one that answered last goes first."""
 
 
-async def _snapshot_count(params: dict[str, str]) -> SnapshotCount:
-    """``GET /zfs/snapshot?count=true&<field>=<value>``: TrueNAS answers with a bare integer.
+async def _snapshot_query(client: TruenasClient, *params: object, timeout: float) -> object:
+    """Call the snapshot query under whichever name this TrueNAS has, and remember it for the next call."""
+    methods = list(SNAPSHOT_QUERY_METHODS)  # this call's order; concurrent calls may reorder the shared list
+    for method in methods:
+        try:
+            result = await client.call(method, *params, timeout=timeout)
+        except TruenasMethodNotFoundError:
+            if method == methods[-1]:
+                raise
+            continue
+        if SNAPSHOT_QUERY_METHODS[0] != method:
+            SNAPSHOT_QUERY_METHODS.remove(method)
+            SNAPSHOT_QUERY_METHODS.insert(0, method)
+            logger.info("TrueNAS answers the snapshot query as %s", method)
+        return result
+    raise AssertionError("unreachable: SNAPSHOT_QUERY_METHODS is not empty")
+
+
+async def _snapshot_count(client: TruenasClient, field: str, value: str) -> SnapshotCount:
+    """The snapshot query with ``[[field, "=", value]]`` and ``{"count": true}``: TrueNAS answers with an integer.
 
     Returns the count, or the reason it is unavailable (also logged).
     """
     try:
-        raw = await _truenas_get(
-            "/zfs/snapshot", params={"count": "true", **params}, timeout=SNAPSHOT_COUNT_TIMEOUT_SECONDS
+        raw = await _snapshot_query(
+            client, [[field, "=", value]], {"count": True}, timeout=SNAPSHOT_COUNT_TIMEOUT_SECONDS
         )
-    except (httpx.HTTPError, ToolException, ValueError) as e:
-        reason = _describe_error(e, SNAPSHOT_COUNT_TIMEOUT_SECONDS)
-        logger.warning("TrueNAS snapshot count failed (%s): %s", params, reason)
-        return reason
+    except TruenasError as e:
+        logger.warning("TrueNAS snapshot count failed (%s=%s): %s", field, value, e)
+        return str(e)
     if isinstance(raw, int) and not isinstance(raw, bool):
         return raw
-    logger.warning("TrueNAS snapshot count (%s) returned %r, not an integer", params, raw)
+    logger.warning("TrueNAS snapshot count (%s=%s) returned %r, not an integer", field, value, raw)
     return f"unexpected TrueNAS response {str(raw)[:80]!r} (expected an integer)"
 
 
-async def _snapshot_listing(dataset: str) -> list[TruenasSnapshotEntry] | str:
-    """``GET /zfs/snapshot?dataset=<d>`` with no limit (sorted client-side). Slow: about 20 s.
+async def _snapshot_listing(client: TruenasClient, dataset: str) -> list[TruenasSnapshotEntry] | str:
+    """Every snapshot of ``dataset`` with its creation time and size (sorted client-side).
 
     Returns the entries, or the reason the listing is unavailable (also logged).
     """
     try:
-        raw = await _truenas_get("/zfs/snapshot", params={"dataset": dataset}, timeout=SNAPSHOT_LIST_TIMEOUT_SECONDS)
-    except (httpx.HTTPError, ToolException, ValueError) as e:
-        reason = _describe_error(e, SNAPSHOT_LIST_TIMEOUT_SECONDS)
-        logger.warning("TrueNAS snapshot listing for %s failed: %s", dataset, reason)
-        return reason
+        raw = await _snapshot_query(
+            client,
+            [["dataset", "=", dataset]],
+            {"extra": {"properties": SNAPSHOT_PROPERTIES}},
+            timeout=SNAPSHOT_LIST_TIMEOUT_SECONDS,
+        )
+    except TruenasError as e:
+        logger.warning("TrueNAS snapshot listing for %s failed: %s", dataset, e)
+        return str(e)
     if not isinstance(raw, list):
         logger.warning("TrueNAS snapshot listing for %s returned %s, not a list", dataset, type(raw).__name__)
         return "unexpected TrueNAS response (expected a list)"
@@ -946,9 +882,7 @@ async def _no_listing() -> None:
 @tool("truenas_snapshots", args_schema=SnapshotsInput)  # pyright: ignore[reportUnknownParameterType]
 async def truenas_snapshots(dataset: str | None = None, list_snapshots: bool = False, limit: int = 50) -> str:
     """Snapshot counts, snapshot tasks and replication. See TOOL_DESCRIPTION_SNAPSHOTS."""
-    settings = get_settings()
-    if not settings.truenas_url:
-        raise ToolException("TrueNAS is not configured (TRUENAS_URL is empty).")
+    _require_configured()
     if list_snapshots and not dataset:
         raise ToolException(
             "list_snapshots needs dataset (e.g. 'tank/media'). "
@@ -959,35 +893,29 @@ async def truenas_snapshots(dataset: str | None = None, list_snapshots: bool = F
         "Fetching TrueNAS snapshot status (dataset=%s, list_snapshots=%s, limit=%d)", dataset, list_snapshots, limit
     )
 
-    try:
-        tasks_raw = await _truenas_get("/pool/snapshottask")
-        repl_raw = await _truenas_get("/replication")
-        pools_raw = await _truenas_get("/pool")
-    except httpx.ConnectError as e:
-        raise ToolException(f"Cannot connect to TrueNAS at {settings.truenas_url}: {e}") from e
-    except httpx.TimeoutException as e:
-        raise ToolException(f"TrueNAS request timed out after {DEFAULT_TIMEOUT_SECONDS}s: {e}") from e
-    except httpx.HTTPStatusError as e:
-        raise ToolException(f"TrueNAS API error: HTTP {e.response.status_code} - {e.response.text[:500]}") from e
+    async with truenas_session() as client:
+        tasks_raw, repl_raw, pools_raw = await asyncio.gather(
+            client.call("pool.snapshottask.query"), client.call("replication.query"), client.call("pool.query")
+        )
 
-    tasks: list[TruenasSnapshotTaskEntry] = tasks_raw if isinstance(tasks_raw, list) else []
-    replications: list[TruenasReplicationEntry] = repl_raw if isinstance(repl_raw, list) else []
-    pools: list[TruenasPoolEntry] = pools_raw if isinstance(pools_raw, list) else []
+        tasks: list[TruenasSnapshotTaskEntry] = _as_list(tasks_raw)  # type: ignore[assignment]
+        replications: list[TruenasReplicationEntry] = _as_list(repl_raw)  # type: ignore[assignment]
+        pools: list[TruenasPoolEntry] = _as_list(pools_raw)  # type: ignore[assignment]
 
-    pool_names: list[str] = [p["name"] for p in pools if isinstance(p, dict) and p.get("name")]
-    count_datasets: list[str] = [t["dataset"] for t in tasks if isinstance(t, dict) and t.get("dataset")]
-    if dataset:
-        pool_of_dataset = dataset.split("/", 1)[0]
-        if pool_of_dataset not in pool_names:
-            pool_names.append(pool_of_dataset)
-        count_datasets.append(dataset)
-    pool_names = list(dict.fromkeys(pool_names))
-    count_datasets = list(dict.fromkeys(count_datasets))
+        pool_names: list[str] = [p["name"] for p in pools if isinstance(p, dict) and p.get("name")]
+        count_datasets: list[str] = [t["dataset"] for t in tasks if isinstance(t, dict) and t.get("dataset")]
+        if dataset:
+            pool_of_dataset = dataset.split("/", 1)[0]
+            if pool_of_dataset not in pool_names:
+                pool_names.append(pool_of_dataset)
+            count_datasets.append(dataset)
+        pool_names = list(dict.fromkeys(pool_names))
+        count_datasets = list(dict.fromkeys(count_datasets))
 
-    count_jobs = [_snapshot_count({"pool": p}) for p in pool_names]
-    count_jobs += [_snapshot_count({"dataset": d}) for d in count_datasets]
-    listing_job = _snapshot_listing(dataset) if list_snapshots and dataset else _no_listing()
-    counts, listing_raw = await asyncio.gather(asyncio.gather(*count_jobs), listing_job)
+        count_jobs = [_snapshot_count(client, "pool", p) for p in pool_names]
+        count_jobs += [_snapshot_count(client, "dataset", d) for d in count_datasets]
+        listing_job = _snapshot_listing(client, dataset) if list_snapshots and dataset else _no_listing()
+        counts, listing_raw = await asyncio.gather(asyncio.gather(*count_jobs), listing_job)
 
     pool_counts = dict(zip(pool_names, counts[: len(pool_names)], strict=True))
     dataset_counts = dict(zip(count_datasets, counts[len(pool_names) :], strict=True))
@@ -1005,31 +933,20 @@ truenas_snapshots.handle_tool_error = True
 @tool("truenas_system_status", args_schema=SystemStatusInput)  # pyright: ignore[reportUnknownParameterType]
 async def truenas_system_status() -> str:
     """Get TrueNAS system info, alerts, jobs, disks. See TOOL_DESCRIPTION_SYSTEM_STATUS."""
-    settings = get_settings()
-    if not settings.truenas_url:
-        raise ToolException("TrueNAS is not configured (TRUENAS_URL is empty).")
-
+    _require_configured()
     logger.info("Fetching TrueNAS system status")
 
-    try:
-        info_raw = await _truenas_get("/system/info")
-        info: TruenasSystemInfo = info_raw if isinstance(info_raw, dict) else {}  # type: ignore[assignment]
-
-        alerts_raw = await _truenas_get("/alert/list")
-        alerts: list[TruenasAlertEntry] = alerts_raw if isinstance(alerts_raw, list) else []
-
-        jobs_raw = await _truenas_get("/core/get_jobs")
-        jobs: list[TruenasJobEntry] = jobs_raw if isinstance(jobs_raw, list) else []
-
-        disks_raw = await _truenas_get("/disk")
-        disks: list[TruenasDiskEntry] = disks_raw if isinstance(disks_raw, list) else []
-    except httpx.ConnectError as e:
-        raise ToolException(f"Cannot connect to TrueNAS at {settings.truenas_url}: {e}") from e
-    except httpx.TimeoutException as e:
-        raise ToolException(f"TrueNAS request timed out after {DEFAULT_TIMEOUT_SECONDS}s: {e}") from e
-    except httpx.HTTPStatusError as e:
-        raise ToolException(f"TrueNAS API error: HTTP {e.response.status_code} - {e.response.text[:500]}") from e
-
+    async with truenas_session() as client:
+        info_raw, alerts_raw, jobs_raw, disks_raw = await asyncio.gather(
+            client.call("system.info"),
+            client.call("alert.list"),
+            client.call("core.get_jobs", [["state", "=", "RUNNING"]]),
+            client.call("disk.query"),
+        )
+    info: TruenasSystemInfo = info_raw if isinstance(info_raw, dict) else {}  # type: ignore[assignment]
+    alerts: list[TruenasAlertEntry] = _as_list(alerts_raw)  # type: ignore[assignment]
+    jobs: list[TruenasJobEntry] = _as_list(jobs_raw)  # type: ignore[assignment]
+    disks: list[TruenasDiskEntry] = _as_list(disks_raw)  # type: ignore[assignment]
     return _format_system_status(info, alerts, jobs, disks)
 
 
@@ -1040,22 +957,11 @@ truenas_system_status.handle_tool_error = True
 @tool("truenas_apps", args_schema=AppsInput)  # pyright: ignore[reportUnknownParameterType]
 async def truenas_apps() -> str:
     """List TrueNAS SCALE apps. See TOOL_DESCRIPTION_APPS."""
-    settings = get_settings()
-    if not settings.truenas_url:
-        raise ToolException("TrueNAS is not configured (TRUENAS_URL is empty).")
-
+    _require_configured()
     logger.info("Listing TrueNAS apps")
 
-    try:
-        apps_raw = await _truenas_get("/app")
-        apps: list[TruenasAppEntry] = apps_raw if isinstance(apps_raw, list) else []
-    except httpx.ConnectError as e:
-        raise ToolException(f"Cannot connect to TrueNAS at {settings.truenas_url}: {e}") from e
-    except httpx.TimeoutException as e:
-        raise ToolException(f"TrueNAS request timed out after {DEFAULT_TIMEOUT_SECONDS}s: {e}") from e
-    except httpx.HTTPStatusError as e:
-        raise ToolException(f"TrueNAS API error: HTTP {e.response.status_code} - {e.response.text[:500]}") from e
-
+    async with truenas_session() as client:
+        apps: list[TruenasAppEntry] = _as_list(await client.call("app.query"))  # type: ignore[assignment]
     return _format_apps(apps)
 
 

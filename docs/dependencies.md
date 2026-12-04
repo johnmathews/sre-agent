@@ -12,7 +12,8 @@
 | `langchain-chroma`  | Chroma vector store integration for RAG retrieval                                           |
 | `fastapi`           | HTTP backend — `/ask`, `/health`, `/report` and the other endpoints, and mounts `/mcp`      |
 | `uvicorn`           | ASGI server for FastAPI                                                                     |
-| `httpx`             | Async HTTP client for all tool API calls (Prometheus, Grafana, Loki, TrueNAS, Proxmox, PBS) |
+| `httpx`             | Async HTTP client for the tool API calls (Prometheus, Grafana, Loki, Proxmox, PBS)          |
+| `websockets`        | The TrueNAS JSON-RPC client over `wss://` (`src/agent/tools/truenas_rpc.py`)                |
 | `pydantic`          | Data validation for tool input schemas and API models                                       |
 | `pydantic-settings` | Environment variable loading with validation                                                |
 | `python-dotenv`     | `.env` file parsing (used by pydantic-settings)                                             |
@@ -150,7 +151,7 @@ Only one LLM provider is required — set `LLM_PROVIDER` to select which one.
 | Service                   | What it provides                                          | Auth                                                           |
 | ------------------------- | --------------------------------------------------------- | -------------------------------------------------------------- |
 | **Loki**                  | Log aggregation, LogQL queries, change correlation        | None (HTTP)                                                    |
-| **TrueNAS SCALE**         | ZFS pools, NFS/SMB shares, snapshots, system status, apps | Bearer token (`TRUENAS_API_KEY`)                               |
+| **TrueNAS SCALE**         | ZFS pools, NFS/SMB shares, snapshots, system status, apps | API key and its user (`TRUENAS_API_KEY`, `TRUENAS_USERNAME`)   |
 | **Proxmox VE**            | VM/container config, node status, task history            | API token (`PROXMOX_API_TOKEN` as `user@realm!tokenid=secret`) |
 | **Proxmox Backup Server** | Backup status, datastore usage, backup tasks              | API token (`PBS_API_TOKEN` as `user@realm!tokenid=secret`)     |
 
@@ -266,9 +267,13 @@ Set `LOKI_URL` to the Loki base URL (e.g. `http://loki:3100`).
 
 Create an API key:
 
-1. TrueNAS web UI > top-right user icon > API Keys > Add
+1. TrueNAS web UI > top-right user icon > API Keys > Add, as the user the agent should act as. A user without
+   two-factor login: the agent cannot answer a one-time-password prompt.
 2. Copy the generated key
-3. Set `TRUENAS_API_KEY` to the key value (used as `Authorization: Bearer <key>`)
+3. Set `TRUENAS_API_KEY` to the key value and `TRUENAS_USERNAME` to that user's name. The tools connect to
+   `wss://<host>/api/current` and log in with `auth.login_ex` (`API_KEY_PLAIN`), which needs both.
+4. Keep `TRUENAS_URL` on `https://` (or `wss://`). TrueNAS revokes a key it sees sent over plain `ws://`, and the
+   tools refuse any other scheme before connecting.
 
 ### Proxmox VE
 

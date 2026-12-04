@@ -427,6 +427,20 @@ List recent Proxmox tasks (migrations, backups, snapshots, etc).
 
 ## TrueNAS SCALE (enabled when `TRUENAS_URL` is set)
 
+All TrueNAS tools, and the TrueNAS half of `hdd_power_status`, speak JSON-RPC 2.0 over a websocket at
+`wss://<host>/api/current` (`src/agent/tools/truenas_rpc.py`). Each tool call opens one connection, logs in once with
+`auth.login_ex` (mechanism `API_KEY_PLAIN`, `TRUENAS_USERNAME` plus `TRUENAS_API_KEY`) and closes it. The REST API they
+used before is deprecated in TrueNAS 25.04 and removed in 27.
+
+- **TLS only:** `TRUENAS_URL` must be `https://` or `wss://`; the client always connects over `wss://`. With any other
+  scheme every TrueNAS tool, `hdd_power_status` and the `/health` check refuse to send the API key and open no
+  connection: "TrueNAS URL must be https (or wss); refusing to send the API key over a plain connection". TrueNAS
+  revokes a key it sees sent over plain `ws://`.
+- **Login failures say why:** "TrueNAS login failed (AUTH_ERR): check TRUENAS_API_KEY, and that TRUENAS_USERNAME names
+  the user the key belongs to", and likewise for `EXPIRED`, `OTP_REQUIRED` and `REDIRECT`. An empty `TRUENAS_USERNAME`
+  is refused before connecting.
+- **Errors:** an API error reads "TrueNAS API error: `<method>`: `<errname>` - `<reason>`"; a timeout names the method.
+
 ### truenas_pool_status
 
 Get ZFS pool health and dataset space usage from TrueNAS.
@@ -442,11 +456,12 @@ Get ZFS pool health and dataset space usage from TrueNAS.
 List NFS and SMB shares configured on TrueNAS.
 
 - **Input:** `share_type` (optional: "nfs" or "smb"), `include_sessions` (bool, default false: also lists active SMB
-  sessions from `/smb/status`)
+  sessions from `smb.status("ALL")`, the level that lists each session's shares)
 - **Example questions:** "What NFS shares exist?", "Is the document-store share enabled?", "Who is connected to the
   SMB shares?"
 - **Returns:** Share path, enabled/disabled status, read-only flag, allowed networks/hosts, comments, and with
-  `include_sessions` the connected SMB clients
+  `include_sessions` the connected SMB clients and their shares. If TrueNAS cannot list the sessions, the answer says
+  "Active SMB sessions: unavailable: <reason>" and still lists the shares.
 
 ### truenas_snapshots
 
@@ -465,13 +480,14 @@ Report ZFS snapshot counts, periodic snapshot tasks with their last run, and rep
   - With `list_snapshots=true`: the dataset's snapshots, newest first by creation time, with "showing newest N of M".
   - A count or listing that fails prints "unavailable: <reason>" and the rest still prints.
 - **Speed:** Counts and last-run times are fast. The listing takes about 20 s (45 s timeout), so it runs only when asked.
-- **How it queries:** `GET /zfs/snapshot?count=true` with `pool=<p>` or `dataset=<d>`, which returns a bare integer.
-  The listing is `GET /zfs/snapshot?dataset=<d>` with no limit, and it is sorted in the tool. The tool never sends
-  `query-filters` or `query-options`. Those are not REST v2.0 parameters: TrueNAS treats them as a filter that matches
-  nothing, which used to produce a false "0 snapshots".
-- **Requires https:** `TRUENAS_URL` must be an `https://` URL. With any other scheme, every TrueNAS tool, and
-  `hdd_power_status`, refuses to send the API key and makes no request: "TrueNAS URL must be https; refusing to send
-  the API key over plain http".
+- **How it queries:** one session runs `pool.snapshottask.query`, `replication.query` and `pool.query`, then the
+  counts: `pool.snapshot.query` with the filter `[["pool", "=", <p>]]` or `[["dataset", "=", <d>]]` and the option
+  `{"count": true}`, which returns an integer. The listing is `pool.snapshot.query` with the dataset filter and
+  `{"extra": {"properties": ["creation", "used"]}}`, no limit, sorted in the tool by creation time (`createtxg` is a
+  string, so it is never the sort key).
+- **Across TrueNAS versions:** 25.04 names the snapshot query `zfs.snapshot.query`, 25.10 renamed it
+  `pool.snapshot.query` and kept both, and 26 dropped the old name. The tool tries `pool.snapshot.query`, falls back
+  to `zfs.snapshot.query` on "Method does not exist" (-32601), and tries the name that last answered first.
 
 ### truenas_system_status
 
@@ -507,8 +523,9 @@ Complete HDD power status summary: current state, human-readable disk names, and
 - **Returns:** Per-disk power state (standby, idle, active_or_idle, idle_a/b/c, active, sleep, error, unknown) with
   model, size, serial, pool. Change counts and time-in-state percentages for the requested duration. All power state
   transitions in chronological order per disk, with exact timestamps and from/to state labels. Automatically
-  cross-references Prometheus `disk_power_state` with TrueNAS disk inventory, enriches pool assignments from `/pool`
-  topology (since `/disk` returns pool as null). Fetches range data once and computes both stats and transitions from
+  cross-references Prometheus `disk_power_state` with TrueNAS disk inventory, enriches pool assignments from `pool.query`
+  topology (since `disk.query` returns pool as null). If the inventory cannot be read, the answer starts with
+  "TrueNAS disk inventory unavailable (<reason>); showing device IDs only." Fetches range data once and computes both stats and transitions from
   the same data. Uses progressive widening (skipping already-covered windows) to find transitions beyond the requested
   duration. Prometheus and TrueNAS API calls are parallelized using `asyncio.create_task`.
 

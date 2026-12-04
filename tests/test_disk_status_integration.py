@@ -1,5 +1,6 @@
-"""Integration tests for the HDD power status composite tool with mocked HTTP."""
+"""Integration tests for the HDD power status composite tool with mocked HTTP and a fake TrueNAS."""
 
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -7,11 +8,21 @@ import pytest
 import respx
 
 from src.agent.tools.disk_status import hdd_power_status
+from src.agent.tools.truenas_fake import FakeTruenas
 
 
 @pytest.fixture(autouse=True)
 def _use_mock_settings(mock_settings: Any) -> None:
     """Automatically use mock settings for all tests in this module."""
+
+
+@pytest.fixture(autouse=True)
+def truenas() -> Iterator[FakeTruenas]:
+    """A fake TrueNAS for every test. It answers nothing until a test sets ``answers`` (each call then fails, and the
+    tool falls back to device IDs)."""
+    fake = FakeTruenas()
+    with fake.installed():
+        yield fake
 
 
 def _mock_power_state_response(
@@ -61,43 +72,40 @@ def _stable_range_data() -> list[dict[str, Any]]:
     ]
 
 
-def _mock_truenas_disks() -> httpx.Response:
-    """Build a mocked TrueNAS /disk response with 2 HDDs.
+def _mock_truenas_disks() -> list[dict[str, Any]]:
+    """A TrueNAS ``disk.query`` answer with 2 HDDs.
 
-    Note: The real TrueNAS /disk endpoint returns pool as null (or omits it).
-    Pool assignments come from /pool topology — see _mock_truenas_pools().
+    Note: real ``disk.query`` returns pool as null (or omits it).
+    Pool assignments come from ``pool.query`` topology — see _mock_truenas_pools().
     """
-    return httpx.Response(
-        200,
-        json=[
-            {
-                "identifier": "{serial_lunid}5000c500eb02b449",
-                "name": "sdc",
-                "serial": "WWZ5TZSF",
-                "model": "ST8000VN004-3CP101",
-                "type": "HDD",
-                "size": 8001563222016,
-                "pool": None,
-                "togglesmart": True,
-                "hddstandby": "30",
-            },
-            {
-                "identifier": "{serial_lunid}5000c500f742ccbf",
-                "name": "sdf",
-                "serial": "K3S04BKQ",
-                "model": "ST16000NT001-3LV101",
-                "type": "HDD",
-                "size": 16000900661248,
-                "pool": None,
-                "togglesmart": True,
-                "hddstandby": "60",
-            },
-        ],
-    )
+    return [
+        {
+            "identifier": "{serial_lunid}5000c500eb02b449",
+            "name": "sdc",
+            "serial": "WWZ5TZSF",
+            "model": "ST8000VN004-3CP101",
+            "type": "HDD",
+            "size": 8001563222016,
+            "pool": None,
+            "togglesmart": True,
+            "hddstandby": "30",
+        },
+        {
+            "identifier": "{serial_lunid}5000c500f742ccbf",
+            "name": "sdf",
+            "serial": "K3S04BKQ",
+            "model": "ST16000NT001-3LV101",
+            "type": "HDD",
+            "size": 16000900661248,
+            "pool": None,
+            "togglesmart": True,
+            "hddstandby": "60",
+        },
+    ]
 
 
-def _mock_truenas_pools(pool_disks: dict[str, list[str]] | None = None) -> httpx.Response:
-    """Build a mocked TrueNAS /pool response with topology.
+def _mock_truenas_pools(pool_disks: dict[str, list[str]] | None = None) -> list[dict[str, Any]]:
+    """A TrueNAS ``pool.query`` answer with topology.
 
     Args:
         pool_disks: mapping of pool_name → [disk_names]. Defaults to both
@@ -106,7 +114,7 @@ def _mock_truenas_pools(pool_disks: dict[str, list[str]] | None = None) -> httpx
     if pool_disks is None:
         pool_disks = {"tank": ["sdc", "sdf"]}
 
-    pools = []
+    pools: list[dict[str, Any]] = []
     for i, (pool_name, disks) in enumerate(pool_disks.items()):
         pools.append(
             {
@@ -129,7 +137,7 @@ def _mock_truenas_pools(pool_disks: dict[str, list[str]] | None = None) -> httpx
                 },
             }
         )
-    return httpx.Response(200, json=pools)
+    return pools
 
 
 POWER_STATE_RESULTS = [
@@ -157,7 +165,7 @@ POWER_STATE_RESULTS = [
 @pytest.mark.integration
 class TestHddPowerStatus:
     @respx.mock
-    async def test_shows_current_state_with_disk_names(self) -> None:
+    async def test_shows_current_state_with_disk_names(self, truenas: FakeTruenas) -> None:
         """Tool cross-references Prometheus device_ids with TrueNAS disk inventory."""
         # Only current_state uses instant query now
         respx.get("http://prometheus.test:9090/api/v1/query").mock(
@@ -171,8 +179,7 @@ class TestHddPowerStatus:
                 _mock_range_response(_stable_range_data()),  # 7d window
             ]
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(return_value=_mock_truenas_disks())
-        respx.get("https://truenas.test/api/v2.0/pool").mock(return_value=_mock_truenas_pools())
+        truenas.answers = {"disk.query": _mock_truenas_disks(), "pool.query": _mock_truenas_pools()}
 
         result = await hdd_power_status.ainvoke({})
 
@@ -188,7 +195,7 @@ class TestHddPowerStatus:
         assert "/dev/disk/by-id/" not in result
 
     @respx.mock
-    async def test_no_changes_reports_stable(self) -> None:
+    async def test_no_changes_reports_stable(self, truenas: FakeTruenas) -> None:
         """When no group transitions in 7d, clearly states disks are stable."""
         respx.get("http://prometheus.test:9090/api/v1/query").mock(
             return_value=_mock_power_state_response(POWER_STATE_RESULTS),
@@ -200,14 +207,13 @@ class TestHddPowerStatus:
                 _mock_range_response(_stable_range_data()),  # 7d window
             ]
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(return_value=_mock_truenas_disks())
-        respx.get("https://truenas.test/api/v2.0/pool").mock(return_value=_mock_truenas_pools())
+        truenas.answers = {"disk.query": _mock_truenas_disks(), "pool.query": _mock_truenas_pools()}
 
         result = await hdd_power_status.ainvoke({})
         assert "no power state changes" in result.lower() or "no change" in result.lower()
 
     @respx.mock
-    async def test_finds_transitions_with_range_query(self) -> None:
+    async def test_finds_transitions_with_range_query(self, truenas: FakeTruenas) -> None:
         """When group transitions are detected, extracts times from same data (no re-query)."""
         # Range data with a real group transition: standby(0) → active(2)
         transition_range_data = [
@@ -239,8 +245,7 @@ class TestHddPowerStatus:
                 _mock_range_response(transition_range_data),  # single fetch
             ]
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(return_value=_mock_truenas_disks())
-        respx.get("https://truenas.test/api/v2.0/pool").mock(return_value=_mock_truenas_pools())
+        truenas.answers = {"disk.query": _mock_truenas_disks(), "pool.query": _mock_truenas_pools()}
 
         result = await hdd_power_status.ainvoke({})
 
@@ -258,7 +263,7 @@ class TestHddPowerStatus:
         assert "Power state transitions:" in result
 
     @respx.mock
-    async def test_shows_24h_change_counts(self) -> None:
+    async def test_shows_24h_change_counts(self, truenas: FakeTruenas) -> None:
         """Tool includes per-disk group transition counts in last 24 hours."""
         # 24h range data: disk1 has 3 group transitions, disk2 has 2
         twentyfour_h_data = [
@@ -292,8 +297,7 @@ class TestHddPowerStatus:
                 _mock_range_response(twentyfour_h_data),  # single fetch
             ]
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(return_value=_mock_truenas_disks())
-        respx.get("https://truenas.test/api/v2.0/pool").mock(return_value=_mock_truenas_pools())
+        truenas.answers = {"disk.query": _mock_truenas_disks(), "pool.query": _mock_truenas_pools()}
 
         result = await hdd_power_status.ainvoke({})
 
@@ -323,7 +327,7 @@ class TestHddPowerStatus:
         assert "disk-status-exporter" in result
 
     @respx.mock
-    async def test_works_without_truenas(self) -> None:
+    async def test_works_without_truenas(self, truenas: FakeTruenas) -> None:
         """When TrueNAS is unreachable, still shows power states with device IDs."""
         respx.get("http://prometheus.test:9090/api/v1/query").mock(
             return_value=_mock_power_state_response(POWER_STATE_RESULTS),
@@ -335,16 +339,18 @@ class TestHddPowerStatus:
                 _mock_range_response(_stable_range_data()),  # 7d window
             ]
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(side_effect=httpx.ConnectError("TrueNAS down"))
+        truenas.connect_error = ConnectionRefusedError(61, "TrueNAS down")
 
         result = await hdd_power_status.ainvoke({})
-        # Should still show power states, just with shortened device IDs
+        # Should still show power states, just with shortened device IDs, and say why
+        assert "TrueNAS disk inventory unavailable (Cannot connect to TrueNAS at https://truenas.test:" in result
+        assert "showing device IDs only." in result
         assert "active_or_idle" in result
         assert "standby" in result
         assert "wwn-0x5000c500eb02b449" in result
 
     @respx.mock
-    async def test_custom_duration_12h(self) -> None:
+    async def test_custom_duration_12h(self, truenas: FakeTruenas) -> None:
         """Passing duration='12h' uses that window for stats."""
         respx.get("http://prometheus.test:9090/api/v1/query").mock(
             return_value=_mock_power_state_response(POWER_STATE_RESULTS),
@@ -357,15 +363,14 @@ class TestHddPowerStatus:
                 _mock_range_response(_stable_range_data()),  # 7d window
             ]
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(return_value=_mock_truenas_disks())
-        respx.get("https://truenas.test/api/v2.0/pool").mock(return_value=_mock_truenas_pools())
+        truenas.answers = {"disk.query": _mock_truenas_disks(), "pool.query": _mock_truenas_pools()}
 
         result = await hdd_power_status.ainvoke({"duration": "12h"})
         assert "Last 12h" in result
 
     @respx.mock
-    async def test_pool_filter_via_truenas(self) -> None:
-        """Pool filtering uses /pool topology when /disk lacks pool info."""
+    async def test_pool_filter_via_truenas(self, truenas: FakeTruenas) -> None:
+        """Pool filtering uses pool.query topology when disk.query lacks pool info."""
         # Prometheus returns ALL disks (no pool label — real-world scenario)
         prom_results_no_pool = [
             {
@@ -395,36 +400,31 @@ class TestHddPowerStatus:
                 _mock_range_response(_stable_range_data()),  # 7d window
             ]
         )
-        # /disk returns NO pool info (matches real TrueNAS API)
-        respx.get("https://truenas.test/api/v2.0/disk").mock(
-            return_value=httpx.Response(
-                200,
-                json=[
-                    {
-                        "identifier": "{serial_lunid}5000c500eb02b449",
-                        "name": "sdc",
-                        "serial": "WWZ5TZSF",
-                        "model": "ST8000VN004-3CP101",
-                        "type": "HDD",
-                        "size": 8001563222016,
-                        "pool": None,
-                    },
-                    {
-                        "identifier": "{serial_lunid}5000c500f742ccbf",
-                        "name": "sdf",
-                        "serial": "K3S04BKQ",
-                        "model": "ST16000NT001-3LV101",
-                        "type": "HDD",
-                        "size": 16000900661248,
-                        "pool": None,
-                    },
-                ],
-            ),
-        )
-        # /pool topology says sdc=tank, sdf=backup
-        respx.get("https://truenas.test/api/v2.0/pool").mock(
-            return_value=_mock_truenas_pools({"tank": ["sdc"], "backup": ["sdf"]}),
-        )
+        # disk.query returns NO pool info (matches real TrueNAS API)
+        truenas.answers = {
+            "disk.query": [
+                {
+                    "identifier": "{serial_lunid}5000c500eb02b449",
+                    "name": "sdc",
+                    "serial": "WWZ5TZSF",
+                    "model": "ST8000VN004-3CP101",
+                    "type": "HDD",
+                    "size": 8001563222016,
+                    "pool": None,
+                },
+                {
+                    "identifier": "{serial_lunid}5000c500f742ccbf",
+                    "name": "sdf",
+                    "serial": "K3S04BKQ",
+                    "model": "ST16000NT001-3LV101",
+                    "type": "HDD",
+                    "size": 16000900661248,
+                    "pool": None,
+                },
+            ],
+            # pool.query topology says sdc=tank, sdf=backup
+            "pool.query": _mock_truenas_pools({"tank": ["sdc"], "backup": ["sdf"]}),
+        }
 
         result = await hdd_power_status.ainvoke({"pool": "tank"})
         # Should only show sdc (tank), not sdf (backup)
@@ -439,7 +439,7 @@ class TestHddPowerStatus:
         assert "Invalid duration" in result
 
     @respx.mock
-    async def test_week_duration(self) -> None:
+    async def test_week_duration(self, truenas: FakeTruenas) -> None:
         """Passing duration='1w' works with the week multiplier."""
         respx.get("http://prometheus.test:9090/api/v1/query").mock(
             return_value=_mock_power_state_response(POWER_STATE_RESULTS),
@@ -451,21 +451,19 @@ class TestHddPowerStatus:
                 _mock_range_response(_stable_range_data()),  # 1w fetch
             ]
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(return_value=_mock_truenas_disks())
-        respx.get("https://truenas.test/api/v2.0/pool").mock(return_value=_mock_truenas_pools())
+        truenas.answers = {"disk.query": _mock_truenas_disks(), "pool.query": _mock_truenas_pools()}
 
         result = await hdd_power_status.ainvoke({"duration": "1w"})
         assert "Last 1w" in result
 
     @respx.mock
-    async def test_nonexistent_pool_lists_available_pools(self) -> None:
+    async def test_nonexistent_pool_lists_available_pools(self, truenas: FakeTruenas) -> None:
         """Filtering by a pool with no HDDs lists available pools from topology."""
         # Prometheus returns all disks (unfiltered — pool filtering is in Python)
         respx.get("http://prometheus.test:9090/api/v1/query").mock(
             return_value=_mock_power_state_response(POWER_STATE_RESULTS),
         )
-        respx.get("https://truenas.test/api/v2.0/disk").mock(return_value=_mock_truenas_disks())
-        respx.get("https://truenas.test/api/v2.0/pool").mock(return_value=_mock_truenas_pools())
+        truenas.answers = {"disk.query": _mock_truenas_disks(), "pool.query": _mock_truenas_pools()}
 
         result = await hdd_power_status.ainvoke({"pool": "nonexistent"})
         assert "No HDDs found in pool" in result

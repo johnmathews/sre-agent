@@ -230,7 +230,7 @@ Optional settings. An empty value turns the feature off:
 | ------------------------------------------- | ----------------------------------------------------------------------------- |
 | `PROXMOX_URL`, `PROXMOX_API_TOKEN`          | Proxmox VE tools (4)                                                          |
 | `PBS_URL`, `PBS_API_TOKEN`                  | PBS tools (3)                                                                 |
-| `TRUENAS_URL`, `TRUENAS_API_KEY`            | TrueNAS tools and `hdd_power_status` (6). The URL must be `https`             |
+| `TRUENAS_URL`, `TRUENAS_API_KEY`, `TRUENAS_USERNAME` | TrueNAS tools and `hdd_power_status` (6), over JSON-RPC on `wss://`. The URL must be `https` (or `wss`); the username is the key's owner |
 | `LOKI_URL`                                  | Loki tools (4), and the Loki parts of `service_health` and the report         |
 | `MEMORY_DB_PATH`                            | Memory store and its tools (4)                                                |
 | `MCP_ACCESS_MODE`, `MCP_CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, `MCP_CLIENT_NAMES` | The `/mcp` Access check (`off`, `log` (default) or `enforce`) and client names |

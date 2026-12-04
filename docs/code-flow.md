@@ -634,8 +634,9 @@ _scheduled_image_digest_job()  (APScheduler, IMAGE_DIGEST_CRON; exceptions logge
 1. Prometheus — `GET /-/healthy`
 2. Grafana — `GET /api/health` with auth header
 3. Loki (if configured) — `GET /ready`
-4. TrueNAS (if configured) — `GET /api/v2.0/core/ping` with Bearer token. A `TRUENAS_URL` that is not https is
-   unhealthy without a request, so the key is never sent in clear.
+4. TrueNAS (if configured) — `truenas_ping()` (`src/agent/tools/truenas_rpc.py`): JSON-RPC over `wss://` with
+   `auth.login_ex`, then `core.ping`, all within one 5 s limit. A `TRUENAS_URL` that is not https/wss is unhealthy
+   without a connection, so the key is never sent in clear.
 5. Proxmox VE (if configured) — `GET /api2/json/version` with API token
 6. PBS (if configured) — `GET /api2/json/version` with API token
 7. OAuth token (`LLM_PROVIDER=anthropic` only) — `oauth_refresh.get_token_health()`

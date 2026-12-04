@@ -5,13 +5,18 @@ the eval pipeline (settings patching, respx mock setup, tool call extraction, sc
 judge parsing) works end-to-end.
 """
 
+from collections.abc import AsyncIterator
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.outputs import ChatResult
+from pydantic import Field
 
 from src.eval.judge import judge_answer
-from src.eval.models import EvalCase, ExpectedTools
+from src.eval.models import EvalCase, ExpectedTools, JudgeScore, MockResponse
 
 
 @pytest.mark.integration
@@ -183,3 +188,143 @@ class TestEvalCaseYamlParsing:
         cases = load_eval_cases()
         for case in cases:
             assert len(case.rubric.strip()) > 10, f"Case {case.id} has too short a rubric"
+
+
+class _ScriptedChatModel(FakeMessagesListChatModel):
+    """A fake chat model that the LangGraph agent can bind tools to; it replies from a script and keeps its inputs."""
+
+    seen: list[list[BaseMessage]] = Field(default_factory=list)
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "_ScriptedChatModel":  # type: ignore[override]
+        return self
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> ChatResult:
+        self.seen.append(list(messages))
+        return super()._generate(messages, *args, **kwargs)
+
+
+def _prometheus_case() -> EvalCase:
+    return EvalCase(
+        id="mocked-prometheus",
+        description="A case answered from one mocked Prometheus query",
+        question="Is everything up?",
+        expected_tools=ExpectedTools(must_call=["prometheus_instant_query"], must_not_call=["proxmox_list_guests"]),
+        mocks=[
+            MockResponse(
+                url="http://prometheus.test:9090/api/v1/query",
+                method="GET",
+                body={"status": "success", "data": {"resultType": "vector", "result": []}},
+            )
+        ],
+        rubric="1. Says whether the targets are up",
+    )
+
+
+@pytest.mark.integration
+class TestRunEvalCase:
+    """run_eval_case reaches a score on both agent paths, with a mocked model and a mocked judge (#51)."""
+
+    async def test_langgraph_path_runs_the_case_and_reaches_a_score(self) -> None:
+        from src.eval.runner import run_eval_case
+
+        model = _ScriptedChatModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "prometheus_instant_query", "args": {"query": "up"}, "id": "call-1"}],
+                ),
+                AIMessage(content="All targets are up."),
+            ]
+        )
+        judge = AsyncMock(return_value=JudgeScore(passed=True, explanation="ok"))
+        with patch("src.agent.agent.create_llm", return_value=model), patch("src.eval.runner.judge_answer", judge):
+            result = await run_eval_case(_prometheus_case(), openai_api_key="sk-fake", openai_model="gpt-4o-mini")
+
+        assert result.tool_score.called_tools == ["prometheus_instant_query"]
+        assert result.tool_score.passed
+        assert result.agent_answer == "All targets are up."
+        assert result.judge_score.passed
+        assert result.passed
+        assert judge.await_args is not None
+        assert judge.await_args.kwargs["answer"] == "All targets are up."
+        # The tool really ran inside the case: its query reached the mock at the fake Prometheus URL.
+        tool_results = [str(m.content) for m in model.seen[-1] if isinstance(m, ToolMessage)]
+        assert len(tool_results) == 1
+        assert "unmocked" not in tool_results[0]
+        assert "503" not in tool_results[0]
+
+    async def test_sdk_path_runs_the_case_and_reaches_a_score(self) -> None:
+        from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+
+        from src.eval.runner import run_eval_case
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            assert prompt == "Is everything up?"
+            yield AssistantMessage(
+                content=[ToolUseBlock(id="t1", name="mcp__sre__prometheus_instant_query", input={"query": "up"})],
+                model="claude",
+            )
+            yield AssistantMessage(content=[TextBlock(text="Let me summarise.")], model="claude")
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=1,
+                duration_api_ms=1,
+                is_error=False,
+                num_turns=2,
+                session_id="s",
+                result="All targets are up.",
+            )
+
+        judge = AsyncMock(return_value=JudgeScore(passed=True, explanation="ok"))
+        with patch("src.eval.runner.query", fake_query), patch("src.eval.runner.judge_answer", judge):
+            result = await run_eval_case(
+                _prometheus_case(),
+                openai_api_key="",
+                openai_model="",
+                llm_provider="anthropic",
+                anthropic_api_key="sk-ant-fake",
+            )
+
+        assert result.tool_score.called_tools == ["prometheus_instant_query"]
+        assert result.agent_answer == "All targets are up."
+        assert result.passed
+
+    async def test_sdk_path_falls_back_to_the_last_text_block(self) -> None:
+        from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+        from src.eval.runner import run_eval_case
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            yield AssistantMessage(content=[TextBlock(text="Partial answer.")], model="claude")
+
+        judge = AsyncMock(return_value=JudgeScore(passed=False, explanation="no"))
+        with patch("src.eval.runner.query", fake_query), patch("src.eval.runner.judge_answer", judge):
+            result = await run_eval_case(
+                _prometheus_case(), openai_api_key="", openai_model="", llm_provider="anthropic"
+            )
+
+        assert result.agent_answer == "Partial answer."
+        assert result.tool_score.missing_tools == ["prometheus_instant_query"]
+        assert not result.passed
+
+
+@pytest.mark.integration
+class TestRunnerSettingsReachEveryModule:
+    """Every get_settings() call inside a case returns the case's fake settings, whichever module makes it."""
+
+    def test_fake_settings_is_a_full_settings_object(self) -> None:
+        from src.config import Settings
+        from src.eval.runner import _build_fake_settings
+
+        settings = _build_fake_settings(_prometheus_case(), "sk-fake", "gpt-4o-mini")
+        assert isinstance(settings, Settings)
+        assert settings.conversation_history_dir == ""
+        assert settings.memory_db_path == ""
+
+    def test_settings_patch_covers_modules_added_after_the_runner(self) -> None:
+        import src.agent.tools.service_health as service_health
+        from src.eval.runner import _build_fake_settings, _patched_settings
+
+        fake = _build_fake_settings(_prometheus_case(), "sk-fake", "gpt-4o-mini")
+        with _patched_settings(fake):
+            assert service_health.get_settings() is fake

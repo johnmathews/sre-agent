@@ -38,7 +38,7 @@ On `/ask` the agent decides which approach to use based on the question. On `/mc
 - **Tools:** LangChain `@tool` functions with Pydantic schemas, listed once in `TOOL_SPECS`
   (`src/agent/tool_registry.py`), which builds `/mcp` and both agent paths
 - **Agent:** Claude Agent SDK when `LLM_PROVIDER=anthropic`, which production runs. LangChain/LangGraph when
-  `LLM_PROVIDER=openai`, which the eval framework is written against
+  `LLM_PROVIDER=openai`. The evals run on whichever path `LLM_PROVIDER` selects
 - **Vector store:** Chroma
 - **Backend:** FastAPI (`/mcp`, `/ask`, `/ask/stream`, `/report`, `/health`, `/metrics`)
 - **Frontend:** Vue 3 SPA in `web/` (Vite, Pinia, Tailwind v4, Playwright; npm, Node 22), or the CLI

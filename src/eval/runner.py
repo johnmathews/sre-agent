@@ -1,4 +1,8 @@
-"""Core eval runner — patches settings, mocks HTTP, invokes agent, scores results."""
+"""Core eval runner — patches settings, mocks HTTP, invokes agent, scores results.
+
+Runs on either agent path ``build_agent`` builds: LangGraph (``LLM_PROVIDER=openai``) or the Claude Agent SDK
+(``LLM_PROVIDER=anthropic``).
+"""
 
 import asyncio
 import contextlib
@@ -7,17 +11,22 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
 
 import httpx
 import respx
-from langchain_core.messages import AIMessage
+from claude_agent_sdk import query
+from claude_agent_sdk.types import AssistantMessage, Message, ResultMessage, TextBlock
+from langchain_core.messages import AIMessage, HumanMessage
 
+from src.agent.agent import SREAgent, build_agent
+from src.config import Settings
 from src.eval.judge import judge_answer
 from src.eval.models import EvalCase, EvalResult, JudgeScore, MemorySeed, ToolScore
+from src.observability.sdk_metrics import extract_tool_names
 
 logger = logging.getLogger(__name__)
 
@@ -58,18 +67,11 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     return "429" in msg or "rate_limit" in msg or "rate limit" in msg
 
 
-async def _invoke_with_retry(
-    agent: Any,
-    inputs: dict[str, Any],
-    config: dict[str, Any],
-) -> dict[str, Any]:
-    """Invoke the agent with retry on rate limit errors."""
+async def _invoke_with_retry[T](call: Callable[[], Coroutine[Any, Any, T]]) -> T:
+    """Run ``call()`` (one agent run), starting it again after a rate limit error."""
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            return await _with_progress(
-                "Agent thinking",
-                agent.ainvoke(inputs, config=config),
-            )
+            return await _with_progress("Agent thinking", call())
         except Exception as exc:
             if _is_rate_limit_error(exc) and attempt < _MAX_RETRIES:
                 wait = _RETRY_BACKOFF[attempt]
@@ -84,24 +86,16 @@ async def _invoke_with_retry(
     raise RuntimeError("Unreachable")  # pragma: no cover
 
 
-# Every module that imports get_settings needs to be patched so the cached
-# reference is overridden.  Same pattern as tests/conftest.py mock_settings.
-_SETTINGS_PATCH_SITES = [
-    "src.config.get_settings",
-    "src.agent.tools.prometheus.get_settings",
-    "src.agent.tools.grafana_alerts.get_settings",
-    "src.agent.tools.proxmox.get_settings",
-    "src.agent.tools.pbs.get_settings",
-    "src.agent.tools.loki.get_settings",
-    "src.agent.tools.truenas.get_settings",
-    "src.agent.tools.disk_status.get_settings",
-    "src.agent.tools.clock.get_settings",
-    "src.agent.agent.get_settings",
-    "src.agent.retrieval.embeddings.get_settings",
-    "src.api.main.get_settings",
-    "src.memory.store.get_settings",
-    "src.memory.baselines.get_settings",
-]
+@contextlib.contextmanager
+def _patched_settings(fake: Settings) -> Iterator[None]:
+    """Make every ``get_settings()`` call return ``fake`` while a case runs.
+
+    ``get_settings`` reads ``src.config._load_settings`` at each call, so patching the loader reaches every module,
+    however it imported ``get_settings``. (A list of per-module patch sites went stale as tools were added: #51.)
+    """
+    with patch("src.config._load_settings", return_value=fake):
+        yield
+
 
 # Service name → settings attribute that controls conditional tool registration
 _SERVICE_URL_ATTRS: dict[str, str] = {
@@ -120,11 +114,11 @@ def _build_fake_settings(
     llm_provider: str = "openai",
     anthropic_api_key: str = "",
     anthropic_model: str = "claude-sonnet-4-20250514",
-) -> object:
-    """Build a FakeSettings object with real LLM creds and fake infra URLs.
+) -> Settings:
+    """Build settings with real LLM creds and fake infra URLs, every other field at its default.
 
     Only services listed in case.required_services get non-empty URLs;
-    the rest get empty strings so their tools are not registered.
+    the rest get empty strings so their tools are not registered. Nothing is read from the environment or ``.env``.
     """
     attrs: dict[str, Any] = {
         "llm_provider": llm_provider,
@@ -157,6 +151,7 @@ def _build_fake_settings(
         "truenas_ca_cert": "",
         "memory_db_path": "",
         "documentation_mcp_url": "",
+        "conversation_history_dir": "",  # a case never reads or writes real conversation history
         "user_timezone": "UTC",
     }
 
@@ -179,7 +174,7 @@ def _build_fake_settings(
         elif svc == "loki":
             attrs["loki_url"] = "http://loki.test:3100"
 
-    return type("FakeSettings", (), attrs)()
+    return Settings.model_construct(**attrs)
 
 
 def _seed_memory_db(db_path: str, seed: MemorySeed) -> None:
@@ -295,6 +290,44 @@ def _extract_answer(messages: list[Any]) -> str:
     return "No response generated."
 
 
+async def _ask_langgraph(agent: SREAgent, question: str, case_id: str) -> tuple[list[str], str]:
+    """Ask the LangGraph agent (``LLM_PROVIDER=openai``); return the tools it asked for and its final answer."""
+    graph = agent.langgraph_agent
+    if graph is None:
+        raise RuntimeError("build_agent returned an openai agent with no LangGraph graph")
+    result: dict[str, Any] = await graph.ainvoke(
+        {"messages": [HumanMessage(content=question)]},
+        config={"configurable": {"thread_id": f"eval-{case_id}"}},
+    )
+    messages: list[Any] = result.get("messages", [])
+    return _extract_tool_calls(messages), _extract_answer(messages)
+
+
+async def _ask_sdk(agent: SREAgent, question: str) -> tuple[list[str], str]:
+    """Ask the Claude Agent SDK agent (``LLM_PROVIDER=anthropic``); return the tools it asked for and its answer.
+
+    The answer is the result message's text, else the last text block, as ``invoke_sdk_agent`` picks it. The SDK's
+    tool server runs in this process, so the case's HTTP mocks answer its tools.
+    """
+    messages: list[Message] = [msg async for msg in query(prompt=question, options=agent.sdk_options)]
+    answer = "No response generated."
+    for msg in messages:
+        if isinstance(msg, AssistantMessage):
+            for block in msg.content:
+                if isinstance(block, TextBlock) and block.text:
+                    answer = block.text
+        elif isinstance(msg, ResultMessage) and isinstance(msg.result, str) and msg.result.strip():
+            answer = msg.result
+    return extract_tool_names(messages), answer
+
+
+async def _ask_agent(agent: SREAgent, question: str, case_id: str) -> tuple[list[str], str]:
+    """Ask the agent the case's question on whichever path ``build_agent`` built."""
+    if agent.provider == "anthropic":
+        return await _ask_sdk(agent, question)
+    return await _ask_langgraph(agent, question, case_id)
+
+
 def _score_tools(case: EvalCase, called_tools: list[str]) -> ToolScore:
     """Score tool selection deterministically against expected_tools."""
     called_set = set(called_tools)
@@ -352,20 +385,10 @@ async def run_eval_case(
         memory_db_fd, memory_db_path = tempfile.mkstemp(suffix=".db", prefix=f"eval-memory-{case.id}-")
         os.close(memory_db_fd)
         _seed_memory_db(memory_db_path, case.memory_seed)
-        fake_settings.memory_db_path = memory_db_path  # type: ignore[attr-defined]
-
-    # Stack all settings patches
-    patches = [patch(site, return_value=fake_settings) for site in _SETTINGS_PATCH_SITES]
+        fake_settings.memory_db_path = memory_db_path
 
     try:
-        for p in patches:
-            p.start()
-
-        # Import agent builder inside the patch context so it sees fake settings
-        from src.agent.agent import build_agent
-
-        # Set up respx mocks
-        with respx.mock(assert_all_called=False) as router:
+        with _patched_settings(fake_settings), respx.mock(assert_all_called=False) as router:
             for mock_def in case.mocks:
                 method_fn = getattr(router, mock_def.method.lower())
                 if isinstance(mock_def.body, str):
@@ -391,23 +414,11 @@ async def run_eval_case(
             # runbook_search needs a vector store on disk. RAG quality is tested separately;
             # the eval scores tool selection and answer quality.
             agent = build_agent(exclude={"runbook_search"})
+            called_tools, answer = await _invoke_with_retry(lambda: _ask_agent(agent, case.question, case.id))
 
-            from langchain_core.messages import HumanMessage
-
-            result: dict[str, Any] = await _invoke_with_retry(
-                agent,
-                {"messages": [HumanMessage(content=case.question)]},
-                {"configurable": {"thread_id": f"eval-{case.id}"}},
-            )
-
-        messages: list[Any] = result.get("messages", [])
-        called_tools = _extract_tool_calls(messages)
-        answer = _extract_answer(messages)
         tool_score = _score_tools(case, called_tools)
 
     finally:
-        for p in reversed(patches):
-            p.stop()
         # Clean up temp memory DB
         if memory_db_path is not None:
             with contextlib.suppress(OSError):

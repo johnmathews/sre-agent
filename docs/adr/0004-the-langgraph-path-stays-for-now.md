@@ -25,4 +25,7 @@ OpenAI provider is still wanted. Issue #42 tracks that decision.
 2. `langgraph`, `langchain-openai` and `openai` stay dependencies, capped below their next major versions in
    `pyproject.toml`. The runbook embeddings need `OPENAI_API_KEY` whichever provider runs the agent.
 3. The evals measure the LangGraph agent, so their scores say little about the SDK agent that serves production.
+   **Update 2026-12-05 (#51):** the eval runner now runs on either path, whichever `LLM_PROVIDER` selects, so the
+   evals can score the SDK agent in code. A mocked test covers it; no paid run has yet. The decision above stands
+   until the owner settles #42.
 4. Tool descriptions steer both agents and the MCP clients, so a description change can move eval results.

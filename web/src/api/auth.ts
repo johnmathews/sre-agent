@@ -17,6 +17,8 @@ export interface AccountResponse {
 
 export interface DemoAvailability {
   available: boolean
+  /** Questions per visitor per UTC day (the server's DEMO_DAILY_PER_ADDRESS); null when the demo is off. */
+  daily_questions: number | null
 }
 
 /** Why the demo could not start, as the sign-in card explains it. */

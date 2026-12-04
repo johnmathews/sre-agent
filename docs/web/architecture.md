@@ -77,7 +77,8 @@ Each Pinia store owns a slice:
 - **`useHealthStore`** — the health panel snapshot; polled every 30s.
 - **`useAuthStore`** — who is signed in: the account from `GET /auth/me`, or none, which shows the sign-in
   screen. It also holds `demo` (this is a demo visitor), `demoAvailable` (from `GET /auth/demo`, which decides
-  whether the sign-in screen offers the demo) and `demoRefusal`, and `startDemo()`. With `demo` set, the sidebar
+  whether the sign-in screen offers the demo), `demoDailyQuestions` (the limit the demo banner states, from the same
+  call) and `demoRefusal`, and `startDemo()`. With `demo` set, the sidebar
   hides the conversation list, search, session id and health panel, and the chat skips the list refresh after an
   answer. Details: [api-integration.md](api-integration.md), "Sign-in" and "The public demo".
 

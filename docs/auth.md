@@ -42,7 +42,7 @@ gives them to an account. Details: [conversation-history.md](conversation-histor
 ## The public demo
 
 `POST /auth/demo` starts an anonymous demo session when `DEMO_ENABLED` is on, and `GET /auth/demo` says
-whether it is. A demo visitor may use `/ask`,
+whether it is, with the daily question limit. A demo visitor may use `/ask`,
 `/ask/stream` and `/auth/me`; every other route here answers 403 `demo`. Demo answers come from a made-up
 homelab, with daily caps. Details: [demo.md](demo.md).
 

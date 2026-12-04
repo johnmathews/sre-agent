@@ -40,6 +40,8 @@ export const useAuthStore = defineStore('auth', () => {
   // The public demo (repo root docs/demo.md): whether this server offers it, and whether this session is one.
   const demo = ref(false)
   const demoAvailable = ref(false)
+  // The server's daily question limit for a demo visitor; null until known, and the banner then leaves it out.
+  const demoDailyQuestions = ref<number | null>(null)
   const demoRefusal = ref<DemoRefusal | null>(null)
 
   function signedOut(): void {
@@ -49,12 +51,18 @@ export const useAuthStore = defineStore('auth', () => {
     void checkDemo()
   }
 
-  /** Ask whether the demo is on. A failure leaves it off: the owner's form still works. */
+  /**
+   * Ask whether the demo is on and how many questions a day it allows. A failure leaves it off and the
+   * limit unknown: the owner's form still works, and the banner states no number rather than a wrong one.
+   */
   async function checkDemo(): Promise<void> {
     try {
-      demoAvailable.value = (await getDemoAvailability()).available
+      const availability = await getDemoAvailability()
+      demoAvailable.value = availability.available
+      demoDailyQuestions.value = typeof availability.daily_questions === 'number' ? availability.daily_questions : null
     } catch {
       demoAvailable.value = false
+      demoDailyQuestions.value = null
     }
   }
 
@@ -67,6 +75,7 @@ export const useAuthStore = defineStore('auth', () => {
       demo.value = me.demo === true
       shownFor = me.username
       status.value = 'signed-in'
+      if (demo.value) void checkDemo() // the banner states the daily limit
     } catch (err) {
       const reason = errorReason(err)
       if (reason === 'auth') signedOut()
@@ -135,6 +144,7 @@ export const useAuthStore = defineStore('auth', () => {
     signOutFailed,
     demo,
     demoAvailable,
+    demoDailyQuestions,
     demoRefusal,
     check,
     signIn,

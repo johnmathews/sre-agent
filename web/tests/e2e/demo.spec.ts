@@ -7,6 +7,18 @@ import { mockBackend } from './fixtures'
 
 const BANNER = 'Demo: the answers come from a demo homelab modelled on my real homelab'
 
+// GET /auth/demo with a daily limit, registered after mockBackend so it answers first.
+async function serveDemoLimit(page: Page, dailyQuestions: number | null) {
+  await page.route('**/api/auth/demo', (route) => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ available: true, daily_questions: dailyQuestions }),
+    })
+  })
+}
+
 async function openSidebar(page: Page) {
   const open = page.getByRole('button', { name: 'Open sidebar' })
   if (await open.isVisible()) await open.click()
@@ -50,6 +62,23 @@ test.describe('public demo', () => {
     await expect(page.getByText('CPU is at')).toBeVisible()
     await page.waitForTimeout(300) // a list refresh would follow the answer
     expect(state.demoRefused).toEqual([])
+  })
+
+  test("the banner states the server's daily question limit", async ({ page }) => {
+    await mockBackend(page, { demoSession: true, demoAvailable: true })
+    await serveDemoLimit(page, 4)
+    await page.goto('/')
+    await expect(page.getByText(BANNER)).toContainText(
+      'to avoid leaking confidential data. Up to 4 questions a day.',
+    )
+  })
+
+  test('the banner leaves the limit out when the server does not say it', async ({ page }) => {
+    await mockBackend(page, { demoSession: true, demoAvailable: true })
+    await serveDemoLimit(page, null)
+    await page.goto('/')
+    await expect(page.getByText(BANNER)).toBeVisible()
+    await expect(page.getByText(BANNER)).not.toContainText('Up to')
   })
 
   test('leaving the demo ends the session and shows the sign-in card again', async ({ page }) => {

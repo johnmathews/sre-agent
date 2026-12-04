@@ -67,7 +67,7 @@ make test-e2e      # E2E tests against real services (needs .env, costs money)
 make check         # lint + typecheck + test in one command
 make smoke         # Build the Docker image and run the CI smoke test on it (/health, /mcp initialize + tools/list)
 make serve         # FastAPI dev server on :8000
-make ingest        # Rebuild Chroma vector store from runbooks/
+make ingest        # Rebuild Chroma vector store from runbooks/ and EXTRA_DOCS_DIRS
 make chat          # Interactive CLI REPL for the agent
 make report        # Generate weekly reliability report to stdout
 make eval          # Run the eval cases (real LLM calls, costs money)
@@ -171,7 +171,8 @@ modifying eval cases.
   `incident-explainer.md`, and `adr/` (decision records, index in `docs/adr/README.md`)
 - `web/` — the Vue web UI: `src/api/` (fetch wrappers, SSE parser), `src/stores/`, `src/components/`,
   `tests/e2e/` (Playwright), `docker/nginx.conf.template`, its own `Dockerfile`. Docs in `docs/web/`
-- `runbooks/` — Operational runbooks (markdown)
+- `runbooks/` — sre-agent's own runbooks (markdown). The homelab runbooks hold LAN addresses, so they live in the
+  private home-server repo and load on infra through `EXTRA_DOCS_DIRS` (#39); never add them here
 - `ansible/` — Symlink/submodule to ansible home-server project
 - `dashboards/` — Grafana dashboard JSON exports
 

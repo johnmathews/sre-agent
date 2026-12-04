@@ -590,7 +590,7 @@ sre-agent/
 │   ├── public-demo-data.md    # why the public demo runs on made-up data
 │   └── tool-reference.md      # every tool, its parameters and output
 ├── journal/                   # dated development journal
-├── runbooks/                  # operational runbooks, ingested into Chroma
+├── runbooks/                  # sre-agent's own runbooks, ingested into Chroma (homelab ones: private repo, EXTRA_DOCS_DIRS)
 ├── scripts/
 │   ├── demo_check.py          # run every demo tool against a running fixture homelab
 │   ├── ingest_runbooks.py     # rebuild the Chroma store

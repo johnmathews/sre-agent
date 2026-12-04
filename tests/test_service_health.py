@@ -128,7 +128,7 @@ class TestGatus:
 class TestContainers:
     def test_running_healthy_is_ok(self) -> None:
         record = ContainerRecord(host="media vm", name="jellyfin", image="example/jellyfin:1", state="running")
-        record.health, record.restarts_24h = "healthy", 0
+        record.health, record.restarts_in_window = "healthy", 0
         result = container_source(_report(record), "1h")
         assert result.status == "ok"
         assert "media vm/jellyfin running" in result.detail
@@ -140,7 +140,7 @@ class TestContainers:
 
     def test_unhealthy_and_restarts_are_degraded(self) -> None:
         record = ContainerRecord(host="media vm", name="jellyfin", image="example/jellyfin:1", state="running")
-        record.health, record.restarts_24h = "unhealthy", 2
+        record.health, record.restarts_in_window = "unhealthy", 2
         result = container_source(_report(record), "1h")
         assert result.degraded == [
             "container media vm/jellyfin is unhealthy",

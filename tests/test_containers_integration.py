@@ -87,7 +87,7 @@ def _fleet() -> dict[str, Reply]:
             (_exporter("infra vm", "grafana"), 0.0),
             (_exporter("tubearchivist lxc", "tubearchivist"), 0.0),
         ],
-        "restarts_24h": [
+        "restarts_in_window": [
             (_exporter("media vm", "jellyfin"), 0.0),
             (_exporter("media vm", "sonarr"), 0.0),
             (_exporter("infra vm", "grafana"), 0.0),
@@ -161,7 +161,7 @@ class TestContainerStatus:
     async def test_restart_delta_24h_shown(self) -> None:
         replies = _fleet()
         replies["restarts"] = [(_exporter("media vm", "sonarr"), 7.0)]
-        replies["restarts_24h"] = [(_exporter("media vm", "sonarr"), 2.0384)]  # increase() extrapolates
+        replies["restarts_in_window"] = [(_exporter("media vm", "sonarr"), 2.0384)]  # increase() extrapolates
         _route(replies)
 
         text = await _run(name="sonarr")
@@ -251,7 +251,7 @@ class TestContainerStatus:
         await collect_containers(restart_window_seconds=300)
         sent = {call.request.url.params["query"] for call in route.calls}
         assert 'increase(container_restart_count{job="container-status"}[300s])' in sent
-        assert QUERIES["restarts_24h"] not in sent
+        assert QUERIES["restarts_in_window"] not in sent
 
     async def test_restart_window_must_be_positive(self) -> None:
         with pytest.raises(ValueError, match="at least 1"):

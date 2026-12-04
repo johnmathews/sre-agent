@@ -9,7 +9,7 @@ Four tools conditionally registered when MEMORY_DB_PATH is set:
 
 import logging
 
-from langchain_core.tools import BaseTool, ToolException, tool
+from langchain_core.tools import ToolException, tool
 from pydantic import BaseModel, Field
 
 from src.memory.store import (
@@ -248,27 +248,3 @@ def memory_check_baseline(
 
 memory_check_baseline.description = _CHECK_BASELINE_DESC  # pyright: ignore[reportAttributeAccessIssue]
 memory_check_baseline.handle_tool_error = True  # pyright: ignore[reportAttributeAccessIssue]
-
-
-def get_memory_tools() -> list[BaseTool]:
-    """Return the list of memory tools for agent registration.
-
-    Returns an empty list if memory is not configured.
-    """
-    from src.memory.store import is_memory_configured
-
-    if not is_memory_configured():
-        return []
-
-    # Cast needed because @tool decorator has incomplete stubs
-    from typing import cast
-
-    return cast(
-        list[BaseTool],
-        [
-            memory_search_incidents,
-            memory_record_incident,
-            memory_get_previous_report,
-            memory_check_baseline,
-        ],
-    )

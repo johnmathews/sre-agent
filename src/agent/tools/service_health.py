@@ -211,15 +211,17 @@ def container_source(report: ContainerReport, window: str) -> SourceResult:
         facts = [record.state]
         if record.health:
             facts.append(record.health)
-        if record.restarts_24h is not None:
-            facts.append(f"{_plural(record.restarts_24h, 'restart')} in {window}")
+        if record.restarts_in_window is not None:
+            facts.append(f"{_plural(record.restarts_in_window, 'restart')} in {window}")
         parts.append(f"{where} {', '.join(facts)}")
         if record.state != "running":
             result.down.append(f"container {where} is {record.state}")
         if record.health == "unhealthy":
             result.degraded.append(f"container {where} is unhealthy")
-        if record.restarts_24h:
-            result.degraded.append(f"container {where} restarted {_plural(record.restarts_24h, 'time')} in {window}")
+        if record.restarts_in_window:
+            result.degraded.append(
+                f"container {where} restarted {_plural(record.restarts_in_window, 'time')} in {window}"
+            )
     if report.exporter.stale:
         parts.append(f"exporter STALE ({'; '.join(report.exporter.reasons)})")
     result.detail = "; ".join(parts + notes)

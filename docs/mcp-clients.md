@@ -416,8 +416,9 @@ the token.
 
 ### 10.4 `503` with `{"error":"MCP access check misconfigured"}`
 
-`MCP_ACCESS_MODE=enforce` with `MCP_CF_ACCESS_AUD` or `CF_ACCESS_TEAM_DOMAIN` empty. The startup ERROR names the
-missing setting. Set it, or set `MCP_ACCESS_MODE=log`, then restart sre-agent.
+`MCP_ACCESS_MODE=enforce` with `MCP_CF_ACCESS_AUD` empty, or `CF_ACCESS_TEAM_DOMAIN` empty or not a bare
+`<team>.cloudflareaccess.com` hostname (no scheme, no path). The startup ERROR names the setting and the problem. Fix
+it, or set `MCP_ACCESS_MODE=log`, then restart sre-agent.
 
 ### 10.5 `502 Bad gateway` for about 20 seconds
 

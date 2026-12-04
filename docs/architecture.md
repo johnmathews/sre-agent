@@ -306,9 +306,10 @@ Client ID). `MCP_CLIENT_NAMES` maps that identity to a client name (`src/api/mcp
 
 - The mode and configuration are read once, when the lifespan builds the MCP app, and logged at INFO:
   `MCP access check: mode=log aud_configured=yes team_domain_configured=yes client_names=2`.
-- `enforce` with an empty `MCP_CF_ACCESS_AUD` or `CF_ACCESS_TEAM_DOMAIN` logs an ERROR at startup, and `/mcp` answers
-  503 `{"error":"MCP access check misconfigured"}` while the rest of the app keeps running.
-- `log` with either one empty logs one WARNING at startup and then checks nothing, like `off`.
+- `enforce` with an empty `MCP_CF_ACCESS_AUD`, or a `CF_ACCESS_TEAM_DOMAIN` that is empty or not a bare
+  `*.cloudflareaccess.com` hostname, logs an ERROR at startup, and `/mcp` answers 503
+  `{"error":"MCP access check misconfigured"}` while the rest of the app keeps running.
+- `log` with either one unusable logs one WARNING at startup and then checks nothing, like `off`.
 - A verified request also carries `identity_ref` (sha256[:8] of the identity) into its `tool_call` lines. Neither the
   token, its claims nor the raw identity is ever logged or used as a label.
 - `sre_assistant_mcp_http_requests_total{client, access}` counts every HTTP request to `/mcp`. `access` is `verified`,
@@ -498,8 +499,9 @@ Each SLI counts failures on every path, so each one can go red:
   definition.
 - **LLM error rate (< 1%):** `sre_assistant_llm_calls_total{status="error"}` over all LLM calls. The LangGraph path
   counts each model call through `on_llm_end` / `on_llm_error`. The SDK path counts one call per request: `error` when
-  the SDK returns no `ResultMessage`, returns one with `is_error`, or raises (counted once, in `stream_sdk_agent`'s
-  except branch or around `invoke_sdk_agent`'s query loop); otherwise `success`. A failure to record the SDK metrics
+  the SDK returns no `ResultMessage`, returns one with `is_error`, raises, or is cancelled (the `/ask` timeout), and
+  when the OAuth token check before the query raises or is cancelled. Each is counted once, around the token check
+  and the query loop; otherwise `success`. A failure to record the SDK metrics
   logs a WARNING.
 - **Availability (> 99.5%):** the average of `sre_assistant_component_healthy`, which `/health` sets for every
   component it checks, `mcp_server` included (see [MCP Server Endpoint](#mcp-server-endpoint)).

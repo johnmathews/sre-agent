@@ -317,11 +317,35 @@ class TestEdges:
         assert "no current result" in result.detail
         assert not result.down
 
-    def test_stale_exporter_noted(self) -> None:
+    def test_stale_exporter_makes_containers_unavailable(self) -> None:
+        """Stale container data decides nothing: the source is unavailable and names what it last saw (#52)."""
         record = ContainerRecord(host="media vm", name="jellyfin", image="example/jellyfin:1", state="running")
         report = _report(record)
         report.exporter = ExporterStatus(up=0.0, last_collection=None, stale=True, reasons=["up=0"])
-        assert "exporter STALE (up=0)" in container_source(report, "1h").detail
+        result = container_source(report, "1h")
+        assert result.status == "unavailable"
+        assert result.detail == "exporter STALE (up=0); last known: media vm/jellyfin running"
+        assert not result.down and not result.degraded
+
+    def test_stale_container_data_alone_is_not_up(self) -> None:
+        record = ContainerRecord(host="media vm", name="jellyfin", image="example/jellyfin:1", state="running")
+        report = _report(record)
+        report.exporter = ExporterStatus(up=0.0, last_collection=None, stale=True, reasons=["up=0"])
+        results = {"containers": container_source(report, "1h"), "gatus": NO_MATCH}
+        assert decide(results) == ("UNKNOWN", ["no source matched", "unavailable: Containers"])
+
+    def test_stale_exited_container_is_not_down(self) -> None:
+        record = ContainerRecord(host="media vm", name="jellyfin", image="example/jellyfin:1", state="exited")
+        report = _report(record)
+        report.exporter = ExporterStatus(up=1.0, last_collection=0.0, stale=True, reasons=["last collection old"])
+        results = {"containers": container_source(report, "1h"), "gatus": OK}
+        assert decide(results) == ("UP", ["matched by Gatus", "unavailable: Containers"])
+
+    def test_stale_exporter_with_no_match_is_unavailable(self) -> None:
+        report = _report()
+        report.exporter = ExporterStatus(up=0.0, last_collection=None, stale=True, reasons=["up=0"])
+        result = container_source(report, "1h")
+        assert (result.status, result.detail) == ("unavailable", "exporter STALE (up=0)")
 
 
 class TestGatusKeyMatching:

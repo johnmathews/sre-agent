@@ -18,11 +18,11 @@ def _use_mock_settings(mock_settings: Any) -> None:
     """Automatically use mock settings for all tests in this module."""
 
 
-def _active(job: str, instance: str, health: str, error: str = "") -> dict[str, Any]:
+def _active(job: str, instance: str, health: str, error: str = "", pool: str | None = None) -> dict[str, Any]:
     return {
         "discoveredLabels": {},
         "labels": {"job": job, "instance": instance, "hostname": instance.split(":")[0]},
-        "scrapePool": job,
+        "scrapePool": pool or job,
         "scrapeUrl": f"http://{instance}/metrics",
         "globalUrl": f"http://{instance}/metrics",
         "lastError": error,
@@ -57,21 +57,24 @@ class TestScrapeTargets:
         assert "healthy-host" not in result
 
     @respx.mock
-    async def test_job_filter_sent_and_applied_locally(self) -> None:
+    async def test_job_filter_matches_the_job_label_not_the_scrape_pool(self) -> None:
+        """Relabelling can set ``job`` apart from the scrape pool; the filter is the label every query uses (#52)."""
         route = respx.get(URL).mock(
             return_value=httpx.Response(
                 200,
                 json=_body(
                     _active("node", "a-host:9100", "up"),
-                    _active("cadvisor", "b-host:8080", "up"),
+                    _active("node", "c-host:9100", "up", pool="node-relabelled"),
+                    _active("cadvisor", "b-host:8080", "up", pool="node"),
                 ),
             )
         )
         result = await scrape_targets.coroutine(job="node", only_down=False)  # pyright: ignore[reportOptionalCall]
-        assert route.calls.last.request.url.params["scrapePool"] == "node"
+        assert "scrapePool" not in route.calls.last.request.url.params
         assert "a-host" in result
+        assert "c-host" in result
         assert "b-host" not in result
-        assert "1 targets, 0 down across 1 jobs" in result
+        assert "2 targets, 0 down across 1 jobs" in result
 
     @respx.mock
     async def test_no_job_sends_no_scrape_pool(self) -> None:

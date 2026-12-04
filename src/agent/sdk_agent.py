@@ -5,9 +5,11 @@ the Claude Code CLI subprocess, which handles OAuth token authentication
 automatically.  The LangChain agent path is preserved for OpenAI.
 """
 
+import asyncio
+import contextlib
 import logging
 import re
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +217,20 @@ def _post_response_actions(tool_names: list[str], question: str, response_text: 
         return ""
 
 
+@contextlib.contextmanager
+def _llm_error_if_interrupted() -> Iterator[None]:
+    """Count the request's one LLM error when the block raises or is cancelled, then re-raise.
+
+    ``CancelledError`` is a ``BaseException``: the ``/ask`` timeout (``asyncio.wait_for``) cancels a query mid-flight,
+    and ``except Exception`` alone would let that request leave no LLM count at all.
+    """
+    try:
+        yield
+    except (Exception, asyncio.CancelledError):
+        record_sdk_llm_error()
+        raise
+
+
 async def invoke_sdk_agent(
     options: ClaudeAgentOptions,
     message: str,
@@ -228,7 +244,8 @@ async def invoke_sdk_agent(
     from src.agent.oauth_refresh import ensure_valid_token
 
     if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
-        await ensure_valid_token()
+        with _llm_error_if_interrupted():
+            await ensure_valid_token()
     settings = get_settings()
 
     # Rebuild system prompt with fresh timestamps each call
@@ -258,7 +275,9 @@ async def invoke_sdk_agent(
     result_msg: ResultMessage | None = None
     last_text_block = ""
 
-    try:
+    # An exception or a cancellation skips record_sdk_metrics below, so the context manager makes the request's one
+    # LLM count.
+    with _llm_error_if_interrupted():
         async for msg in query(prompt=full_prompt, options=options):
             all_messages.append(msg)
             if isinstance(msg, AssistantMessage):
@@ -269,10 +288,6 @@ async def invoke_sdk_agent(
                 result_msg = msg
                 if msg.is_error:
                     logger.warning("SDK query returned error: %s", msg.result)
-    except Exception:
-        # The exception skips record_sdk_metrics below, so this is the request's one LLM count.
-        record_sdk_llm_error()
-        raise
 
     # Prefer ResultMessage.result (the final synthesized answer) over
     # intermediate AssistantMessage text blocks (which may be "thinking" text
@@ -386,7 +401,8 @@ async def stream_sdk_agent(
 
     yield {"type": "status", "content": "Initializing..."}
     if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
-        await ensure_valid_token()
+        with _llm_error_if_interrupted():
+            await ensure_valid_token()
     settings = get_settings()
 
     # Rebuild system prompt with fresh timestamps
@@ -446,6 +462,10 @@ async def stream_sdk_agent(
                             yield {"type": "status", "content": short_text}
             elif isinstance(msg, ResultMessage):
                 result_msg = msg
+    except asyncio.CancelledError:
+        # Not an Exception, so the branch below misses it; it too returns before record_sdk_metrics.
+        record_sdk_llm_error()
+        raise
     except Exception as exc:
         logger.exception("SDK streaming failed")
         # This branch returns before record_sdk_metrics, so this is the request's one LLM count.

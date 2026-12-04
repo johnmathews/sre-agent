@@ -38,7 +38,7 @@ import re
 import tempfile
 from collections.abc import Iterator
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -464,6 +464,38 @@ def _list_conversations_inner(history_dir: str, owner: OwnerScope) -> list[Conve
         results.append(metadata)
     results.sort(key=lambda m: m["updated_at"], reverse=True)
     return results
+
+
+def prune_conversations(history_dir: str, max_age_days: int, now: datetime) -> int:
+    """Delete conversation files last updated more than ``max_age_days`` before ``now``; return how many.
+
+    ``max_age_days`` of 0 deletes nothing. A file that cannot be read or has no parseable ``updated_at`` is kept and
+    logged: retention never deletes what it cannot date. A naive timestamp is UTC. Never raises.
+    """
+    if max_age_days <= 0 or not os.path.isdir(history_dir):
+        return 0
+    cutoff = now - timedelta(days=max_age_days)
+    removed = 0
+    for filepath in glob.glob(os.path.join(history_dir, "*.json")):
+        data = _read_conversation_file(filepath)
+        raw = data.get("updated_at") if data is not None else None
+        try:
+            updated = datetime.fromisoformat(raw) if isinstance(raw, str) else None
+        except ValueError:
+            updated = None
+        if updated is None:
+            logger.warning("Retention kept a conversation file it cannot date: %s", filepath)
+            continue
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=UTC)
+        if updated >= cutoff:
+            continue
+        try:
+            os.unlink(filepath)
+            removed += 1
+        except OSError:
+            logger.exception("Retention failed to delete conversation file: %s", filepath)
+    return removed
 
 
 class SearchResult(TypedDict):

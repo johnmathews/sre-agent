@@ -679,3 +679,95 @@ class TestAgentIntegration:
             _ = await _invoke_langgraph_agent(mock_agent, "hello", session_id="s1")
 
         mock_save.assert_not_called()
+
+
+class TestPruneConversations:
+    """CONVERSATION_RETENTION_DAYS: files whose last update is older than the period are deleted (#41)."""
+
+    @staticmethod
+    def _aged(history_dir: str, session_id: str, updated_at: str) -> str:
+        save_turn(history_dir, session_id, "user", "q", "m", "anthropic")
+        path = _find_session_file(history_dir, session_id)
+        data = _read(path)
+        data["updated_at"] = updated_at
+        with open(path, "w") as f:
+            json.dump(data, f)
+        return path
+
+    def test_deletes_only_files_older_than_the_period(self, tmp_path: Any) -> None:
+        from datetime import UTC, datetime
+
+        from src.agent.history import prune_conversations
+
+        hdir = str(tmp_path)
+        now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+        old = self._aged(hdir, "old", "2026-06-01T00:00:00+00:00")
+        recent = self._aged(hdir, "recent", "2026-11-30T00:00:00+00:00")
+
+        assert prune_conversations(hdir, 90, now) == 1
+
+        assert not os.path.exists(old)
+        assert os.path.exists(recent)
+
+    def test_keeps_files_it_cannot_date(self, tmp_path: Any) -> None:
+        from datetime import UTC, datetime
+
+        from src.agent.history import prune_conversations
+
+        hdir = str(tmp_path)
+        undated = self._aged(hdir, "undated", "not a time")
+        corrupt = os.path.join(hdir, "2026-01-01_000000_corrupt.json")
+        with open(corrupt, "w") as f:
+            f.write("{not json")
+
+        assert prune_conversations(hdir, 1, datetime(2026, 12, 5, tzinfo=UTC)) == 0
+
+        assert os.path.exists(undated)
+        assert os.path.exists(corrupt)
+
+    def test_zero_days_or_missing_dir_deletes_nothing(self, tmp_path: Any) -> None:
+        from datetime import UTC, datetime
+
+        from src.agent.history import prune_conversations
+
+        hdir = str(tmp_path)
+        old = self._aged(hdir, "old", "2020-01-01T00:00:00+00:00")
+        now = datetime(2026, 12, 5, tzinfo=UTC)
+
+        assert prune_conversations(hdir, 0, now) == 0
+        assert os.path.exists(old)
+        assert prune_conversations(str(tmp_path / "missing"), 30, now) == 0
+
+    def test_naive_timestamp_is_utc(self, tmp_path: Any) -> None:
+        from datetime import UTC, datetime
+
+        from src.agent.history import prune_conversations
+
+        hdir = str(tmp_path)
+        old = self._aged(hdir, "naive", "2026-01-01T00:00:00")
+
+        assert prune_conversations(hdir, 30, datetime(2026, 12, 5, tzinfo=UTC)) == 1
+        assert not os.path.exists(old)
+
+
+class TestRetentionSetting:
+    def _settings(self, **overrides: Any) -> Any:
+        from src.config import Settings
+
+        base: dict[str, Any] = {
+            "prometheus_url": "http://prometheus.test:9090",
+            "grafana_url": "http://grafana.test:3000",
+            "grafana_service_account_token": "glsa_test_fake",
+            "llm_provider": "openai",
+            "openai_api_key": "sk-test-fake",
+        }
+        return Settings(**{**base, **overrides})
+
+    def test_defaults_to_keeping_everything(self) -> None:
+        assert self._settings().conversation_retention_days == 0
+
+    def test_negative_is_refused(self) -> None:
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="conversation_retention_days"):
+            self._settings(conversation_retention_days=-1)

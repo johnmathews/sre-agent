@@ -1,8 +1,11 @@
 """Unit tests for the shared no-tools model call ``src.agent.llm.ask_text`` (chat model stubbed)."""
 
+import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
 
 from src.agent import llm as llm_mod
@@ -150,16 +153,116 @@ def test_accepts_sampling_params(model: str, accepts: bool) -> None:
     assert llm_mod.accepts_sampling_params(model) is accepts
 
 
-def test_anthropic_chat_omits_temperature_for_models_that_reject_it() -> None:
-    chat = llm_mod.create_anthropic_chat("sk-ant-api-fake", "claude-sonnet-5-5", temperature=0.0, max_tokens=10)
-    payload = chat._get_request_payload([("human", "hi")])  # pyright: ignore[reportPrivateUsage]
-    assert "temperature" not in payload
+_MESSAGE_OK = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-4-5",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
 
 
-def test_anthropic_chat_keeps_temperature_for_older_models() -> None:
-    chat = llm_mod.create_anthropic_chat("sk-ant-api-fake", "claude-opus-4-6", temperature=0.0, max_tokens=10)
-    payload = chat._get_request_payload([("human", "hi")])  # pyright: ignore[reportPrivateUsage]
-    assert payload["temperature"] == 0.0
+def _sent_requests(api_key: str, model: str = "claude-sonnet-4-5") -> list[httpx2.Request]:
+    """The requests one sync and one async call through ``create_anthropic_chat`` put on the wire.
+
+    anthropic 2.x sends through httpx2, which respx does not intercept, so the SDK's own clients get a mock
+    transport: nothing leaves the machine, and an unexpected URL fails the test.
+    """
+    sent: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == "https://api.anthropic.com/v1/messages"
+        sent.append(request)
+        return httpx2.Response(200, json=_MESSAGE_OK)
+
+    chat = llm_mod.create_anthropic_chat(api_key, model, temperature=0.0, max_tokens=10)
+    # The SDK clients ChatAnthropic built; create_anthropic_chat has already set their headers.
+    sync_client = chat._client  # pyright: ignore[reportPrivateUsage]
+    async_client = chat._async_client  # pyright: ignore[reportPrivateUsage]
+    sync_client._client = httpx2.Client(transport=httpx2.MockTransport(handler))  # pyright: ignore[reportPrivateUsage]
+    async_client._client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))  # pyright: ignore[reportPrivateUsage]
+    chat.invoke("hi")
+    asyncio.run(chat.ainvoke("hi"))
+    assert len(sent) == 2
+    return sent
+
+
+def _sent_headers(api_key: str) -> httpx2.Headers:
+    """The headers on the wire; the sync and async clients must agree."""
+    sync_req, async_req = _sent_requests(api_key)
+    for name in ("x-api-key", "authorization", "anthropic-beta", "x-app"):
+        assert sync_req.headers.get(name) == async_req.headers.get(name), name
+    return sync_req.headers
+
+
+@pytest.mark.parametrize("env_key", [None, "sk-ant-api-from-env"])
+def test_oauth_token_is_sent_as_bearer_with_no_api_key(monkeypatch: pytest.MonkeyPatch, env_key: str | None) -> None:
+    # An OAuth token is rejected if any X-Api-Key goes with it, including one the SDK reads from the environment.
+    if env_key is None:
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", env_key)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    headers = _sent_headers("sk-ant-oat01-fake")
+    assert headers["authorization"] == "Bearer sk-ant-oat01-fake"
+    assert "x-api-key" not in headers
+    assert "oauth-2025-04-20" in headers["anthropic-beta"]
+    assert headers["x-app"] == "cli"
+
+
+def test_api_key_is_sent_as_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    # anthropic 2.x sends an API key as a Bearer token; X-Api-Key is gone.
+    headers = _sent_headers("sk-ant-api03-fake")
+    assert headers["authorization"] == "Bearer sk-ant-api03-fake"
+    assert "x-api-key" not in headers
+
+
+def test_anthropic_chat_sends_no_temperature_to_models_that_reject_it() -> None:
+    for request in _sent_requests("sk-ant-api03-fake", model="claude-sonnet-5-5"):
+        assert "temperature" not in json.loads(request.content)
+
+
+def test_anthropic_chat_sends_temperature_to_older_models() -> None:
+    for request in _sent_requests("sk-ant-api03-fake", model="claude-opus-4-6"):
+        assert json.loads(request.content)["temperature"] == 0.0
+
+
+def _wire_error(outcome: int | Exception) -> Exception:
+    """What ``ChatAnthropic.invoke`` raises when the API answers ``outcome`` (a status or a transport error)."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx2.Response(outcome, json={"type": "error", "error": {"type": "x", "message": "x"}})
+
+    chat = llm_mod.create_anthropic_chat("sk-ant-api03-fake", "claude-sonnet-4-5", temperature=0.0, max_tokens=10)
+    client = chat._client  # pyright: ignore[reportPrivateUsage]
+    client._client = httpx2.Client(transport=httpx2.MockTransport(handler))  # pyright: ignore[reportPrivateUsage]
+    client.max_retries = 0  # the SDK's own retries would only add sleeps here
+    with pytest.raises(Exception) as caught:
+        chat.invoke("hi")
+    return caught.value
+
+
+@pytest.mark.parametrize(
+    ("outcome", "retryable"),
+    [
+        (429, True),
+        (503, True),
+        (529, True),
+        (401, False),
+        (400, False),
+        (httpx2.ConnectError("refused"), True),
+        (httpx2.ReadTimeout("slow"), True),
+    ],
+)
+def test_wire_errors_from_the_sdk_classify_for_retry(outcome: int | Exception, retryable: bool) -> None:
+    # anthropic 2.x raises from httpx2, not httpx: the classifier must still see those errors through LangChain.
+    assert llm_mod._is_retryable_llm_error(_wire_error(outcome)) is retryable  # pyright: ignore[reportPrivateUsage]
 
 
 def _sdk_errors() -> list[tuple[str, Exception, bool]]:

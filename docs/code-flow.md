@@ -312,9 +312,10 @@ create_anthropic_chat(api_key, model, temperature, max_tokens)
      - anthropic-beta: claude-code-20250219,oauth-2025-04-20
      - user-agent: claude-cli/2.1.62
      - x-app: cli
-  2. Construct ChatAnthropic with placeholder api_key + headers
-  3. Post-construction: inject Omit() into _custom_headers["X-Api-Key"]
-     on both sync and async clients to suppress the placeholder
+  2. Construct ChatAnthropic with a placeholder api_key + those headers.
+     The SDK (anthropic 2.x) merges custom headers last, so the token's
+     Authorization wins over the placeholder's; it sends no X-Api-Key.
+     The placeholder keeps the SDK off ANTHROPIC_API_KEY and ambient credentials.
 ```
 
 `build_agent()` also prepends `"You are Claude Code, Anthropic's official CLI for Claude."` to the system prompt when

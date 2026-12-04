@@ -68,9 +68,11 @@ def create_anthropic_chat(
       - ``user-agent`` matching Claude Code (``claude-cli/{version}``)
       - ``x-app: cli``
 
-    ChatAnthropic doesn't expose the SDK's ``auth_token`` param, so we set
-    the required headers via ``default_headers`` and suppress the placeholder
-    ``x-api-key`` header with the SDK's ``Omit`` sentinel.
+    The anthropic SDK (2.x) sends any credential as ``Authorization: Bearer``
+    and never an ``X-Api-Key``. The token goes in ``default_headers``, which
+    the SDK merges last, so it wins over the Bearer header the placeholder
+    ``api_key`` produces. The placeholder stays so the SDK never falls back to
+    ``ANTHROPIC_API_KEY`` or other ambient credentials.
     """
     kwargs: dict[str, Any] = {
         "model": model,
@@ -90,21 +92,7 @@ def create_anthropic_chat(
     else:
         kwargs["api_key"] = SecretStr(api_key)
 
-    llm = ChatAnthropic(**kwargs)  # pyright: ignore[reportCallIssue]
-
-    if is_oauth:
-        # Suppress the placeholder x-api-key header.  The SDK's
-        # default_headers property merges auth_headers (X-Api-Key from
-        # api_key) with _custom_headers (our default_headers).  Injecting
-        # Omit() into _custom_headers makes _merge_mappings strip the
-        # X-Api-Key entry so only the Authorization: Bearer header is sent.
-        from anthropic._types import Omit  # pyright: ignore[reportPrivateUsage]
-
-        omit: Any = Omit()
-        for client in (llm._client, llm._async_client):
-            client._custom_headers["X-Api-Key"] = omit  # type: ignore[index]  # pyright: ignore[reportPrivateUsage]
-
-    return llm
+    return ChatAnthropic(**kwargs)  # pyright: ignore[reportCallIssue]
 
 
 def create_llm(

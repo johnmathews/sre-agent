@@ -131,3 +131,73 @@ test.describe('iOS viewport / safe-area handling', () => {
     expect(rightGap).toBeGreaterThanOrEqual(16)
   })
 })
+
+// iOS Safari scrolls the whole page up to keep the composer above the keyboard,
+// and often leaves it there after the keyboard closes. The header then sits
+// under the status bar, which iOS blurs and which takes the taps, so the
+// sidebar button cannot be pressed. The app puts the page back at the top.
+test.describe('page scroll left behind by the iOS keyboard', () => {
+  async function scrollPageLikeIos(page: import('@playwright/test').Page): Promise<void> {
+    await page.evaluate(() => {
+      // Headless pages fit the viewport exactly and honour `overflow: hidden`; iOS Safari
+      // scrolls the page for a focused field regardless. Give the document room to scroll and
+      // lift the overflow, so the browser can do what iOS does.
+      document.documentElement.style.overflow = 'visible'
+      document.body.style.overflow = 'visible'
+      const spacer = document.createElement('div')
+      spacer.style.height = '400px'
+      document.body.appendChild(spacer)
+      window.scrollTo(0, 60)
+    })
+  }
+
+  test('the page itself cannot scroll', async ({ page }) => {
+    await mockBackend(page)
+    await page.goto('/')
+    const overflow = await page.evaluate(() => [
+      getComputedStyle(document.documentElement).overflow,
+      getComputedStyle(document.body).overflow,
+    ])
+    expect(overflow).toEqual(['hidden', 'hidden'])
+  })
+
+  test('the page returns to the top when the composer loses focus', async ({ page }) => {
+    await mockBackend(page)
+    await page.goto('/')
+
+    const input = page.getByPlaceholder('Ask about your infrastructure…')
+    await input.focus()
+    await scrollPageLikeIos(page)
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
+
+    await input.blur()
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0)
+    const menu = await page.getByRole('button', { name: 'Open sidebar' }).boundingBox()
+    expect(menu).not.toBeNull()
+    expect(menu!.y).toBeGreaterThanOrEqual(0)
+  })
+
+  test('the page returns to the top when the keyboard closes', async ({ page }) => {
+    await mockBackend(page)
+    await page.goto('/')
+
+    // The composer takes focus once the chat mounts; closing the keyboard leaves nothing focused.
+    const input = page.getByPlaceholder('Ask about your infrastructure…')
+    await expect(input).toBeFocused()
+    await input.blur()
+    await scrollPageLikeIos(page)
+    await page.evaluate(() => window.visualViewport?.dispatchEvent(new Event('resize')))
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0)
+  })
+
+  test('the page is left alone while the composer has focus', async ({ page }) => {
+    await mockBackend(page)
+    await page.goto('/')
+
+    await page.getByPlaceholder('Ask about your infrastructure…').focus()
+    await scrollPageLikeIos(page)
+    await page.evaluate(() => window.visualViewport?.dispatchEvent(new Event('resize')))
+    await page.waitForTimeout(300)
+    expect(await page.evaluate(() => window.scrollY)).toBe(60)
+  })
+})

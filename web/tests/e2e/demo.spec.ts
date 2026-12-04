@@ -5,7 +5,7 @@ import { mockBackend } from './fixtures'
 // account-only parts of the app hidden. The owner picked the layout from a mockup (W12c): the demo
 // sits under an "or" on the sign-in card, and a banner over the chat says it is a demo.
 
-const BANNER = 'Demo: the answers come from a made-up homelab'
+const BANNER = 'Demo: the answers come from a demo homelab modelled on my real homelab'
 
 async function openSidebar(page: Page) {
   const open = page.getByRole('button', { name: 'Open sidebar' })

@@ -215,8 +215,8 @@ function handleKeydown(e: KeyboardEvent) {
       v-if="auth.demo"
       class="border-b border-blue-200 bg-blue-50 px-4 py-2 text-sm text-blue-900 dark:border-blue-900 dark:bg-blue-950 dark:text-blue-100"
     >
-      Demo: the answers come from a made-up homelab. Each question starts fresh, then the demo forgets it. Up to 10
-      questions a day.
+      Demo: the answers come from a demo homelab modelled on my real homelab, to avoid leaking confidential data. Up
+      to 10 questions a day.
     </p>
 
     <!-- Scrollable message area -->

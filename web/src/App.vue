@@ -51,13 +51,38 @@ function checkMobile() {
 // If a future iOS version regresses dvh handling, restore the observer
 // behind a feature check rather than reverting wholesale.
 
+// iOS Safari scrolls the whole page up to keep a focused field above the
+// keyboard, and often leaves it scrolled after the keyboard closes. The app
+// lays itself out in 100dvh and never needs the page to scroll, so a scrolled
+// page only pushes the header under the status bar, where iOS blurs it and
+// takes the taps (the sidebar button stops working). Once nothing is being
+// typed in, put the page back at the top. While a field has focus, leave the
+// scroll to iOS, which needs it to keep the field visible.
+function isEditing(): boolean {
+  const el = document.activeElement
+  return el instanceof HTMLElement && (el.isContentEditable || el.matches('input, textarea, select'))
+}
+
+function resetPageScroll() {
+  if (!isEditing() && (window.scrollX !== 0 || window.scrollY !== 0)) window.scrollTo(0, 0)
+}
+
+function onFocusOut() {
+  // Focus moves after focusout fires; check once it has settled.
+  window.setTimeout(resetPageScroll, 0)
+}
+
 onMounted(() => {
   checkMobile()
   window.addEventListener('resize', checkMobile)
+  document.addEventListener('focusout', onFocusOut)
+  window.visualViewport?.addEventListener('resize', resetPageScroll)
 })
 
 onUnmounted(() => {
   window.removeEventListener('resize', checkMobile)
+  document.removeEventListener('focusout', onFocusOut)
+  window.visualViewport?.removeEventListener('resize', resetPageScroll)
   document.removeEventListener('mousemove', onDrag)
   document.removeEventListener('mouseup', stopDrag)
 })

@@ -578,12 +578,16 @@ Check whether a metric value is within the normal range based on computed baseli
 Search operational runbooks for procedures, troubleshooting steps, and architecture docs.
 
 - **Input:** `query` (string), `num_results` (int, default 4, 1–10)
+- **Description:** built at startup from the documents the index is built from (`runbooks/` and each
+  `EXTRA_DOCS_DIRS` entry): it names how many there are and lists each one's title (its first H1, else its file name).
 - **Example questions:** "How do I restart the DNS stack?", "What's the procedure for NFS issues?"
 - **Returns:** Relevant runbook chunks, each headed with its source, title, section and relevance score
-- **Errors:** No match returns a "no relevant runbook content" message. A store that has not been built yet (the server
-  builds it at startup), an unreadable store or a failed embedding call returns `Runbook search failed (<class>): ...`,
-  and `/health` marks `vector_store` unhealthy when the store is missing or empty. A search that races a rebuild
-  retries once on the new collection.
+- **Errors:** No match in a populated index returns a "no relevant runbook content" answer. Every failure raises
+  `ToolException`, so `/mcp` returns an `isError` result and the call counts as an error: an index not built yet
+  (`the runbook index is not built yet`), an empty index (`the runbook index is empty`), and an unreadable store or a
+  failed embedding call (`Runbook search failed (<class>): ...`). The chat agent gets the same message as text.
+  `/health` marks `vector_store` unhealthy when the store is missing or empty. A search that races a rebuild retries
+  once on the new collection.
 
 ## Conversation History (MCP server only)
 

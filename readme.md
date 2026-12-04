@@ -322,6 +322,11 @@ sorts each push into the server's files (`src/`, `scripts/`, `runbooks/`, `pypro
    least 10 tools) and the bundled Claude CLI. If it fails then the job prints the container logs and pushes nothing.
 4. **web-build** runs on pushes to `main` that changed `web/`, after `web-test` passes. It pushes
    `ghcr.io/johnmathews/sre-webapp:latest` and `:sha-<commit>`.
+5. **audit** runs on every push and pull request: `pip-audit` on the exported `uv.lock` and `npm audit --omit=dev` in
+   `web/`. It fails when an advisory has a fixed release and lists the ones that have none. Neither image waits for it.
+
+Dependabot (`.github/dependabot.yml`) opens one grouped pull request a week for each of `uv` and `npm` (`web/`), with
+minor and patch updates only. Majors stay behind the caps in `pyproject.toml` (see `docs/dependencies.md`).
 
 The home server's What's Up Docker (WUD) redeploys each `:latest` about a minute after a push, so `main` reaches
 production only through these gates. A UI-only push leaves the server, and `/mcp`, running.

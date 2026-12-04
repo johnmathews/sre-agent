@@ -1010,6 +1010,9 @@ The web UI follows the same pattern: a push that touched `web/` runs `web-test` 
 `web-build` pushes `ghcr.io/johnmathews/sre-webapp:latest` and `:sha-<commit>` from `web/`, and WUD redeploys
 `sre-webapp`. A UI-only push does not restart the server, so `/mcp` stays up.
 
+A separate `audit` job checks both dependency trees for known advisories on every push and pull request. Neither
+image waits for it, so an advisory published upstream does not hold back a deploy (`docs/dependencies.md`).
+
 ### Request path
 
 - MCP clients call `https://<sre-mcp-host>/mcp`. Cloudflare Access admits the caller, then Cloudflare Tunnel carries

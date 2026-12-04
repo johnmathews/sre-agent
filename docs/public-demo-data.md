@@ -45,7 +45,7 @@ output through, so only real output shows what a visitor would see.
 | Proxmox guest list, node status, tasks | Guest names, sizes, kernel versions, task history: the topology, nothing personal | Topology only |
 | Grafana alerts and rules | Alert text is generic, but alert labels repeat whatever the failing groups carry | Inherits the above |
 | PBS | Backup groups, counts and times | Safe |
-| Runbook search | Text from `runbooks/`, already public in this repository. A cleanup of `runbooks/` is pending | Nothing beyond the public repo |
+| Runbook search | Text from `runbooks/`, which was public in this repository at the time. The demo refuses this tool, and since 2026-12-05 the homelab runbooks are private (#39) | Nothing beyond the public repo |
 | Documentation MCP | Not sampled. It indexes journals and notes from many repositories, and `reindex` writes | Off by design |
 | Conversations, memory | Other users' questions and answers | Off by design |
 

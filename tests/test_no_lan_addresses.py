@@ -1,8 +1,9 @@
 """Guard: tracked files hold no LAN address and no private root domain (public repo).
 
-``runbooks/`` and ``uv.lock`` are skipped (runbooks wait for a separate cleanup issue). The private root domain is
-never written here: the test compares the SHA-256 of every adjacent label pair of each domain-like token (lower-cased,
-regex-escaped dots such as ``\\.`` and ``[.]`` undone) against ``DOMAIN_DIGEST``. A failure names file:line only.
+``uv.lock`` is skipped. The homelab runbooks live in the private home-server repo (#39), so ``runbooks/`` is scanned
+like everything else. The private root domain is never written here: the test compares the SHA-256 of every adjacent
+label pair of each domain-like token (lower-cased, regex-escaped dots such as ``\\.`` and ``[.]`` undone) against
+``DOMAIN_DIGEST``. A failure names file:line only.
 """
 
 import hashlib
@@ -17,7 +18,7 @@ REPO = Path(__file__).resolve().parent.parent
 LAN_IP = re.compile(r"192\.168\.\d+\.\d+")
 DOMAIN_TOKEN = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
 DOMAIN_DIGEST = "3b5164e9562708835c165145fa32285a4ab9e6d33661fee414cb7dc383f4b67b"
-SKIP_PREFIXES = ("runbooks/", "uv.lock")
+SKIP_PREFIXES = ("uv.lock",)
 
 
 ESCAPED_DOT = re.compile(r"\\+\.|\[\.\]")

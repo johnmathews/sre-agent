@@ -73,6 +73,13 @@ test.describe('public demo', () => {
     )
   })
 
+  test('a limit of one reads "question"', async ({ page }) => {
+    await mockBackend(page, { demoSession: true, demoAvailable: true })
+    await serveDemoLimit(page, 1)
+    await page.goto('/')
+    await expect(page.getByText(BANNER)).toContainText('Up to 1 question a day.')
+  })
+
   test('the banner leaves the limit out when the server does not say it', async ({ page }) => {
     await mockBackend(page, { demoSession: true, demoAvailable: true })
     await serveDemoLimit(page, null)

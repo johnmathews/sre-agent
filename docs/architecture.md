@@ -701,7 +701,7 @@ src/memory/
 ├── __init__.py
 ├── store.py        # Connection management, schema init, typed CRUD (4 tables)
 ├── models.py       # TypedDicts: ReportRecord, IncidentRecord, BaselineRecord, QueryPatternRecord
-├── tools.py        # 4 LangChain tools + get_memory_tools() for conditional registration
+├── tools.py        # 4 LangChain tools, registered through TOOL_SPECS
 ├── context.py      # Build-time & per-request context: enrichment, incident suggestion
 └── baselines.py    # Metric baseline computation from Prometheus
 ```

@@ -64,7 +64,7 @@ def _prometheus(replies: dict[str, Reply]) -> respx.Route:
         if query.startswith(f"avg_over_time({GATUS_NOW}["):
             key = "gatus_ratio"
         elif query.startswith("increase(container_restart_count"):
-            key = "restarts_24h"  # the restart window follows service_health's window
+            key = "restarts_in_window"  # the restart window follows service_health's window
         else:
             key = by_query.get(query, query)
         return _answer(replies.get(key, []))
@@ -89,7 +89,7 @@ def _healthy_jellyfin() -> dict[str, Reply]:
         "state": [(_exporter("media vm", "jellyfin"), 1.0)],
         "health": [(_exporter("media vm", "jellyfin"), 1.0)],
         "restarts": [(_exporter("media vm", "jellyfin"), 0.0)],
-        "restarts_24h": [(_exporter("media vm", "jellyfin"), 0.0)],
+        "restarts_in_window": [(_exporter("media vm", "jellyfin"), 0.0)],
         "exporter_up": [({"job": "container-status"}, 1.0)],
         "last_collection": [({"job": "container-status"}, time.time() - 20)],
         PROBES: [({"instance": "https://jellyfin.example.com", "job": "blackbox_public"}, 1.0)],
@@ -147,7 +147,7 @@ class TestServiceHealth:
     async def test_verdict_degraded_on_restart(self) -> None:
         replies = _healthy_jellyfin()
         replies["restarts"] = [(_exporter("media vm", "jellyfin"), 3.0)]
-        replies["restarts_24h"] = [(_exporter("media vm", "jellyfin"), 1.0)]
+        replies["restarts_in_window"] = [(_exporter("media vm", "jellyfin"), 1.0)]
         _prometheus(replies)
         _grafana([])
         _loki([])
@@ -208,7 +208,7 @@ class TestServiceHealth:
     @respx.mock
     async def test_failed_source_reported_not_dropped(self) -> None:
         replies = _healthy_jellyfin()
-        replies["restarts_24h"] = [(_exporter("media vm", "jellyfin"), 2.0)]
+        replies["restarts_in_window"] = [(_exporter("media vm", "jellyfin"), 2.0)]
         _prometheus(replies)
         _grafana([])
         _loki(httpx.Response(500, text="too many outstanding requests"))
@@ -344,7 +344,7 @@ class TestServiceHealth:
     @respx.mock
     async def test_restart_window_follows_window(self) -> None:
         replies = _healthy_jellyfin()
-        replies["restarts_24h"] = [(_exporter("media vm", "jellyfin"), 1.0)]
+        replies["restarts_in_window"] = [(_exporter("media vm", "jellyfin"), 1.0)]
         prom = _prometheus(replies)
         _grafana([])
         _loki([])

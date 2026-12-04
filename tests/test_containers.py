@@ -37,7 +37,7 @@ def _results(**overrides: list[Sample] | BaseException) -> dict[str, list[Sample
         "state": [],
         "health": [],
         "restarts": [],
-        "restarts_24h": [],
+        "restarts_in_window": [],
         "outdated": [],
         "image_info": [],
         "start_time": [],
@@ -74,10 +74,10 @@ class TestInput:
 
 class TestProblems:
     def test_running_healthy_has_no_problems(self) -> None:
-        assert _record("app", health="healthy", restarts_24h=0, outdated=False).problems == []
+        assert _record("app", health="healthy", restarts_in_window=0, outdated=False).problems == []
 
     def test_each_problem_named(self) -> None:
-        record = _record("app", state="exited", health="unhealthy", restarts_24h=2, outdated=True)
+        record = _record("app", state="exited", health="unhealthy", restarts_in_window=2, outdated=True)
         assert record.problems == ["not running", "unhealthy", "2 restarts in 24h", "outdated image"]
 
 
@@ -180,7 +180,7 @@ class TestFormat:
             "app",
             health="healthy",
             restart_count=3,
-            restarts_24h=0,
+            restarts_in_window=0,
             started_at=NOW_TS - 7200,
             current_version="1.0",
         )

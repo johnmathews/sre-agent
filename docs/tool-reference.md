@@ -185,7 +185,7 @@ Report Docker container state across hosts from the container-status exporter, w
 - **For other tools:** `collect_containers(host=None, name=None, restart_window_seconds=86400)` in
   `src/agent/tools/containers.py` returns the same data as records (`ContainerReport`), never raises for an HTTP or
   response error, and lists failed sources in `unavailable`. `restart_window_seconds` sets the window of the restart
-  delta (`restarts_24h` on each record). `container_status` keeps 24h; `service_health` passes its own window.
+  delta (`restarts_in_window` on each record). `container_status` keeps 24h; `service_health` passes its own window.
 
 ## Grafana Alerting (always enabled)
 

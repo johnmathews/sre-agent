@@ -36,14 +36,14 @@ _EXPORTER = '{job="container-status"}'
 def queries(restart_window_seconds: int = DEFAULT_RESTART_WINDOW_SECONDS) -> dict[str, str]:
     """The instant queries ``collect_containers`` runs concurrently, by source key.
 
-    ``restarts_24h`` counts restarts over ``restart_window_seconds`` (24h unless a caller such as
+    ``restarts_in_window`` counts restarts over ``restart_window_seconds`` (24h unless a caller such as
     ``service_health`` passes its own window).
     """
     return {
         "state": f"container_state{_EXPORTER}",
         "health": f"container_health{_EXPORTER}",
         "restarts": f"container_restart_count{_EXPORTER}",
-        "restarts_24h": f"increase(container_restart_count{_EXPORTER}[{restart_window_seconds}s])",
+        "restarts_in_window": f"increase(container_restart_count{_EXPORTER}[{restart_window_seconds}s])",
         "outdated": f"container_image_outdated{_EXPORTER}",
         "image_info": f"container_image_info{_EXPORTER}",
         "start_time": 'container_start_time_seconds{name!=""}',
@@ -59,7 +59,7 @@ SOURCE_LABELS: dict[str, str] = {
     "state": "container_state",
     "health": "container_health",
     "restarts": "container_restart_count",
-    "restarts_24h": "restarts in 24h",
+    "restarts_in_window": "restarts in the window",
     "outdated": "container_image_outdated",
     "image_info": "container_image_info",
     "start_time": "start time (cadvisor)",
@@ -128,7 +128,7 @@ class ContainerRecord:
     state: str
     health: str | None = None
     restart_count: int | None = None
-    restarts_24h: int | None = None  # over the report's restart_window_seconds (24h by default)
+    restarts_in_window: int | None = None  # over the report's restart_window_seconds (24h by default)
     outdated: bool | None = None
     image_status: str | None = None
     current_version: str | None = None
@@ -143,8 +143,8 @@ class ContainerRecord:
             found.append("not running")
         if self.health == "unhealthy":
             found.append("unhealthy")
-        if self.restarts_24h:
-            found.append(f"{self.restarts_24h} restart{'s' if self.restarts_24h != 1 else ''} in 24h")
+        if self.restarts_in_window:
+            found.append(f"{self.restarts_in_window} restart{'s' if self.restarts_in_window != 1 else ''} in 24h")
         if self.outdated:
             found.append("outdated image")
         return found
@@ -175,7 +175,7 @@ class ContainerReport:
     - ``unknown_host``: a host filter was given and matches no known host.
     - ``unavailable``: failed sources, ``{source key: reason}``; keys are those of ``QUERIES``.
     - ``exporter``: whether the data is current.
-    - ``restart_window_seconds``: the window ``ContainerRecord.restarts_24h`` counts over.
+    - ``restart_window_seconds``: the window ``ContainerRecord.restarts_in_window`` counts over.
     """
 
     containers: list[ContainerRecord]
@@ -316,9 +316,9 @@ def build_report(
     for key, (_, value) in _by_key(_ok(results, "restarts")).items():
         if key in records:
             records[key].restart_count = round(value)
-    for key, (_, value) in _by_key(_ok(results, "restarts_24h")).items():
+    for key, (_, value) in _by_key(_ok(results, "restarts_in_window")).items():
         if key in records:
-            records[key].restarts_24h = max(0, round(value))  # increase() extrapolates: 2.04 means 2
+            records[key].restarts_in_window = max(0, round(value))  # increase() extrapolates: 2.04 means 2
     for key, (_, value) in _by_key(_ok(results, "outdated")).items():
         if key in records:
             records[key].outdated = value >= 1
@@ -369,7 +369,7 @@ async def collect_containers(
 
     ``host`` matches through ``host_key`` (``"media"`` finds ``"media vm"``); ``name`` is a
     case-insensitive substring of the container name. ``now`` defaults to the current UTC time.
-    ``restart_window_seconds`` sets the window ``restarts_24h`` counts over (default 24h).
+    ``restart_window_seconds`` sets the window ``restarts_in_window`` counts over (default 24h).
     """
     if restart_window_seconds < 1:
         raise ValueError(f"restart_window_seconds must be at least 1, got {restart_window_seconds}")
@@ -390,8 +390,8 @@ def _container_line(record: ContainerRecord, now: datetime) -> str:
     parts = [record.state + (f", {record.health}" if record.health else "")]
     if record.restart_count is not None:
         restarts = f"restarts {record.restart_count}"
-        if record.restarts_24h:
-            restarts += f" (+{record.restarts_24h} in 24h)"
+        if record.restarts_in_window:
+            restarts += f" (+{record.restarts_in_window} in 24h)"
         parts.append(restarts)
     if record.started_at is not None:
         parts.append(f"started {format_utc(record.started_at)} ({format_age(record.started_at, now)})")

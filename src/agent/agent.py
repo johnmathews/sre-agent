@@ -377,15 +377,6 @@ def _summarize_tool_input(tool_name: str, tool_input: Any) -> str:
         val = tool_input["search_term"]
         if isinstance(val, str) and val:
             return f"`{val}`"
-    if "pattern" in tool_input:
-        val = tool_input["pattern"]
-        if isinstance(val, str) and val:
-            return f"`{val}`"
-    # For dashboard lookups
-    if "uid" in tool_input:
-        val = tool_input["uid"]
-        if val:
-            return f"uid={val}"
     # For guest config
     if "vmid" in tool_input:
         val = tool_input["vmid"]

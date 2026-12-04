@@ -411,9 +411,17 @@ class TestSummarizeToolInput:
         result = _summarize_tool_input("prometheus_search_metrics", {"search_term": "cpu"})
         assert result == "`cpu`"
 
-    def test_uid_field(self) -> None:
-        result = _summarize_tool_input("grafana_get_dashboard", {"uid": "abc123"})
-        assert result == "uid=abc123"
+    def test_no_summary_for_arguments_no_tool_takes(self) -> None:
+        """``pattern`` and ``uid`` were dead branches: no registered tool takes either (#53)."""
+        assert _summarize_tool_input("grafana_get_dashboard", {"uid": "abc123"}) == ""
+        assert _summarize_tool_input("loki_query_logs", {"pattern": "error"}) == ""
+
+    def test_every_summarized_argument_belongs_to_a_registered_tool(self) -> None:
+        from src.agent.tool_registry import TOOL_SPECS
+
+        arguments = {name for spec in TOOL_SPECS for name in spec.tool.args}
+        for name in ("query", "search_term", "vmid"):
+            assert name in arguments, f"_summarize_tool_input reads {name!r}, which no tool takes"
 
     def test_vmid_field(self) -> None:
         result = _summarize_tool_input("proxmox_get_guest_config", {"vmid": "100"})
@@ -431,8 +439,6 @@ class TestSummarizeToolInput:
         """Empty string values must not produce empty backticks like ``."""
         assert _summarize_tool_input("x", {"query": ""}) == ""
         assert _summarize_tool_input("x", {"search_term": ""}) == ""
-        assert _summarize_tool_input("x", {"pattern": ""}) == ""
-        assert _summarize_tool_input("x", {"uid": ""}) == ""
         assert _summarize_tool_input("x", {"vmid": ""}) == ""
 
 
@@ -608,13 +614,13 @@ class TestStreamAgentRegressions:
         """Regression: _summarize_tool_input returned `` for empty/None values,
         which rendered as visible empty backticks in markdown chat UIs."""
         # Empty strings
-        for field in ("query", "search_term", "pattern"):
+        for field in ("query", "search_term", "vmid"):
             result = _summarize_tool_input("any_tool", {field: ""})
             assert "``" not in result, f"Empty backticks for {field}=''"
             assert result == ""
 
         # None values
-        for field in ("query", "search_term", "pattern", "uid", "vmid"):
+        for field in ("query", "search_term", "vmid"):
             result = _summarize_tool_input("any_tool", {field: None})
             assert "``" not in result, f"Empty backticks for {field}=None"
             assert result == ""

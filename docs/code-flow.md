@@ -657,12 +657,13 @@ scripts/run_eval.py
   -> load_eval_cases(case_ids)           # YAML files from src/eval/cases/
   -> for each case:
        run_eval_case(case, api_key, model, ...)
-         1. Build FakeSettings (real LLM key + fake infra URLs)
-         2. Patch get_settings at the 14 import sites in _SETTINGS_PATCH_SITES
+         1. Build fake Settings (Settings.model_construct: real LLM key, fake infra URLs, no .env)
+         2. Patch src.config._load_settings, so every get_settings() call returns them
          3. Disable runbook_search (no vector store needed)
          4. Set up respx mocks from case.mocks
-         5. build_agent() + agent.ainvoke() with full message history
-         6. Extract tool names from AIMessage.tool_calls
+         5. build_agent(), then ask on its path: LangGraph graph.ainvoke() (openai)
+            or the SDK's query() (anthropic; its tool server runs in-process, so the mocks answer)
+         6. Tool names from AIMessage.tool_calls (LangGraph) or ToolUseBlocks (SDK)
          7. Score tools: missing = must_call - called, forbidden = must_not_call ∩ called
          8. Judge answer: send (question, answer, rubric) to grading LLM
          9. Return EvalResult(tool_score, judge_score, answer)
@@ -671,10 +672,11 @@ scripts/run_eval.py
   -> exit(0 if all passed else 1)
 ```
 
-### Why `agent.ainvoke()` not `invoke_agent()`?
+### Why not `invoke_agent()`?
 
-`invoke_agent()` discards the message list and returns only the final text. The eval runner needs the full message list
-to extract `AIMessage.tool_calls` for deterministic tool scoring. It reimplements the 3-line answer extraction.
+`invoke_agent()` discards the message list and returns only the final text. The eval runner needs the messages to
+score tool choice deterministically, so it calls each path itself (`_ask_langgraph`, `_ask_sdk` in
+`src/eval/runner.py`) and repeats the short answer extraction. It also skips the history and memory side effects.
 
 ### Why HTTP-level mocking (not tool-function mocking)?
 

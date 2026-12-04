@@ -14,6 +14,13 @@ Two independent scoring axes — both must pass for a case to pass:
    numbered rubric. Also receives mock data summary to detect hallucination. Binary pass/fail.
 
 Key architecture details:
+- The runner asks the agent `build_agent` builds for `LLM_PROVIDER`: the LangGraph graph (`openai`) or the Claude
+  Agent SDK (`anthropic`, the path production runs). On the SDK path the tool server runs in the eval process, so the
+  case's HTTP mocks answer its tools, and the called tools come from the `ToolUseBlock`s. Until #51 (2026-12-05)
+  every case failed with `AttributeError: 'SREAgent' object has no attribute 'ainvoke'`, which is why no run is
+  recorded after 2026-03-01. The SDK path has a mocked test only; no paid run has used it yet.
+- Every `get_settings()` call during a case returns the case's fake `Settings` (one patch on
+  `src.config._load_settings`), so no tool reads the real `.env`.
 - Unmocked URLs return **503** via `router.route().mock(return_value=httpx.Response(503, ...))`.
 - `_extract_tool_calls()` captures the LLM's **requested** calls from `AIMessage.tool_calls`,
   not just successful executions. A call to a non-existent tool still appears in the list.
@@ -22,6 +29,13 @@ Key architecture details:
 - `_summarize_available_data()` builds judge context from mocks + memory_seed.
 
 ## Improvement History
+
+### 2026-12-05: the runner runs a case again (#51)
+
+`run_eval_case` called `ainvoke` on the `SREAgent` wrapper, which has none, so every case failed on both providers.
+It now asks the path's own agent. The per-module settings patch list had also missed eight modules added since
+March, whose tools would have read the real `.env`. `tests/test_eval_integration.py::TestRunEvalCase` now reaches a
+score on both paths with a mocked model and judge. No paid run yet: the owner's call.
 
 ### 2026-03-01: 26/30 → 4 fixes (judge, mock, tool description)
 

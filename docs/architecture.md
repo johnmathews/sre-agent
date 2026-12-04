@@ -26,7 +26,7 @@ The chat agent has two LLM backend paths, selected via `LLM_PROVIDER`:
   CLI as a subprocess and calls the tools through an in-process MCP server. OAuth tokens from a Claude Max/Pro
   subscription give it Opus access.
 - **OpenAI path** (`LLM_PROVIDER=openai`): a LangChain/LangGraph agent with LangChain `@tool` functions. The eval
-  framework is written against this path: it reads the LangGraph message list.
+  runner runs on either path, whichever `LLM_PROVIDER` selects (#51).
 
 Both paths share the same tool business logic, system prompt, and observability metrics.
 

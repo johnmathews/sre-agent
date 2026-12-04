@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -353,8 +356,33 @@ def demo_tools_on_fixture(demo_settings: Any) -> Iterator[None]:
             reply = await client.request(request.method, request.url.raw_path.decode(), headers=request.headers)
             return httpx.Response(reply.status_code, content=reply.content, headers=reply.headers)
 
-    with respx.mock(assert_all_called=False) as router, patch("time.time", return_value=T):
+    with respx.mock(assert_all_called=False) as router, patch("time.time", return_value=T), _tools_clock_at(T):
         router.route(host="demo-fixtures.test").mock(side_effect=to_app)
+        yield
+
+
+@contextmanager
+def _tools_clock_at(t: float) -> Iterator[None]:
+    """Freeze ``datetime.now()`` in every tool module, so ages such as "8d ago" do not drift with the real date.
+
+    The tools import ``datetime`` by name, which a ``time.time`` patch does not reach (sre-agent#72).
+    """
+
+    class _RealInstances(type):
+        """Keep ``isinstance(x, datetime)`` true for real datetimes inside the patched modules."""
+
+        def __instancecheck__(cls, obj: object) -> bool:
+            return isinstance(obj, datetime)
+
+    class _Frozen(datetime, metaclass=_RealInstances):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+            return datetime.fromtimestamp(t, tz)
+
+    with ExitStack() as stack:
+        for name, module in list(sys.modules.items()):
+            if name.startswith("src.agent.tools.") and getattr(module, "datetime", None) is datetime:
+                stack.enter_context(patch.object(module, "datetime", _Frozen))
         yield
 
 

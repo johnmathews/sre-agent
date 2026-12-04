@@ -1,6 +1,5 @@
 """Unit tests for TrueNAS tool formatting and helpers."""
 
-import ssl
 from datetime import UTC, datetime
 
 from src.agent.tools.truenas import (
@@ -26,7 +25,6 @@ from src.agent.tools.truenas import (
     _format_state,
     _format_system_status,
     _sort_newest_first,
-    _truenas_ssl_verify,
 )
 
 
@@ -475,30 +473,3 @@ class TestFormatApps:
         app_lines = [line for line in lines if line.strip().startswith("+") or line.strip().startswith("-")]
         assert "aaa" in app_lines[0]
         assert "zzz" in app_lines[1]
-
-
-class TestTruenasSslVerify:
-    def test_default_no_verify(self, mock_settings: object) -> None:
-        result = _truenas_ssl_verify()
-        assert result is False
-
-    def test_verify_with_system_ca(self, mock_settings: object) -> None:
-        mock_settings.truenas_verify_ssl = True  # type: ignore[attr-defined]
-        result = _truenas_ssl_verify()
-        assert result is True
-
-    def test_verify_with_custom_ca(self, mock_settings: object) -> None:
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(suffix=".pem", delete=False) as f:
-            f.write(b"fake cert")
-            cert_path = f.name
-
-        mock_settings.truenas_verify_ssl = True  # type: ignore[attr-defined]
-        mock_settings.truenas_ca_cert = cert_path  # type: ignore[attr-defined]
-        try:
-            result = _truenas_ssl_verify()
-            assert isinstance(result, ssl.SSLContext)
-        except ssl.SSLError:
-            # Expected — fake cert is not valid PEM
-            pass

@@ -11,6 +11,7 @@ import respx
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
+from src.agent.tools.truenas_fake import FakeTruenas
 from src.observability.metrics import COMPONENT_HEALTHY
 from tests._index_states import HEALTHY_INDEX
 
@@ -128,7 +129,7 @@ class TestHealthGauges:
         respx.get("http://prometheus.test:9090/-/healthy").mock(return_value=httpx.Response(200, text="ok"))
         respx.get("http://grafana.test:3000/api/health").mock(return_value=httpx.Response(200, json={}))
         respx.get("http://loki.test:3100/ready").mock(return_value=httpx.Response(200, text="ready"))
-        respx.get("https://truenas.test/api/v2.0/core/ping").mock(return_value=httpx.Response(200, text="pong"))
+        FakeTruenas({"core.ping": "pong"}).install()
         respx.get("https://proxmox.test:8006/api2/json/version").mock(return_value=httpx.Response(200, json={}))
         respx.get("https://pbs.test:8007/api2/json/version").mock(return_value=httpx.Response(200, json={}))
 
@@ -144,7 +145,7 @@ class TestHealthGauges:
         respx.get("http://prometheus.test:9090/-/healthy").mock(side_effect=httpx.ConnectError("connection refused"))
         respx.get("http://grafana.test:3000/api/health").mock(return_value=httpx.Response(200, json={}))
         respx.get("http://loki.test:3100/ready").mock(return_value=httpx.Response(200, text="ready"))
-        respx.get("https://truenas.test/api/v2.0/core/ping").mock(return_value=httpx.Response(200, text="pong"))
+        FakeTruenas({"core.ping": "pong"}).install()
         respx.get("https://proxmox.test:8006/api2/json/version").mock(return_value=httpx.Response(200, json={}))
         respx.get("https://pbs.test:8007/api2/json/version").mock(return_value=httpx.Response(200, json={}))
 

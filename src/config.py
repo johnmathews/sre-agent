@@ -69,9 +69,11 @@ class Settings(BaseSettings):
     proxmox_ca_cert: str = ""
     proxmox_node: str = "proxmox"
 
-    # TrueNAS SCALE API (optional — empty string means not configured)
+    # TrueNAS SCALE JSON-RPC API over wss:// (optional — empty string means not configured).
+    # truenas_url is https://host (or wss://host); truenas_username is the user the API key belongs to.
     truenas_url: str = ""
     truenas_api_key: str = ""
+    truenas_username: str = ""
     truenas_verify_ssl: bool = False
     truenas_ca_cert: str = ""
 
@@ -336,6 +338,7 @@ def demo_view(source: Any) -> Settings:
         proxmox_ca_cert="",
         truenas_url=f"{base}/truenas",
         truenas_api_key="demo",
+        truenas_username="demo",
         truenas_verify_ssl=False,
         truenas_ca_cert="",
         pbs_url=f"{base}/pbs",

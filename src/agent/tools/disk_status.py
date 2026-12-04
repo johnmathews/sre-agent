@@ -27,8 +27,8 @@ from src.agent.tools.truenas import (
     TruenasDiskEntry,
     TruenasPoolEntry,
     _extract_topology_disks,
-    _truenas_get,
 )
+from src.agent.tools.truenas_rpc import truenas_call
 from src.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -241,16 +241,16 @@ def _build_disk_lookup(disks: list[TruenasDiskEntry]) -> dict[str, TruenasDiskEn
 
 
 async def _enrich_disk_pools(disk_lookup: dict[str, TruenasDiskEntry]) -> None:
-    """Fill in missing pool assignments from /pool topology.
+    """Fill in missing pool assignments from ``pool.query`` topology.
 
-    The TrueNAS /disk endpoint may return pool as null. The /pool endpoint's
-    topology reliably maps disks to pools. This mutates disk_lookup in place.
+    TrueNAS ``disk.query`` may return pool as null. The pools' topology
+    reliably maps disks to pools. This mutates disk_lookup in place.
     """
     try:
-        pools_raw = await _truenas_get("/pool")
+        pools_raw = await truenas_call("pool.query")
         pools: list[TruenasPoolEntry] = pools_raw if isinstance(pools_raw, list) else []
     except Exception:
-        logger.warning("Could not fetch /pool for disk-to-pool mapping")
+        logger.warning("Could not fetch pool.query for disk-to-pool mapping")
         return
 
     # Build disk_name → pool_name from topology
@@ -454,14 +454,16 @@ TOOL_DESCRIPTION = (
 )
 
 
-async def _safe_truenas_disks() -> list[TruenasDiskEntry]:
-    """Fetch TrueNAS disk inventory, returning [] on failure."""
+async def _safe_truenas_disks() -> tuple[list[TruenasDiskEntry], str | None]:
+    """Fetch TrueNAS disk inventory: the disks, and the reason it is unavailable (``None`` when it is not)."""
     try:
-        disks_raw = await _truenas_get("/disk")
-        return disks_raw if isinstance(disks_raw, list) else []
+        disks_raw = await truenas_call("disk.query")
     except Exception as exc:
         logger.warning("Failed to fetch TrueNAS disk inventory (%s); showing device IDs only", exc)
-        return []
+        return [], str(exc)
+    if not isinstance(disks_raw, list):
+        return [], "unexpected TrueNAS response (expected a list)"
+    return disks_raw, None  # pyright: ignore[reportUnknownVariableType]
 
 
 async def _safe_fetch_range_data(duration_seconds: int) -> list[PrometheusSeries]:
@@ -509,7 +511,7 @@ async def hdd_power_status(
 
     range_data = await range_task
     period_stats = _compute_stats_from_data(range_data)
-    truenas_disks: list[TruenasDiskEntry] = await truenas_task if truenas_task else []
+    truenas_disks, inventory_error = await truenas_task if truenas_task else ([], None)
 
     # --- Phase 2: Build disk lookup + enrich pools (needs truenas_disks) ---
     disk_lookup: dict[str, TruenasDiskEntry] = {}
@@ -529,6 +531,8 @@ async def hdd_power_status(
 
     # --- Format current state ---
     lines: list[str] = ["HDD Power Status:\n"]
+    if inventory_error:
+        lines.append(f"TrueNAS disk inventory unavailable ({inventory_error}); showing device IDs only.\n")
 
     active_disks: list[str] = []
     standby_disks: list[str] = []

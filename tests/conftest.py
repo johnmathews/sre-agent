@@ -51,6 +51,26 @@ def _no_dotenv(request: pytest.FixtureRequest) -> Generator[None]:
         get_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_real_truenas(request: pytest.FixtureRequest) -> Generator[None]:
+    """TrueNAS tools talk JSON-RPC over a websocket, which respx cannot see. Outside e2e, every TrueNAS connection
+    goes to a fake that refuses it, unless the test installs its own ``FakeTruenas``; the real connector is restored
+    after each test."""
+    if "e2e" in request.keywords:
+        yield
+        return
+
+    from src.agent.tools import truenas_rpc
+    from src.agent.tools.truenas_fake import FakeTruenas
+
+    refusing = FakeTruenas(connect_error=ConnectionRefusedError(61, "tests never reach a real TrueNAS"))
+    previous = truenas_rpc.set_connector(refusing.connect)
+    try:
+        yield
+    finally:
+        _ = truenas_rpc.set_connector(previous)
+
+
 TEST_ACCOUNT_USERNAME = "tester"
 
 
@@ -119,6 +139,7 @@ def mock_settings() -> Generator[Any]:
             "loki_url": "http://loki.test:3100",
             "truenas_url": "https://truenas.test",
             "truenas_api_key": "1-fake-truenas-api-key",
+            "truenas_username": "sre-agent",
             "truenas_verify_ssl": False,
             "truenas_ca_cert": "",
             # SMTP / Email
@@ -199,6 +220,7 @@ def mock_settings() -> Generator[Any]:
         "src.agent.tools.pbs.get_settings",
         "src.agent.tools.loki.get_settings",
         "src.agent.tools.truenas.get_settings",
+        "src.agent.tools.truenas_rpc.get_settings",
         "src.agent.agent.get_settings",
         "src.agent.llm.get_settings",
         "src.agent.tools.disk_status.get_settings",

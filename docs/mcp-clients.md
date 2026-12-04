@@ -269,8 +269,9 @@ These tools are listed, but what they return depends on a setting or on data out
 | `what_changed` | `UPGRADE_ADVISOR_DB_PATH`, `PROXMOX_URL`, `LOKI_URL` | Each source not set prints `not configured` and the others still show. |
 | `container_status`, `service_health`, `upgrade_status` | the container-status exporter's metrics in Prometheus | The line for that source reads `unavailable: <reason>` and the rest still prints. |
 | `pbs_list_backups` without `datastore` | `PBS_DEFAULT_DATASTORE` | `No datastore specified and PBS_DEFAULT_DATASTORE is not configured. ...` |
-| `truenas_*`, and the TrueNAS part of `hdd_power_status` | an `https://` `TRUENAS_URL` | `TrueNAS URL must be https; refusing to send the API key over plain http`. |
-| `proxmox_*`, `pbs_*`, `truenas_*` | `PROXMOX_API_TOKEN`, `PBS_API_TOKEN`, `TRUENAS_API_KEY` | The group is listed on its URL alone, so a missing credential shows up as the upstream API's refusal. |
+| `truenas_*`, and the TrueNAS part of `hdd_power_status` | an `https://` (or `wss://`) `TRUENAS_URL` | `TrueNAS URL must be https (or wss); refusing to send the API key over a plain connection`. |
+| `truenas_*`, and the TrueNAS part of `hdd_power_status` | `TRUENAS_USERNAME`, the user the API key belongs to | `TRUENAS_USERNAME is not set: auth.login_ex needs the name of the TrueNAS user the API key belongs to`. |
+| `proxmox_*`, `pbs_*`, `truenas_*` | `PROXMOX_API_TOKEN`, `PBS_API_TOKEN`, `TRUENAS_API_KEY` | The group is listed on its URL alone, so a missing credential shows up as the upstream API's refusal (for TrueNAS, `TrueNAS login failed (AUTH_ERR): ...`). |
 
 ## 8. Limits and errors
 
@@ -284,7 +285,8 @@ call against the schema before the tool runs. Results are plain text, with no ou
   as `1h30m`), an RFC3339 timestamp (no zone means UTC) or Unix epoch seconds.
 - `prometheus_range_query` covers at most 90 days (the Prometheus retention), at most 11,000 points, and a step of at
   most one day. Without `step` it picks one that gives about 250 points per series.
-- Most tools give each upstream request 15 s. `truenas_snapshots` allows 30 s to count and 45 s to list.
+- Most tools give each upstream request 15 s. `truenas_snapshots` allows 30 s for each count and 45 s for the
+  listing.
 
 **Errors.** A failed call returns an MCP result with `isError: true` and one line of text. The HTTP status stays 200.
 

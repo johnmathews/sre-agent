@@ -13,6 +13,7 @@ import respx
 from fastapi.testclient import TestClient
 
 from src.agent.retrieval.index import IndexState
+from src.agent.tools.truenas_fake import FakeTruenas
 from tests._index_states import EMPTY_INDEX, HEALTHY_INDEX, MISSING_INDEX, STALE_INDEX
 from tests.conftest import TEST_ACCOUNT_USERNAME
 
@@ -163,7 +164,7 @@ class TestHealthEndpoint:
         respx.get("https://pbs.test:8007/api2/json/version").mock(
             return_value=httpx.Response(200, json={"data": {"version": "3.1.2"}})
         )
-        respx.get("https://truenas.test/api/v2.0/core/ping").mock(return_value=httpx.Response(200, text="pong"))
+        FakeTruenas({"core.ping": "pong"}).install()
 
         with patch("src.api.main.index_state", return_value=HEALTHY_INDEX):
             resp = client.get("/health")
@@ -181,7 +182,7 @@ class TestHealthEndpoint:
         respx.get("http://prometheus.test:9090/-/healthy").mock(side_effect=httpx.ConnectError("connection refused"))
         respx.get("http://grafana.test:3000/api/health").mock(return_value=httpx.Response(200, json={"database": "ok"}))
         respx.get("http://loki.test:3100/ready").mock(return_value=httpx.Response(200, text="ready"))
-        respx.get("https://truenas.test/api/v2.0/core/ping").mock(return_value=httpx.Response(200, text="pong"))
+        FakeTruenas({"core.ping": "pong"}).install()
         respx.get("https://proxmox.test:8006/api2/json/version").mock(
             return_value=httpx.Response(200, json={"data": {"version": "8.1.3"}})
         )
@@ -203,7 +204,7 @@ class TestHealthEndpoint:
         respx.get("http://prometheus.test:9090/-/healthy").mock(return_value=httpx.Response(200, text="ok"))
         respx.get("http://grafana.test:3000/api/health").mock(side_effect=httpx.ConnectError("connection refused"))
         respx.get("http://loki.test:3100/ready").mock(return_value=httpx.Response(200, text="ready"))
-        respx.get("https://truenas.test/api/v2.0/core/ping").mock(return_value=httpx.Response(200, text="pong"))
+        FakeTruenas({"core.ping": "pong"}).install()
         respx.get("https://proxmox.test:8006/api2/json/version").mock(
             return_value=httpx.Response(200, json={"data": {"version": "8.1.3"}})
         )
@@ -235,7 +236,7 @@ class TestHealthEndpoint:
         respx.get("https://pbs.test:8007/api2/json/version").mock(
             return_value=httpx.Response(200, json={"data": {"version": "3.1.2"}})
         )
-        respx.get("https://truenas.test/api/v2.0/core/ping").mock(return_value=httpx.Response(200, text="pong"))
+        FakeTruenas({"core.ping": "pong"}).install()
 
         with patch("src.api.main.index_state", return_value=HEALTHY_INDEX):
             resp = client.get("/health")
@@ -254,7 +255,7 @@ class TestHealthEndpoint:
             side_effect=httpx.ConnectError("connection refused")
         )
         respx.get("https://pbs.test:8007/api2/json/version").mock(side_effect=httpx.ConnectError("connection refused"))
-        respx.get("https://truenas.test/api/v2.0/core/ping").mock(side_effect=httpx.ConnectError("connection refused"))
+        FakeTruenas(connect_error=ConnectionRefusedError(61, "connection refused")).install()
 
         with patch("src.api.main.index_state", return_value=MISSING_INDEX):
             resp = client.get("/health")
@@ -305,8 +306,9 @@ class TestHealthVectorStore:
 
 
 def _mock_dependencies_healthy() -> None:
-    """Every HTTP dependency /health pings answers 200 (inside a respx mock)."""
+    """Every HTTP dependency /health pings answers 200 (inside a respx mock), and TrueNAS answers its ping."""
     respx.route().mock(return_value=httpx.Response(200, json={}))
+    FakeTruenas({"core.ping": "pong"}).install()
 
 
 def _mcp_component(client: TestClient) -> dict[str, Any]:
@@ -779,12 +781,12 @@ class TestHealthTruenasHttpsOnly:
     @respx.mock
     def test_http_truenas_url_is_not_pinged(self, client: TestClient, mock_settings: Any) -> None:
         mock_settings.truenas_url = "http://truenas.test"
-        ping = respx.get("http://truenas.test/api/v2.0/core/ping").mock(return_value=httpx.Response(200, text="pong"))
+        fake = FakeTruenas({"core.ping": "pong"}).install()
         respx.route().mock(return_value=httpx.Response(200, json={}))
 
         resp = client.get("/health")
 
         truenas = next(c for c in resp.json()["components"] if c["name"] == "truenas")
         assert truenas["status"] == "unhealthy"
-        assert "https" in (truenas["detail"] or "")
-        assert ping.call_count == 0
+        assert "must be https (or wss)" in (truenas["detail"] or "")
+        assert fake.connections == []

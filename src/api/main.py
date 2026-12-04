@@ -702,29 +702,14 @@ async def health() -> HealthResponse:
             components.append(ComponentHealth(name="loki", status="unhealthy", detail=str(exc)))
 
     # --- TrueNAS SCALE (optional) ---
-    if settings.truenas_url and not settings.truenas_url.lower().startswith("https://"):
-        # Never send the API key in clear; the tools refuse it the same way.
-        components.append(
-            ComponentHealth(name="truenas", status="unhealthy", detail="TRUENAS_URL must be https; key not sent")
-        )
-    elif settings.truenas_url:
+    # JSON-RPC over wss:// with auth.login_ex, then core.ping. truenas_ping refuses a non-TLS URL before it connects,
+    # so the API key is never sent in clear; the detail then says so.
+    if settings.truenas_url:
+        from src.agent.tools.truenas_rpc import truenas_ping
+
         try:
-            verify: bool = settings.truenas_verify_ssl
-            async with httpx.AsyncClient(timeout=5.0, verify=verify) as client:
-                resp = await client.get(
-                    f"{settings.truenas_url}/api/v2.0/core/ping",
-                    headers={"Authorization": f"Bearer {settings.truenas_api_key}"},
-                )
-                if resp.status_code == 200:
-                    components.append(ComponentHealth(name="truenas", status="healthy"))
-                else:
-                    components.append(
-                        ComponentHealth(
-                            name="truenas",
-                            status="unhealthy",
-                            detail=f"HTTP {resp.status_code}",
-                        )
-                    )
+            await truenas_ping()
+            components.append(ComponentHealth(name="truenas", status="healthy"))
         except Exception as exc:
             components.append(ComponentHealth(name="truenas", status="unhealthy", detail=str(exc)))
 

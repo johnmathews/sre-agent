@@ -75,6 +75,53 @@ jobs:
       - name: Test
         run: make test
 
+  audit:
+    # Fails on a known advisory that has a fixed release, in the server's lock (all groups) or the
+    # UI's production dependencies. Advisories with no fixed release are listed but do not fail
+    # (chromadb's, docs/dependencies.md). Not a gate on `build` or `web-build`: an advisory
+    # published upstream must not hold back an unrelated deploy, and Dependabot opens the fix.
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # pip-audit and npm audit both exit non-zero on any advisory, fixable or not, so their exit
+      # codes cannot be the gate. The JSON is: a missing or malformed report fails the step.
+      - name: pip-audit (uv.lock)
+        run: |
+          uv export --frozen --no-hashes --all-groups --no-emit-project > "$RUNNER_TEMP/requirements.txt"
+          uvx pip-audit==2.10.1 -r "$RUNNER_TEMP/requirements.txt" --no-deps --disable-pip \
+            --progress-spinner off -f json -o "$RUNNER_TEMP/pip-audit.json" || true
+          jq -r '.dependencies[] | select((.vulns // []) | length > 0) | .name as $n | .version as $v | .vulns[]
+            | "\($n) \($v) \(.id) fix: \(.fix_versions | join(", ") | if . == "" then "none" else . end)"' \
+            "$RUNNER_TEMP/pip-audit.json"
+          fixable=$(jq '[.dependencies[] | (.vulns // [])[] | select(.fix_versions | length > 0)] | length' "$RUNNER_TEMP/pip-audit.json")
+          if [ "$fixable" -gt 0 ]; then
+            echo "::error::pip-audit: $fixable advisories have a fixed release"
+            exit 1
+          fi
+
+      - name: npm audit (web, production dependencies)
+        working-directory: web
+        run: |
+          npm audit --omit=dev --json > "$RUNNER_TEMP/npm-audit.json" || true
+          jq -e '.metadata.vulnerabilities' "$RUNNER_TEMP/npm-audit.json" > /dev/null
+          jq -r '.vulnerabilities[]
+            | "\(.name) \(.severity) fix: \(.fixAvailable | if type == "object" then "\(.name)@\(.version)" else tostring end)"' \
+            "$RUNNER_TEMP/npm-audit.json"
+          fixable=$(jq '[.vulnerabilities[] | select(.fixAvailable != false)] | length' "$RUNNER_TEMP/npm-audit.json")
+          if [ "$fixable" -gt 0 ]; then
+            echo "::error::npm audit: $fixable advisories have a fix available"
+            exit 1
+          fi
+
   build:
     # latest is a production deploy: the home server's WUD redeploys sre-agent within a minute
     # of a new digest, so a commit that fails `check` must never publish an image.
@@ -132,9 +179,8 @@ jobs:
     name: web-test (typecheck + lint + Playwright)
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.web == 'true'
-    # Pinned: Playwright 1.59 has no browser builds for ubuntu-latest's 26.04 image (2026-12).
-    # Move back to ubuntu-latest with the Playwright release that supports it.
-    runs-on: ubuntu-24.04
+    # Playwright 1.65 ships browser builds for ubuntu-latest's 26.04 image; 1.59 did not.
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web

@@ -69,6 +69,19 @@ the newest, is still in range. All of them are in Chroma's HTTP server (the coll
 `SimpleRBACAuthorizationProvider`). This code only opens the store in-process with `chromadb.PersistentClient`
 (`src/agent/retrieval/index.py`) and runs no Chroma server, so none is reachable. Upgrade once a fixed release ships.
 
+### Automated updates and the CI audit
+
+- **Dependabot** (`.github/dependabot.yml`) opens one grouped pull request each Monday per ecosystem: `uv` at the root
+  and `npm` in `web/`. Both take minor and patch updates only; majors are ignored. The `uv` side uses
+  `versioning-strategy: lockfile-only`, so it changes `uv.lock` and never the caps above. Repo-level Dependabot
+  security alerts and security updates stay on.
+- **The CI `audit` job** (`.github/workflows/ci.yml`) runs the `pip-audit` command above and `npm audit --omit=dev` in
+  `web/` on every push and pull request. It fails when any advisory has a fixed release and prints the rest, so the
+  `chromadb` advisories above show in its log without failing it. `build` and `web-build` do not wait for it: a new
+  upstream advisory turns the check red without holding back a deploy.
+
+To run the web audit locally: `cd web && npm audit --omit=dev`.
+
 ### Development
 
 | Package          | Purpose                                                    |

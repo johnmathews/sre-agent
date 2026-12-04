@@ -9,6 +9,15 @@ body,
   height: 100%;
 }
 
+/* The app scrolls inside its own panes; the page itself never needs to.
+   A scrollable page lets iOS Safari slide the header under the status bar
+   (App.vue, resetPageScroll). */
+html,
+body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 body {
   margin: 0;
   font-family:

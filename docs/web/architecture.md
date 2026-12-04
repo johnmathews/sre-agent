@@ -169,6 +169,14 @@ quick set again.
   Baseline Widely Available in 2025; we deleted the JS observer along
   with this change. If a future iOS regresses, add a JS fallback behind
   a runtime feature check rather than reverting wholesale.
+- **The page itself never scrolls.** `html` and `body` have
+  `overflow: hidden`; the chat and sidebar scroll inside their own panes.
+  iOS Safari still scrolls the page to keep a focused field above the
+  keyboard and often leaves it scrolled, which slides the header under
+  the status bar: iOS blurs that strip and takes its taps, so the sidebar
+  button stops working. `App.vue` (`resetPageScroll`) scrolls the page
+  back to the top on `focusout` and on `visualViewport` resize, but only
+  when no field has focus, so it never fights iOS while someone types.
 
 ### Cross-engine testing
 

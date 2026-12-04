@@ -130,14 +130,20 @@ be careful when touching these:
    2025 and shrinks correctly when the keyboard opens. If you see
    keyboard-overlap regressions on a future iOS, prefer adding a
    feature-detected fallback over reverting to the JS observer.
-6. **Composer Enter behaviour is platform-aware** (`ChatWindow.vue#handleKeydown`).
+6. **The page never scrolls; `App.vue` puts it back at the top.** `html`
+   and `body` are `overflow: hidden` (`src/style.css`). iOS Safari scrolls
+   the page for the keyboard anyway and can leave it scrolled, hiding the
+   header under the blurred status bar where its buttons cannot be tapped.
+   `resetPageScroll` (focusout and visualViewport resize) scrolls back once
+   no field has focus. Keep both if you touch the layout.
+7. **Composer Enter behaviour is platform-aware** (`ChatWindow.vue#handleKeydown`).
    On `(pointer: coarse)` Enter inserts a newline (mobile soft
    keyboards have no Shift modifier for textareas; otherwise users
    can't write multi-line lists). On desktop Enter submits and
    Shift+Enter inserts. Cmd/Ctrl+Enter always submits. `enterkeyhint`
    is `"send"`. Don't UA-sniff — the pointer-quality media query
    correctly puts iPad with a hardware keyboard on the desktop path.
-7. **View mode** is a singleton composable
+8. **View mode** is a singleton composable
    (`src/composables/useViewMode.ts`) with `viewMode` (user preference,
    localStorage-persisted) and `effectiveViewMode` (clamped to
    `conversation` below `lg:` 1024px so a desktop-stored `document`
@@ -146,7 +152,7 @@ be careful when touching these:
    `ChatMessage.vue` branches on `effectiveViewMode`. `ErrorBubble`
    renders identically in both modes — errors should always look like
    errors regardless of layout preference.
-8. **Markdown tables** are wrapped in `<div class="md-table-wrap">`
+9. **Markdown tables** are wrapped in `<div class="md-table-wrap">`
    by `src/lib/markdown.ts` — `overflow-x: auto` on the wrap keeps
    wide tables inside the bubble. The flex chain has `min-width: 0`
    on `.markdown` so children can clip; **do not remove that rule**

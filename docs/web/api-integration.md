@@ -280,8 +280,8 @@ When the server runs the public demo (`docs/demo.md`), the sign-in card offers i
   memory. 429 `demo_cap` shows "The demo is full for today. Try again tomorrow."
 - `GET /auth/me` answers `demo: true` for a demo visitor. The app then hides what the server refuses to the demo:
   the conversation list, search, the session id and the health panel. It makes none of those calls, and it does not
-  refresh the list after an answer. A blue banner over the chat says the answers come from a made-up homelab, that
-  each question starts fresh, and that it allows up to 10 questions a day. That number is fixed in the banner's
+  refresh the list after an answer. A blue banner over the chat says the answers come from a demo homelab modelled on the
+  owner's real one, so that no confidential data leaks, and that it allows up to 10 questions a day. That number is fixed in the banner's
   text (`ChatWindow.vue`), so a change to `DEMO_DAILY_PER_ADDRESS` needs one there too. The empty chat offers four questions about the demo homelab.
 - A question past the day's cap answers 429 `demo_cap`: the error bubble says "The demo is done for today". The
   sidebar's "Leave the demo" calls `POST /auth/logout`, which ends the demo session.

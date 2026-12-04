@@ -18,6 +18,12 @@ each LLM provider path.
 - **Per-turn append** — Each user message and assistant response is saved
   as a separate call to `save_turn()`. The file is read, a turn is appended,
   `updated_at` and `turn_count` are bumped, then the file is re-written.
+- **Retention** — `CONVERSATION_RETENTION_DAYS` (default 0, which keeps every conversation; the owner's choice on
+  2026-12-05). Above 0, the server deletes each file whose `updated_at` is older than that many days, once at startup
+  and then once a day, and logs `Conversation retention (N days): deleted M file(s)`. A file it cannot read or date is
+  kept and logged. A naive `updated_at` counts as UTC.
+- **Listing off the event loop** — `GET /conversations` and `GET /conversations/search` read every file, so they run
+  in a worker thread (`asyncio.to_thread`) and never stall other requests. Infra held 1092 files on 2026-12-04.
 
 ## Unified JSON Schema
 

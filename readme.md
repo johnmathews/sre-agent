@@ -440,8 +440,9 @@ agent paths use that file differently:
   pairs go into the prompt, each with its timestamp.
 
 MCP calls are stateless and keep no history. MCP clients can read the agent's stored conversations through
-`sre_agent_list_conversations` and `sre_agent_get_conversation`. [docs/conversation-history.md](docs/conversation-history.md)
-has the file format.
+`sre_agent_list_conversations` and `sre_agent_get_conversation`. Files are kept forever unless
+`CONVERSATION_RETENTION_DAYS` is above 0. [docs/conversation-history.md](docs/conversation-history.md) has the file
+format and retention.
 
 ---
 

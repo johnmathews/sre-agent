@@ -158,6 +158,7 @@ def mock_settings() -> Generator[Any]:
             # Upgrade Advisor (disabled by default)
             "upgrade_advisor_config_path": "",
             "upgrade_advisor_db_path": "",
+            "conversation_retention_days": 0,
             "upgrade_advisor_cron": "",
             "upgrade_advisor_min_age_hours": 72,
             "upgrade_advisor_batch_ttl_hours": 192,

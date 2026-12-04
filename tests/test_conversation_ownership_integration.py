@@ -122,3 +122,96 @@ class TestAsk:
         assert resp.status_code == 200
         assert '"answer"' in resp.text
         assert seen == ["alice"]
+
+
+class TestHistoryOffTheEventLoop:
+    """The list and search routes read every history file, so they run in a worker thread (#41)."""
+
+    @pytest.mark.parametrize(
+        ("route", "name"), [("/conversations", "list_conversations"), ("/conversations/search", "search_conversations")]
+    )
+    def test_full_scans_run_in_a_worker_thread(self, client: TestClient, route: str, name: str) -> None:
+        import asyncio
+
+        import src.api.main as main
+
+        real = getattr(main, name)
+        loops: list[bool] = []
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            try:
+                asyncio.get_running_loop()
+                loops.append(True)
+            except RuntimeError:
+                loops.append(False)
+            return real(*args, **kwargs)
+
+        with patch.object(main, name, side_effect=spy):
+            assert client.get(route, params={"q": "tank"}).status_code == 200
+
+        assert loops == [False], "the scan ran on the event loop"
+
+
+class TestRetentionAtStartup:
+    def test_startup_prunes_when_retention_is_set(self, mock_settings: Any, tmp_path: Path) -> None:
+        import json
+
+        from src.api.main import app
+
+        hdir = str(tmp_path)
+        mock_settings.conversation_history_dir = hdir
+        mock_settings.conversation_retention_days = 30
+        save_turn(hdir, "ancient", "user", "q", "m", "anthropic", owner="alice")
+        save_turn(hdir, "fresh", "user", "q", "m", "anthropic", owner="alice")
+        ancient = next(p for p in tmp_path.glob("*_ancient.json"))
+        data = json.loads(ancient.read_text())
+        data["updated_at"] = "2020-01-01T00:00:00+00:00"
+        ancient.write_text(json.dumps(data))
+
+        with patch("src.api.main.build_agent", return_value=MagicMock(name="agent")), TestClient(app):
+            pass
+
+        assert not ancient.exists()
+        assert any(tmp_path.glob("*_fresh.json"))
+
+    def test_startup_keeps_everything_at_zero(self, mock_settings: Any, tmp_path: Path) -> None:
+        import json
+
+        from src.api.main import app
+
+        hdir = str(tmp_path)
+        mock_settings.conversation_history_dir = hdir
+        mock_settings.conversation_retention_days = 0
+        save_turn(hdir, "ancient", "user", "q", "m", "anthropic", owner="alice")
+        ancient = next(p for p in tmp_path.glob("*_ancient.json"))
+        data = json.loads(ancient.read_text())
+        data["updated_at"] = "2020-01-01T00:00:00+00:00"
+        ancient.write_text(json.dumps(data))
+
+        with patch("src.api.main.build_agent", return_value=MagicMock(name="agent")), TestClient(app):
+            pass
+
+        assert ancient.exists()
+
+    async def test_daily_loop_prunes_again(self, tmp_path: Path) -> None:
+        import asyncio
+        import json
+
+        import src.api.main as main
+
+        hdir = str(tmp_path)
+        save_turn(hdir, "ancient", "user", "q", "m", "anthropic", owner="alice")
+        ancient = next(p for p in tmp_path.glob("*_ancient.json"))
+        data = json.loads(ancient.read_text())
+        data["updated_at"] = "2020-01-01T00:00:00+00:00"
+        ancient.write_text(json.dumps(data))
+
+        with patch.object(main, "_RETENTION_INTERVAL_S", 0.01):
+            task = asyncio.create_task(main._keep_retention(hdir, 30))
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if not ancient.exists():
+                    break
+            task.cancel()
+
+        assert not ancient.exists()

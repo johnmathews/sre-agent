@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Any, ClassVar, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # A client name as it appears in logs and metric labels (MCP_CLIENT_NAMES).
@@ -99,6 +99,9 @@ class Settings(BaseSettings):
     # Conversation history — always writes to /app/conversations in Docker.
     # Host path is configured via bind mount in docker-compose, not here.
     conversation_history_dir: str = "/app/conversations"
+    # Days a conversation is kept after its last update; older files are deleted at startup and once a day.
+    # 0 keeps every conversation (the owner's choice, 2026-12-05).
+    conversation_retention_days: int = Field(default=0, ge=0)
 
     # Accounts and login for the web UI's routes (docs/auth.md). Empty AUTH_DB_PATH = login unavailable: /ask*,
     # /conversations* and /report answer 503 (fail closed). AUTH_PUBLIC_ORIGINS: comma-separated origins a write

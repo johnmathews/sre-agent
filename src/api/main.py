@@ -36,6 +36,7 @@ from src.agent.history import (
     migrate_history_files,
     owned_by,
     owner_conflict,
+    prune_conversations,
     rename_conversation,
     search_conversations,
 )
@@ -213,6 +214,21 @@ class ConversationSearchResult(BaseModel):
 # Application lifespan
 # ---------------------------------------------------------------------------
 
+_RETENTION_INTERVAL_S = 86400.0
+
+
+async def _apply_retention(history_dir: str, days: int) -> None:
+    """Delete conversations last updated more than ``days`` ago, off the event loop, and log how many."""
+    removed = await asyncio.to_thread(prune_conversations, history_dir, days, datetime.now(UTC))
+    logger.info("Conversation retention (%d days): deleted %d file(s)", days, removed)
+
+
+async def _keep_retention(history_dir: str, days: int) -> None:
+    """Apply retention once a day until cancelled."""
+    while True:
+        await asyncio.sleep(_RETENTION_INTERVAL_S)
+        await _apply_retention(history_dir, days)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -232,8 +248,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         raise
 
     # Migrate legacy history files to the unified format (idempotent)
+    retention_check: asyncio.Task[None] | None = None
     if settings.conversation_history_dir:
         _ = migrate_history_files(settings.conversation_history_dir)
+        # CONVERSATION_RETENTION_DAYS: now and then daily. 0 (the default) keeps every conversation.
+        if settings.conversation_retention_days > 0:
+            await _apply_retention(settings.conversation_history_dir, settings.conversation_retention_days)
+            retention_check = asyncio.create_task(
+                _keep_retention(settings.conversation_history_dir, settings.conversation_retention_days)
+            )
 
     async with AsyncExitStack() as stack:
         # Mount the MCP server. McpAccessCheck runs inside it, ahead of the transport: it checks the Cloudflare Access
@@ -299,6 +322,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if credentials_check is not None:
             credentials_check.cancel()
         index_check.cancel()
+        if retention_check is not None:
+            retention_check.cancel()
         logger.info("Shutting down SRE assistant")
 
 
@@ -818,7 +843,8 @@ def _require_history_dir() -> str:
 async def list_conversations_endpoint(account: CurrentAccount) -> list[ConversationSummary]:
     """List the account's conversations, most-recently-updated first."""
     history_dir = _require_history_dir()
-    items: list[ConversationMetadata] = list_conversations(history_dir, owner=account.username)
+    # Reads every history file: off the event loop (#41).
+    items: list[ConversationMetadata] = await asyncio.to_thread(list_conversations, history_dir, owner=account.username)
     return [ConversationSummary(**item) for item in items]
 
 
@@ -832,7 +858,9 @@ async def search_conversations_endpoint(
     if not q.strip():
         return []
     history_dir = _require_history_dir()
-    results = search_conversations(history_dir, q, max_results=min(limit, 50), owner=account.username)
+    results = await asyncio.to_thread(
+        search_conversations, history_dir, q, max_results=min(limit, 50), owner=account.username
+    )
     return [
         ConversationSearchResult(
             session_id=r["session_id"],

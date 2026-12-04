@@ -234,6 +234,7 @@ def mock_settings() -> Generator[Any]:
         "src.incidents.__main__.get_settings",
         "src.digests.images.get_settings",
         "src.digests.job.get_settings",
+        "src.api.auth.get_settings",
     ]
 
     def fake_get_settings() -> Any:

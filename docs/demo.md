@@ -22,8 +22,9 @@ never fall back to production's key or model.
 
 ## What a visitor can do
 
-- `GET /auth/demo` answers `{"available": true}` while `DEMO_ENABLED` is on. It needs no session and starts
-  none; the sign-in screen asks it before offering the demo.
+- `GET /auth/demo` answers `{"available": true, "daily_questions": N}` while `DEMO_ENABLED` is on, where N is
+  `DEMO_DAILY_PER_ADDRESS`, and `{"available": false, "daily_questions": null}` while it is off. It needs no session
+  and starts none; the sign-in screen asks it before offering the demo, and the demo banner states N.
 - `POST /auth/demo` starts an anonymous demo session (the `sre_demo` cookie, one day). It needs an allowed
   `Origin`. One client address may start 20 demo sessions a day, after which it answers 429 `demo_cap`.
 - `POST /ask`, `POST /ask/stream` and `GET /auth/me` admit a demo visitor. `/auth/me` answers

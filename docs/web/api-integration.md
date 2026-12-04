@@ -20,7 +20,7 @@ real origin.
 | GET    | `/auth/me`                     | Who is signed in (on load)      |
 | POST   | `/auth/login`                  | Sign in                         |
 | POST   | `/auth/logout`                 | Sign out, or leave the demo     |
-| GET    | `/auth/demo`                   | Whether the demo is on          |
+| GET    | `/auth/demo`                   | Whether the demo is on, its limit |
 | POST   | `/auth/demo`                   | Start a demo session            |
 
 All JSON payloads match the Pydantic models in `src/api/main.py` and
@@ -281,8 +281,10 @@ When the server runs the public demo (`docs/demo.md`), the sign-in card offers i
 - `GET /auth/me` answers `demo: true` for a demo visitor. The app then hides what the server refuses to the demo:
   the conversation list, search, the session id and the health panel. It makes none of those calls, and it does not
   refresh the list after an answer. A blue banner over the chat says the answers come from a demo homelab modelled on the
-  owner's real one, so that no confidential data leaks, and that it allows up to 10 questions a day. That number is fixed in the banner's
-  text (`ChatWindow.vue`), so a change to `DEMO_DAILY_PER_ADDRESS` needs one there too. The empty chat offers four questions about the demo homelab.
+  owner's real one, so that no confidential data leaks, and that it allows up to N questions a day. N is the server's
+  `DEMO_DAILY_PER_ADDRESS`: `GET /auth/demo` answers it as `daily_questions`, which the store asks for once it knows the
+  visitor is a demo one. While that call has not answered, or if it fails, the banner leaves the sentence out rather
+  than state a wrong number. The empty chat offers four questions about the demo homelab.
 - A question past the day's cap answers 429 `demo_cap`: the error bubble says "The demo is done for today". The
   sidebar's "Leave the demo" calls `POST /auth/logout`, which ends the demo session.
 - `web/tests/e2e/demo.spec.ts` covers these with the mocked backend (`mockBackend`'s `demoAvailable`,

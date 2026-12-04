@@ -1,7 +1,7 @@
 """Login routes and the session dependency for the web UI's routes (`docs/auth.md`).
 
 - ``POST /auth/login``, ``POST /auth/logout``, ``GET /auth/me``, ``POST /auth/demo`` (start the public demo,
-  docs/demo.md) and ``GET /auth/demo`` (whether it is on).
+  docs/demo.md) and ``GET /auth/demo`` (whether it is on, and its daily limit).
 - ``require_account``: the dependency on ``/conversations*`` and ``/report``. It answers 503 when login is not
   configured (no ``AUTH_DB_PATH``: fail closed), 401 without a live session, 403 ``demo`` to a demo visitor, and
   403 when a write (any method but GET/HEAD) carries an ``Origin`` outside ``AUTH_PUBLIC_ORIGINS``. SameSite=Lax
@@ -26,7 +26,7 @@ from src.api import demo
 from src.api.demo import DemoVisitor
 from src.auth import store
 from src.auth.login import Busy, Hasher, Invalid, Locked, LoginPolicy, Success, login
-from src.config import Settings
+from src.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,8 @@ class AccountResponse(BaseModel):
 
 class DemoAvailability(BaseModel):
     available: bool
+    # Questions per client address per UTC day (DEMO_DAILY_PER_ADDRESS); the demo banner states it. None when off.
+    daily_questions: int | None
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -286,8 +288,13 @@ async def me_endpoint(visitor: CurrentVisitor) -> AccountResponse:
 
 @router.get("/demo", response_model=DemoAvailability)
 async def demo_availability(request: Request) -> DemoAvailability:
-    """Whether the demo is on, so the sign-in screen offers it only then. Needs no session and starts none."""
-    return DemoAvailability(available=demo_enabled(request))
+    """Whether the demo is on and its daily question limit. Needs no session and starts none.
+
+    The sign-in screen offers the demo only when it is on, and the demo banner states the limit.
+    """
+    if not demo_enabled(request):
+        return DemoAvailability(available=False, daily_questions=None)
+    return DemoAvailability(available=True, daily_questions=get_settings().demo_daily_per_address)
 
 
 @router.post("/demo", response_model=AccountResponse)

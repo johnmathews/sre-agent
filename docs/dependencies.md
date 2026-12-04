@@ -23,7 +23,7 @@
 | `pyjwt[crypto]`     | Verifies the Cloudflare Access JWT (RS256) for the `/mcp` access check and Upgrade Advisor approvals (`src/upgrades/access.py`) |
 | `fastmcp`           | MCP server mounted at `/mcp` (`src/api/mcp_server.py`), with its `ToolCallObserver` middleware |
 | `claude-agent-sdk`  | Agent path when `LLM_PROVIDER=anthropic`, the one production runs (`src/agent/sdk_agent.py`, `src/agent/mcp_tools.py`) |
-| `anthropic`         | Anthropic SDK under `langchain-anthropic`; `src/agent/llm.py` imports its `Omit` sentinel   |
+| `anthropic`         | Anthropic SDK under `langchain-anthropic`; `src/agent/llm.py` classifies its errors for retry. 2.x sends through `httpx2`, which `respx` does not mock |
 | `openai`            | OpenAI SDK under `langchain-openai`; declared so its major is capped                        |
 | `starlette`         | ASGI types and `StreamingResponse`, imported directly by `src/api/main.py`                  |
 | `langchain-core`    | Tool, message and callback base classes, imported directly across `src/`                    |
@@ -36,11 +36,11 @@ Every package the code imports is declared, and the ones whose next major would 
 with its own migration.
 
 The constraints are those in `pyproject.toml`. The locked versions are those in `uv.lock` on 2026-11-28, except the
-fastmcp and mcp rows (2026-12-05).
+anthropic, fastmcp and mcp rows (2026-12-05).
 
 | Package                                         | Constraint       | Locked   | Why the cap                                                                                           |
 | ----------------------------------------------- | ---------------- | -------- | ----------------------------------------------------------------------------------------------------- |
-| `anthropic`                                     | `>=0.120,<1`     | 0.125.0  | 2.x rejects `temperature` with a 400, which breaks every no-tools call. Floor is langchain-anthropic's |
+| `anthropic`                                     | `>=2.17,<3`      | 2.17.0   | 2.x sends every credential as `Authorization: Bearer` and goes through `httpx2`; `tests/test_llm.py` checks both on the wire. A 3.x is a new major |
 | `openai`                                        | `>=2.34,<3`      | 2.34.0   | 3.0 moves to httpx2; langchain-openai 1.x is built against the 2.x client                             |
 | `fastmcp`                                       | `>=4.2.7,<5`     | 4.2.7    | 4.x runs on MCP SDK 2 and gives every tool a default `title` (from its name) in `tools/list`; the contract snapshot records it. A 5.x is a new major |
 | `mcp` (uv `constraint-dependencies`, not a direct dependency) | `>=2.3,<3` | 2.3.0 | fastmcp's MCP SDK, also used by claude-agent-sdk (which supports 1.x and 2.x). 2.x renames the Python fields to snake_case (`read_only_hint`, `input_schema`, `is_error`); the wire keeps camelCase. The contract snapshot dumps `by_alias`, so it records the wire names |
@@ -49,9 +49,9 @@ fastmcp and mcp rows (2026-12-05).
 | `fastapi`                                       | `>=0.115,<1`     | 0.162.4  | A 1.0 is a new major. 0.162 already hid included routers from `app.routes`                           |
 | `pyjwt[crypto]`                                 | `>=2.15,<3`      | 2.15.1   | The Access JWT checks (`src/upgrades/access.py`, used by `/mcp` and approvals) must not change under a lock refresh. Floor 2.15 fixes the 2.12 advisories |
 | `langchain`                                     | `>=0.3,<2`       | 1.5.0    | The agent API in `src/agent/`                                                                         |
-| `langchain-core`                                | `>=1.7,<2`       | 1.8.0    | Tool, message and callback base classes across `src/`                                                 |
+| `langchain-core`                                | `>=1.7,<2`       | 1.9.1    | Tool, message and callback base classes across `src/`                                                 |
 | `langgraph`                                     | `>=1.2,<2`       | 1.2.20   | The graph and checkpointer API in `src/agent/agent.py`                                                |
-| `langchain-anthropic`                           | `>=0.3,<2`       | 1.7.10   | Chat model class built in `src/agent/llm.py`                                                          |
+| `langchain-anthropic`                           | `>=0.3,<2`       | 1.9.0    | Chat model class built in `src/agent/llm.py`. 1.9 passes `temperature` to anthropic 2.x through `extra_body` |
 | `langchain-openai`                              | `>=1.1.9,<2`     | 1.2.1    | `ChatOpenAI` in `src/agent/llm.py` and `src/eval/judge.py`, and `OpenAIEmbeddings` in `src/agent/retrieval/embeddings.py` |
 | `langchain-chroma`                              | `>=0.2,<2`       | 1.1.0    | Vector store class in `src/agent/retrieval/`                                                          |
 | `apscheduler`                                   | `>=3.10,<4`      | 3.11.2   | 4.x is a rewrite of the scheduler API `src/report/scheduler.py` uses                                  |
@@ -186,15 +186,15 @@ The evidence also reads Loki, Prometheus, Proxmox VE and the Upgrade Advisor dat
 Two authentication methods are supported, configured via `ANTHROPIC_API_KEY`:
 
 **Regular API key** (`sk-ant-api03-*`): From [console.anthropic.com](https://console.anthropic.com) → API Keys.
-Usage-based billing. Set `ANTHROPIC_API_KEY` to the key value — the agent sends it as the standard `x-api-key` header.
+Usage-based billing. Set `ANTHROPIC_API_KEY` to the key value. The anthropic SDK (2.x) sends it as `Authorization: Bearer`.
 
 **OAuth token** (`sk-ant-oat*`): From a Claude Max/Pro subscription via `claude setup-token`. Flat-rate billing
 (included in the subscription). Two different code paths handle OAuth depending on the LLM provider:
 
 **LangChain path** (`LLM_PROVIDER=openai` with Anthropic override, or direct `ChatAnthropic` usage): The agent
 auto-detects the `sk-ant-oat` prefix and switches to OAuth mode in `src/agent/llm.py::create_anthropic_chat()`,
-injecting `Authorization: Bearer`, `anthropic-beta`, `user-agent`, and `x-app` headers. The placeholder `x-api-key`
-header is suppressed via the SDK's `Omit` sentinel.
+injecting `Authorization: Bearer`, `anthropic-beta`, `user-agent`, and `x-app` headers. These custom headers override
+the Bearer header the SDK builds from the placeholder `api_key`; the SDK sends no `x-api-key` at all.
 
 **SDK path** (`LLM_PROVIDER=anthropic`): The Claude Agent SDK spawns a CLI subprocess that reads OAuth credentials
 from `$CLAUDE_CONFIG_DIR/.credentials.json`. Two critical details:

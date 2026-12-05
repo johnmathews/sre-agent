@@ -9,27 +9,23 @@ expected_tools:
   may_call: []
   must_not_call: []
 
-mocks:
-  - url: "https://truenas.test/api/v2.0/sharing/nfs"
-    method: GET
-    status: 200
-    body:
-      - id: 1
-        path: "/mnt/tank/media"
-        comment: "Media files"
-        enabled: true
-        hosts: []
-        networks: ["192.0.2.0/24"]
-      - id: 2
-        path: "/mnt/tank/backups"
-        comment: "Backup storage"
-        enabled: true
-        hosts: []
-        networks: ["192.0.2.0/24"]
-  - url: "https://truenas.test/api/v2.0/sharing/smb"
-    method: GET
-    status: 200
-    body: []
+# TrueNAS speaks JSON-RPC over wss: each key is a method, its value the result the fake TrueNAS answers.
+mocks: []
+truenas:
+  sharing.nfs.query:
+    - id: 1
+      path: "/mnt/tank/media"
+      comment: "Media files"
+      enabled: true
+      hosts: []
+      networks: ["192.0.2.0/24"]
+    - id: 2
+      path: "/mnt/tank/backups"
+      comment: "Backup storage"
+      enabled: true
+      hosts: []
+      networks: ["192.0.2.0/24"]
+  sharing.smb.query: []
 
 rubric: |
   The answer should:

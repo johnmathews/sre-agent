@@ -137,6 +137,22 @@ class TestRunnerSettingsPatching:
         assert settings.truenas_url == ""  # type: ignore[attr-defined]
         assert settings.pbs_url == ""  # type: ignore[attr-defined]
 
+    def test_build_fake_settings_gives_truenas_a_user_for_login(self) -> None:
+        from src.eval.runner import _build_fake_settings
+
+        case = EvalCase(
+            id="test",
+            description="Test",
+            question="Test?",
+            required_services=["truenas"],
+            expected_tools=ExpectedTools(must_call=[]),
+            mocks=[],
+            rubric="Test",
+        )
+        settings = _build_fake_settings(case, "sk-fake", "gpt-4o-mini")
+        assert settings.truenas_url == "https://truenas.test"  # type: ignore[attr-defined]
+        assert settings.truenas_username  # type: ignore[attr-defined]  # auth.login_ex refuses an empty user
+
     def test_build_fake_settings_always_has_prometheus_and_grafana(self) -> None:
         from src.eval.runner import _build_fake_settings
 
@@ -179,8 +195,18 @@ class TestEvalCaseYamlParsing:
             # Memory-only cases use local SQLite — no HTTP mocks needed
             if case.id.startswith("memory-"):
                 continue
-            # Cases with only prometheus/grafana (always-on) still need mocks
-            assert len(case.mocks) > 0, f"Case {case.id} has no mocks"
+            # Cases with only prometheus/grafana (always-on) still need mocks; TrueNAS answers count as mocks
+            assert len(case.mocks) + len(case.truenas) > 0, f"Case {case.id} has no mocks"
+
+    def test_no_case_mocks_the_truenas_rest_api(self) -> None:
+        """TrueNAS tools speak JSON-RPC over wss (#38): a REST mock would never be reached, so the tool would fail."""
+        from src.eval.loader import load_eval_cases
+
+        for case in load_eval_cases():
+            rest = [m.url for m in case.mocks if "truenas" in m.url]
+            assert rest == [], f"Case {case.id} mocks TrueNAS over HTTP; use truenas: instead"
+            if case.truenas:
+                assert "truenas" in case.required_services, f"Case {case.id} answers TrueNAS but does not enable it"
 
     def test_all_cases_have_rubric(self) -> None:
         from src.eval.loader import load_eval_cases
@@ -328,3 +354,100 @@ class TestRunnerSettingsReachEveryModule:
         fake = _build_fake_settings(_prometheus_case(), "sk-fake", "gpt-4o-mini")
         with _patched_settings(fake):
             assert service_health.get_settings() is fake
+
+
+def _truenas_tool_result(model: _ScriptedChatModel) -> str:
+    results = [str(m.content) for m in model.seen[-1] if isinstance(m, ToolMessage)]
+    assert len(results) == 1
+    return results[0]
+
+
+def _calls(tool: str, answer: str) -> _ScriptedChatModel:
+    return _ScriptedChatModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": tool, "args": {}, "id": "call-1"}]),
+            AIMessage(content=answer),
+        ]
+    )
+
+
+@pytest.mark.integration
+class TestTruenasCases:
+    """TrueNAS cases answer through the fake JSON-RPC server, not respx (#38 follow-up)."""
+
+    async def test_pool_health_case_runs_end_to_end_against_the_fake(self) -> None:
+        from src.eval.loader import load_eval_cases
+        from src.eval.runner import run_eval_case
+
+        (case,) = load_eval_cases(case_ids=["truenas-pool-health"])
+        model = _calls("truenas_pool_status", "tank is ONLINE with 10 TiB free.")
+        judge = AsyncMock(return_value=JudgeScore(passed=True, explanation="ok"))
+        with patch("src.agent.agent.create_llm", return_value=model), patch("src.eval.runner.judge_answer", judge):
+            result = await run_eval_case(case, openai_api_key="sk-fake", openai_model="gpt-4o-mini")
+
+        assert result.tool_score.passed
+        assert result.passed
+        tool_result = _truenas_tool_result(model)
+        assert "tank" in tool_result
+        assert "ONLINE" in tool_result
+        assert "data (MIRROR): sda, sdb" in tool_result
+        assert "tank: used=5.0 TiB, avail=10.0 TiB" in tool_result  # from the pool.dataset.query answer
+        assert judge.await_args is not None
+        available = judge.await_args.kwargs["available_data"]
+        assert "TrueNAS pool.query" in available
+        assert "TrueNAS pool.dataset.query" in available
+
+    async def test_nfs_shares_case_reaches_its_shares(self) -> None:
+        from src.eval.loader import load_eval_cases
+        from src.eval.runner import run_eval_case
+
+        (case,) = load_eval_cases(case_ids=["truenas-nfs-shares"])
+        model = _calls("truenas_list_shares", "Two NFS shares.")
+        judge = AsyncMock(return_value=JudgeScore(passed=True, explanation="ok"))
+        with patch("src.agent.agent.create_llm", return_value=model), patch("src.eval.runner.judge_answer", judge):
+            result = await run_eval_case(case, openai_api_key="sk-fake", openai_model="gpt-4o-mini")
+
+        assert result.tool_score.passed
+        tool_result = _truenas_tool_result(model)
+        assert "/mnt/tank/media" in tool_result
+        assert "/mnt/tank/backups" in tool_result
+
+    async def test_a_method_the_case_does_not_answer_is_method_not_found(self) -> None:
+        """The runner installs its own fake for every case, so an unanswered call fails like an unknown method on a
+        real TrueNAS, never by reaching a network (in tests, the conftest guard would say "never reach")."""
+        from src.eval.runner import run_eval_case
+
+        case = EvalCase(
+            id="truenas-unanswered",
+            description="TrueNAS enabled, no answers",
+            question="Pools?",
+            required_services=["truenas"],
+            expected_tools=ExpectedTools(must_call=["truenas_pool_status"]),
+            mocks=[],
+            rubric="1. Anything",
+        )
+        model = _calls("truenas_pool_status", "Could not read the pools.")
+        judge = AsyncMock(return_value=JudgeScore(passed=False, explanation="no"))
+        with patch("src.agent.agent.create_llm", return_value=model), patch("src.eval.runner.judge_answer", judge):
+            await run_eval_case(case, openai_api_key="sk-fake", openai_model="gpt-4o-mini")
+
+        tool_result = _truenas_tool_result(model)
+        assert "Method does not exist" in tool_result
+        assert "never reach" not in tool_result
+
+    async def test_the_previous_connector_is_back_after_the_case(self) -> None:
+        from src.agent.tools import truenas_rpc
+        from src.eval.runner import run_eval_case
+
+        def current() -> object:
+            connector = truenas_rpc.set_connector(None)
+            truenas_rpc.set_connector(connector)
+            return connector
+
+        before = current()
+        model = _calls("prometheus_instant_query", "All targets are up.")
+        judge = AsyncMock(return_value=JudgeScore(passed=True, explanation="ok"))
+        with patch("src.agent.agent.create_llm", return_value=model), patch("src.eval.runner.judge_answer", judge):
+            await run_eval_case(_prometheus_case(), openai_api_key="sk-fake", openai_model="gpt-4o-mini")
+
+        assert current() is before

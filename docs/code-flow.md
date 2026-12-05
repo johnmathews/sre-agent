@@ -661,7 +661,7 @@ scripts/run_eval.py
          1. Build fake Settings (Settings.model_construct: real LLM key, fake infra URLs, no .env)
          2. Patch src.config._load_settings, so every get_settings() call returns them
          3. Disable runbook_search (no vector store needed)
-         4. Set up respx mocks from case.mocks
+         4. respx mocks from case.mocks; FakeTruenas answers case.truenas (JSON-RPC over wss, unseen by respx)
          5. build_agent(), then ask on its path: LangGraph graph.ainvoke() (openai)
             or the SDK's query() (anthropic; its tool server runs in-process, so the mocks answer)
          6. Tool names from AIMessage.tool_calls (LangGraph) or ToolUseBlocks (SDK)
@@ -682,7 +682,8 @@ score tool choice deterministically, so it calls each path itself (`_ask_langgra
 ### Why HTTP-level mocking (not tool-function mocking)?
 
 HTTP-level mocking via respx tests the full tool implementation — URL construction, headers, query parameters, response
-parsing, error formatting. Function-level mocking would only test whether the LLM picks the right tool name.
+parsing, error formatting. Function-level mocking would only test whether the LLM picks the right tool name. TrueNAS
+speaks JSON-RPC over a websocket, so for the same reason it is faked at the transport (`FakeTruenas`), not per tool.
 
 ### Eval cost estimation
 

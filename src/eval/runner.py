@@ -1,4 +1,4 @@
-"""Core eval runner — patches settings, mocks HTTP, invokes agent, scores results.
+"""Core eval runner — patches settings, mocks HTTP and TrueNAS, invokes agent, scores results.
 
 Runs on either agent path ``build_agent`` builds: LangGraph (``LLM_PROVIDER=openai``) or the Claude Agent SDK
 (``LLM_PROVIDER=anthropic``).
@@ -6,6 +6,7 @@ Runs on either agent path ``build_agent`` builds: LangGraph (``LLM_PROVIDER=open
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import sys
@@ -23,6 +24,7 @@ from claude_agent_sdk.types import AssistantMessage, Message, ResultMessage, Tex
 from langchain_core.messages import AIMessage, HumanMessage
 
 from src.agent.agent import SREAgent, build_agent
+from src.agent.tools.truenas_fake import FakeTruenas
 from src.config import Settings
 from src.eval.judge import judge_answer
 from src.eval.models import EvalCase, EvalResult, JudgeScore, MemorySeed, ToolScore
@@ -147,6 +149,7 @@ def _build_fake_settings(
         "loki_url": "",
         "truenas_url": "",
         "truenas_api_key": "",
+        "truenas_username": "",
         "truenas_verify_ssl": False,
         "truenas_ca_cert": "",
         "memory_db_path": "",
@@ -171,6 +174,7 @@ def _build_fake_settings(
         elif svc == "truenas":
             attrs["truenas_url"] = "https://truenas.test"
             attrs["truenas_api_key"] = "1-fake-eval-truenas-key"
+            attrs["truenas_username"] = "eval"
         elif svc == "loki":
             attrs["loki_url"] = "http://loki.test:3100"
 
@@ -233,6 +237,11 @@ def _seed_memory_db(db_path: str, seed: MemorySeed) -> None:
         conn.close()
 
 
+def _truncated_json(value: object) -> str:
+    text = json.dumps(value, indent=None, default=str)
+    return text[:2000] + "..." if len(text) > 2000 else text
+
+
 def _summarize_available_data(case: EvalCase) -> str:
     """Build a concise summary of mock data available to the agent for judge context."""
     parts: list[str] = []
@@ -242,12 +251,10 @@ def _summarize_available_data(case: EvalCase) -> str:
         if isinstance(body, str):
             parts.append(f"- {mock.method} {mock.url}: {body[:200]}")
         else:
-            import json
+            parts.append(f"- {mock.method} {mock.url}: {_truncated_json(body)}")
 
-            body_str = json.dumps(body, indent=None, default=str)
-            if len(body_str) > 2000:
-                body_str = body_str[:2000] + "..."
-            parts.append(f"- {mock.method} {mock.url}: {body_str}")
+    for method, result in case.truenas.items():
+        parts.append(f"- TrueNAS {method}: {_truncated_json(result)}")
 
     if case.memory_seed:
         seed = case.memory_seed
@@ -354,7 +361,9 @@ async def run_eval_case(
     anthropic_api_key: str = "",
     anthropic_model: str = "claude-sonnet-4-20250514",
 ) -> EvalResult:
-    """Run a single eval case: mock HTTP, invoke agent, score results.
+    """Run a single eval case: mock HTTP and TrueNAS, invoke agent, score results.
+
+    Every case runs with its own ``FakeTruenas`` answering ``case.truenas``, so no case can reach a real TrueNAS.
 
     Args:
         case: The eval case definition.
@@ -388,7 +397,11 @@ async def run_eval_case(
         fake_settings.memory_db_path = memory_db_path
 
     try:
-        with _patched_settings(fake_settings), respx.mock(assert_all_called=False) as router:
+        with (
+            _patched_settings(fake_settings),
+            FakeTruenas(answers=case.truenas).installed(),
+            respx.mock(assert_all_called=False) as router,
+        ):
             for mock_def in case.mocks:
                 method_fn = getattr(router, mock_def.method.lower())
                 if isinstance(mock_def.body, str):

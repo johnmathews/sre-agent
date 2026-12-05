@@ -57,7 +57,8 @@ weekly reliability report, explains Gatus outages and reviews pending container 
 
 `/mcp` is a Streamable HTTP MCP server in stateless mode. Each tool carries its parameter descriptions and limits, and
 the server's instructions explain the time formats the tools accept. Clients reach it through a Cloudflare tunnel
-behind Cloudflare Access, so a client sends an Access service token:
+behind Cloudflare Access, so a program sends an Access service token (the claude.ai connector signs in through
+Access's managed OAuth instead):
 
 ```bash
 claude mcp add --transport http \

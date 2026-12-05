@@ -1,7 +1,8 @@
 # MCP client guide
 
-**Status:** active. **Last updated:** 2026-11-11. **Last verified:** 2026-11-11, against the code at `69a7f84` (error
-strings and the `initialize` reply reproduced in process). Not yet checked over a live connection. **Covers:**
+**Status:** active. **Last updated:** 2026-12-05. **Last verified:** 2026-11-11, against the code at `69a7f84` (error
+strings and the `initialize` reply reproduced in process). The claude.ai connector (§4.1) and the Cloudflare answers in
+§10.1 and §10.3 were checked live on 2026-12-05 against `e541f79`. **Covers:**
 `src/api/mcp_server.py`, `src/api/mcp_access.py`, `src/api/mcp_identity.py`, `src/agent/tool_registry.py`,
 `src/observability/tool_calls.py`.
 
@@ -25,8 +26,9 @@ LLM in between, so a call costs nothing and usually answers in well under a seco
 - **Tools:** up to 37, read-only except `memory_record_incident`. Which ones a client sees depends on the server's
   settings (§6). The deploy capability is never a tool.
 - **Stateless:** the server keeps no MCP session between requests, so nothing needs resuming after a restart.
-- **Authentication:** Cloudflare Access at the edge (a service token per client), plus an in-app check of the Access
-  JWT that also names the client (§5).
+- **Authentication:** Cloudflare Access at the edge (a service token per program, or a person's sign-in through
+  Access's managed OAuth for the claude.ai connector), plus an in-app check of the Access JWT that also names the
+  client (§5).
 - **Observability:** each tool call writes one `tool_call` log line and updates the tool metrics (§9).
 
 ## 2. Connect Claude Code
@@ -152,16 +154,39 @@ asyncio.run(main())
 headers through its `--header` option. The nanoclaw agent runner's MCP config takes stdio servers (`command`, `args`,
 `env`), so it falls in this group.
 
-**The claude.ai connector** takes a server URL and, optionally, OAuth client credentials. It has no field for request
-headers, so it can't send a service token, and its requests come from Anthropic's servers. It reaches `/mcp` only if
-the Access application admits it another way, which is set in Cloudflare, outside this repository. With the in-app
-check in `enforce` mode, that request must also carry an Access JWT for an AUD in `MCP_CF_ACCESS_AUD`. Whether the
-claude.ai connector calls this server at all is unconfirmed. The per-client metrics in §9 answer that once
-`MCP_CLIENT_NAMES` names the clients.
-
 **A homelab app on the LAN that calls the app's port directly** skips Cloudflare, so its requests carry no Access JWT.
 It works while the check is in `off` or `log` mode and shows as `anonymous` (or `unknown`). Under `enforce` it gets a
 403. Route it through `<sre-mcp-host>` with a service token instead.
+
+### 4.1 The claude.ai connector
+
+The claude.ai connector (also in the Claude desktop and mobile apps) works. It signs in as a person through
+Cloudflare Access's **managed OAuth**, not with a service token: it has no field for request headers, and it connects
+to remote MCP servers only through OAuth. Access is the OAuth server, so the app needs no OAuth code of its own.
+
+1. **In Cloudflare (once).** On the Access application in front of `<sre-mcp-host>`:
+   - Add an **Allow** policy that includes the people who may connect. Managed OAuth applies the same policies as a
+     browser sign-in. Keep the **Service Auth** policy for the service tokens.
+   - Under Advanced settings, turn on **Managed OAuth**. Set the allowed redirect URIs to
+     `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`. Leave localhost and
+     loopback clients off. The access token lasts 15 minutes by default; the grant session sets how long a connector
+     stays signed in.
+2. **In claude.ai.** Settings, Connectors, *Add custom connector*, URL `https://<sre-mcp-host>/mcp`, OAuth client ID
+   and secret empty. Connect, then sign in on the Access page it opens.
+
+What happens on the wire: an unauthenticated request now gets a `401` from Access whose `WWW-Authenticate` header
+points at Access's discovery documents. claude.ai registers itself with Access (dynamic client registration), the
+person signs in, and Access forwards each call with a `Cf-Access-Jwt-Assertion` JWT that carries the person's `email`
+and the application's AUD. The in-app check verifies it like any other Access JWT, so it passes in `enforce` mode too.
+The call shows as `access=verified` and, until `MCP_CLIENT_NAMES` names the email (§5.1), `client=unmapped-user`. An
+email covers every OAuth client that person signs in with, so name it after the person.
+
+Checked live on 2026-12-05: `get_current_time` from the connector logged `tool_call tool=get_current_time source=mcp
+client=unmapped-user outcome=success`. Before managed OAuth was on, the connector stopped at "Couldn't register with
+… sign-in service", because Access answered `403` on the discovery and registration paths and nothing reached the app.
+
+Managed OAuth is a setting of the whole Access application. If the application also covers other hostnames, they get
+it too, and one sign-in is valid on all of them.
 
 ## 5. Authentication modes
 
@@ -381,10 +406,12 @@ histogram_quantile(0.95, sum by (tool_name, le) (rate(sre_assistant_tool_call_du
 
 ## 10. Troubleshooting
 
-### 10.1 `403 Forbidden` from Cloudflare, or a redirect to a `cloudflareaccess.com` sign-in page
+### 10.1 `401` or `403` from Cloudflare, or a redirect to a `cloudflareaccess.com` sign-in page
 
-Cloudflare Access refused the request before it reached the app. The body is Cloudflare's HTML page. Claude Code
-usually reports the server as failed to connect.
+Cloudflare Access refused the request before it reached the app. With managed OAuth on (§4.1), a program without a
+valid service token gets a `401` with a `WWW-Authenticate: Bearer` header, and a browser gets a redirect to the Access
+sign-in page. A `403` with Cloudflare's HTML page means no policy admits the caller. Claude Code reports the server as
+failed to connect or as needing authentication (§10.3).
 
 1. Check both headers are sent, spelled `CF-Access-Client-Id` and `CF-Access-Client-Secret`, with the values of one
    token. Run the `curl` check in §2.3.
@@ -415,9 +442,10 @@ the WARNING and the `access` label still show what failed.
 
 ### 10.3 `401`, or Claude Code says the server needs authentication
 
-The in-app check never answers 401, and the server has no OAuth endpoints. A 401 comes from in front of the app, and
-Claude Code answers a 401 by offering an OAuth sign-in that can't work here. Treat it as §10.1: check the headers and
-the token.
+The in-app check never answers 401. A 401 comes from Access: the service-token headers are missing or wrong (§10.1).
+Claude Code answers it by offering an OAuth sign-in through Access's managed OAuth, and Access refuses to register it
+(`redirect_uri is not allowed by the account configuration`), because only the claude.ai callbacks are allowed (§4.1).
+Fix the headers and the token rather than signing in.
 
 ### 10.4 `503` with `{"error":"MCP access check misconfigured"}`
 

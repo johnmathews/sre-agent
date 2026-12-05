@@ -367,9 +367,9 @@ async def test_truenas_snapshots_exposes_list_snapshots(mock_settings: Any) -> N
 async def test_read_only_annotations(mock_settings: Any, tmp_path: Path) -> None:
     _enable_everything(mock_settings, tmp_path)
     tools = await _mcp_tools(mock_settings)
-    not_read_only = sorted(t.name for t in tools if not (t.annotations and t.annotations.readOnlyHint))
+    not_read_only = sorted(t.name for t in tools if not (t.annotations and t.annotations.read_only_hint))
     assert not_read_only == ["memory_record_incident"]
-    local = {t.name for t in tools if t.annotations and t.annotations.openWorldHint is False}
+    local = {t.name for t in tools if t.annotations and t.annotations.open_world_hint is False}
     assert "prometheus_instant_query" not in local
     assert {"get_current_time", "runbook_search", "sre_agent_get_conversation"} <= local
 
@@ -378,9 +378,9 @@ async def test_memory_record_incident_not_read_only(mock_settings: Any, tmp_path
     _enable_everything(mock_settings, tmp_path)
     tool = next(t for t in await _mcp_tools(mock_settings) if t.name == "memory_record_incident")
     assert tool.annotations is not None
-    assert tool.annotations.readOnlyHint is False
-    assert tool.annotations.destructiveHint is False
-    assert tool.annotations.idempotentHint is False
+    assert tool.annotations.read_only_hint is False
+    assert tool.annotations.destructive_hint is False
+    assert tool.annotations.idempotent_hint is False
 
 
 _CONSTRAINT_KEYS = (
@@ -420,11 +420,12 @@ def _param_contract(schema: dict[str, Any], required: bool) -> dict[str, Any]:
 def _contract(tools: list[mcp.types.Tool]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for tool in sorted(tools, key=lambda t: t.name):
-        required = set(tool.inputSchema.get("required", []))
-        properties: dict[str, Any] = tool.inputSchema.get("properties", {})
+        required = set(tool.input_schema.get("required", []))
+        properties: dict[str, Any] = tool.input_schema.get("properties", {})
         out[tool.name] = {
-            "annotations": tool.annotations.model_dump(exclude_none=True) if tool.annotations else None,
+            "annotations": tool.annotations.model_dump(by_alias=True, exclude_none=True) if tool.annotations else None,
             "parameters": {name: _param_contract(p, name in required) for name, p in sorted(properties.items())},
+            "title": tool.title,
         }
     return {"tools": out}
 

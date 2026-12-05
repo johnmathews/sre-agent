@@ -40,9 +40,9 @@ logger = logging.getLogger(__name__)
 def tool_annotations(spec: ToolSpec) -> ToolAnnotations:
     """MCP hints: read tools are read-only; the write tool is non-destructive and not idempotent."""
     if spec.read_only:
-        return ToolAnnotations(readOnlyHint=True, openWorldHint=spec.open_world)
+        return ToolAnnotations(read_only_hint=True, open_world_hint=spec.open_world)
     return ToolAnnotations(
-        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=spec.open_world
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=spec.open_world
     )
 
 

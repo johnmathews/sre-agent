@@ -18,7 +18,7 @@ dependencies = [
     "prometheus-client>=0.21",
     "apscheduler>=3.10,<4",
     "claude-agent-sdk>=0.2.121,<0.3",
-    "fastmcp>=3.4.10,<4",
+    "fastmcp>=4.2.7,<5",
     "pyjwt[crypto]>=2.15,<3",
     "anthropic>=0.120,<1",
     "openai>=2.34,<3",
@@ -41,7 +41,7 @@ dev = [
 ]
 
 [tool.uv]
-constraint-dependencies = ["mcp>=1.30,<2"]
+constraint-dependencies = ["mcp>=2.3,<3"]
 
 [tool.coverage.run]
 source = ["src"]

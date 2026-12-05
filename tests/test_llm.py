@@ -300,3 +300,76 @@ def test_is_retryable_llm_error_survives_a_cause_cycle() -> None:
     first.__cause__ = second
     second.__cause__ = first
     assert llm_mod._is_retryable_llm_error(first) is False  # pyright: ignore[reportPrivateUsage]
+
+
+# --- openai 3.x on the wire (W5). openai 3 sends through httpx2, like anthropic 2.x, so respx cannot see it. ---
+
+_CHAT_COMPLETION_OK = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _openai_chat(mock_settings: Any, handler: Any, base_url: str = "") -> Any:
+    """``create_llm`` on the OpenAI provider, with both SDK clients on a mock transport (nothing leaves the machine)."""
+    mock_settings.openai_base_url = base_url
+    chat: Any = llm_mod.create_llm(mock_settings)
+    chat.root_client._client = httpx2.Client(transport=httpx2.MockTransport(handler))
+    chat.root_async_client._client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    chat.root_client.max_retries = 0
+    chat.root_async_client.max_retries = 0
+    return chat
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_url"),
+    [
+        ("", "https://api.openai.com/v1/chat/completions"),
+        ("https://llm-gateway.example/v1", "https://llm-gateway.example/v1/chat/completions"),
+    ],
+)
+def test_openai_chat_request_on_the_wire(mock_settings: Any, base_url: str, expected_url: str) -> None:
+    sent: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return httpx2.Response(200, json=_CHAT_COMPLETION_OK)
+
+    chat = _openai_chat(mock_settings, handler, base_url)
+    assert response_text(chat.invoke("hi").content) == "ok"
+    assert response_text(asyncio.run(chat.ainvoke("hi")).content) == "ok"
+
+    assert len(sent) == 2
+    for request in sent:
+        assert str(request.url) == expected_url
+        assert request.headers["authorization"] == "Bearer sk-proj-test-fake"
+        body = json.loads(request.content)
+        assert body["model"] == "gpt-4o-mini"
+        assert body["temperature"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("outcome", "retryable"),
+    [
+        (429, True),
+        (503, True),
+        (401, False),
+        (400, False),
+        (httpx2.ConnectError("refused"), True),
+        (httpx2.ReadTimeout("slow"), True),
+    ],
+)
+def test_openai_wire_errors_classify_for_retry(mock_settings: Any, outcome: int | Exception, retryable: bool) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx2.Response(outcome, json={"error": {"message": "x", "type": "x", "code": "x"}})
+
+    chat = _openai_chat(mock_settings, handler)
+    with pytest.raises(Exception) as caught:
+        chat.invoke("hi")
+    assert llm_mod._is_retryable_llm_error(caught.value) is retryable  # pyright: ignore[reportPrivateUsage]

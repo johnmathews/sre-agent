@@ -24,7 +24,7 @@
 | `fastmcp`           | MCP server mounted at `/mcp` (`src/api/mcp_server.py`), with its `ToolCallObserver` middleware |
 | `claude-agent-sdk`  | Agent path when `LLM_PROVIDER=anthropic`, the one production runs (`src/agent/sdk_agent.py`, `src/agent/mcp_tools.py`) |
 | `anthropic`         | Anthropic SDK under `langchain-anthropic`; `src/agent/llm.py` classifies its errors for retry. 2.x sends through `httpx2`, which `respx` does not mock |
-| `openai`            | OpenAI SDK under `langchain-openai`; declared so its major is capped                        |
+| `openai`            | OpenAI SDK under `langchain-openai`; declared so its major is capped. 3.x sends through `httpx2`, which `respx` does not mock |
 | `starlette`         | ASGI types and `StreamingResponse`, imported directly by `src/api/main.py`                  |
 | `langchain-core`    | Tool, message and callback base classes, imported directly across `src/`                    |
 | `langgraph`         | `MemorySaver` checkpointer for the OpenAI agent path and the evals, imported by `src/agent/agent.py` |
@@ -36,12 +36,12 @@ Every package the code imports is declared, and the ones whose next major would 
 with its own migration.
 
 The constraints are those in `pyproject.toml`. The locked versions are those in `uv.lock` on 2026-11-28, except the
-anthropic, fastmcp and mcp rows (2026-12-05).
+anthropic, openai, fastmcp and mcp rows (2026-12-05).
 
 | Package                                         | Constraint       | Locked   | Why the cap                                                                                           |
 | ----------------------------------------------- | ---------------- | -------- | ----------------------------------------------------------------------------------------------------- |
 | `anthropic`                                     | `>=2.17,<3`      | 2.17.0   | 2.x sends every credential as `Authorization: Bearer` and goes through `httpx2`; `tests/test_llm.py` checks both on the wire. A 3.x is a new major |
-| `openai`                                        | `>=2.34,<3`      | 2.34.0   | 3.0 moves to httpx2; langchain-openai 1.x is built against the 2.x client                             |
+| `openai`                                        | `>=3.63,<4`      | 3.63.0   | 3.x sends through `httpx2`; langchain-openai 1.8 supports it (`langchain_openai/_compat.py`). `tests/test_llm.py` and `tests/test_embeddings.py` check the chat and embeddings requests on the wire. A 4.x is a new major |
 | `fastmcp`                                       | `>=4.2.7,<5`     | 4.2.7    | 4.x runs on MCP SDK 2 and gives every tool a default `title` (from its name) in `tools/list`; the contract snapshot records it. A 5.x is a new major |
 | `mcp` (uv `constraint-dependencies`, not a direct dependency) | `>=2.3,<3` | 2.3.0 | fastmcp's MCP SDK, also used by claude-agent-sdk (which supports 1.x and 2.x). 2.x renames the Python fields to snake_case (`read_only_hint`, `input_schema`, `is_error`); the wire keeps camelCase. The contract snapshot dumps `by_alias`, so it records the wire names |
 | `claude-agent-sdk`                              | `>=0.2.121,<0.3` | 0.2.189  | 0.x minor bumps break the API. Floor 0.2.121 fixes GHSA-h4mw-j7qp-8mwm (`resume` flag injection; this code passes no `resume`). Bundles Claude Code CLI 2.1.332 |
@@ -52,13 +52,13 @@ anthropic, fastmcp and mcp rows (2026-12-05).
 | `langchain-core`                                | `>=1.7,<2`       | 1.9.1    | Tool, message and callback base classes across `src/`                                                 |
 | `langgraph`                                     | `>=1.2,<2`       | 1.2.20   | The graph and checkpointer API in `src/agent/agent.py`                                                |
 | `langchain-anthropic`                           | `>=0.3,<2`       | 1.9.0    | Chat model class built in `src/agent/llm.py`. 1.9 passes `temperature` to anthropic 2.x through `extra_body` |
-| `langchain-openai`                              | `>=1.1.9,<2`     | 1.2.1    | `ChatOpenAI` in `src/agent/llm.py` and `src/eval/judge.py`, and `OpenAIEmbeddings` in `src/agent/retrieval/embeddings.py` |
+| `langchain-openai`                              | `>=1.1.9,<2`     | 1.8.7    | `ChatOpenAI` in `src/agent/llm.py` and `src/eval/judge.py`, and `OpenAIEmbeddings` in `src/agent/retrieval/embeddings.py` |
 | `langchain-chroma`                              | `>=0.2,<2`       | 1.1.0    | Vector store class in `src/agent/retrieval/`                                                          |
 | `apscheduler`                                   | `>=3.10,<4`      | 3.11.2   | 4.x is a rewrite of the scheduler API `src/report/scheduler.py` uses                                  |
 
 The other runtime packages (`uvicorn`, `httpx`, `pydantic`, `pydantic-settings`, `python-dotenv`, `pyyaml`,
-`prometheus-client`) carry a floor only. sre-agent #37 moved fastmcp and mcp past their old caps (2026-12-05); the
-anthropic and openai moves are tracked there too.
+`prometheus-client`) carry a floor only. sre-agent #37 moved anthropic, openai, fastmcp and mcp past their old caps
+(2026-12-05); each later major is its own migration.
 
 Check after any lock change:
 

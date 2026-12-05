@@ -1,16 +1,21 @@
 """Unit tests for the embedding pipeline — chunking and document loading."""
 
+import asyncio
+import json
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import httpx2
 import pytest
 
 from src.agent.retrieval.embeddings import (
+    EMBEDDING_MODEL,
     _chunk_text,
     _load_markdown_dir,
     _split_by_headings,
+    get_embeddings,
     load_all_documents,
     load_runbooks,
 )
@@ -289,3 +294,39 @@ class TestOversizedSectionHeading:
         (tmp_path / "a.md").write_text("# Title\n\n## Parent\n\n### Child\n\nBody.\n")
         docs = _load_markdown_dir(tmp_path)
         assert [d.metadata["section"] for d in docs] == ["Child"]
+
+
+class TestGetEmbeddingsOnTheWire:
+    """openai 3.x sends through httpx2, which respx cannot see: the SDK's clients get a mock transport (W5)."""
+
+    def test_embed_query_request(self, mock_settings: Any) -> None:
+        sent: list[httpx2.Request] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}],
+                    "model": EMBEDDING_MODEL,
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+
+        emb: Any = get_embeddings()
+        # The tiktoken length check runs before the SDK and downloads its encoding; it is not what this checks.
+        emb.check_embedding_ctx_length = False
+        emb.client._client._client = httpx2.Client(transport=httpx2.MockTransport(handler))
+        emb.async_client._client._client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+
+        assert emb.embed_query("disk full") == [0.25, 0.5]
+        assert asyncio.run(emb.aembed_query("disk full")) == [0.25, 0.5]
+
+        assert len(sent) == 2
+        for request in sent:
+            assert str(request.url) == "https://api.openai.com/v1/embeddings"
+            assert request.headers["authorization"] == "Bearer sk-proj-test-fake"
+            body = json.loads(request.content)
+            assert body["model"] == EMBEDDING_MODEL
+            assert body["input"] == ["disk full"]

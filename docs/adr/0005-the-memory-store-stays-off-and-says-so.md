@@ -1,6 +1,6 @@
 # ADR-0005: The memory store stays off, and says so
 
-**Status:** Accepted. **Date:** 2026-11-11.
+**Status:** Superseded by [ADR-0010](0010-the-memory-store-is-on.md) (2026-12-05). **Date:** 2026-11-11.
 
 ## 1. Context
 

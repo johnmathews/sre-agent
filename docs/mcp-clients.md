@@ -255,7 +255,8 @@ for s in TOOL_SPECS: print(s.group, s.name)
 '
 ```
 
-The deployed server leaves `MEMORY_DB_PATH` empty, so its clients saw 32 tools on 2026-11-11.
+The deployed server sets `MEMORY_DB_PATH` since 2026-12-05 ([ADR-0010](adr/0010-the-memory-store-is-on.md)), so its
+clients see 37 tools, the four `memory_*` ones included (checked 2026-12-05).
 
 ## 7. Config-dependent tools
 

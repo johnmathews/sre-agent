@@ -41,7 +41,7 @@ connection and logs one INFO line at startup naming its tools and the missing se
 | TrueNAS SCALE    | `truenas_pool_status`, `truenas_list_shares`, `truenas_snapshots`, `truenas_system_status`, `truenas_apps` | `TRUENAS_URL`               | No                        |
 | HDD Power Status | `hdd_power_status`                                                                                         | `TRUENAS_URL` and `PROMETHEUS_URL` | No                 |
 | PBS              | `pbs_datastore_status`, `pbs_list_backups`, `pbs_list_tasks`                                               | `PBS_URL`                   | No                        |
-| Memory           | `memory_search_incidents`, `memory_record_incident`, `memory_get_previous_report`, `memory_check_baseline` | `MEMORY_DB_PATH`            | No (off in production)    |
+| Memory           | `memory_search_incidents`, `memory_record_incident`, `memory_get_previous_report`, `memory_check_baseline` | `MEMORY_DB_PATH`            | No (on in production since 2026-12-05) |
 | Change Timeline  | `what_changed`                                                                                             | Any of `UPGRADE_ADVISOR_DB_PATH`, `PROXMOX_URL`, `LOKI_URL`; each adds its source | No |
 | Conversation History | `sre_agent_list_conversations`, `sre_agent_get_conversation`                                           | `CONVERSATION_HISTORY_DIR`  | No (`/mcp` only)          |
 

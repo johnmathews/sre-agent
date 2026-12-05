@@ -56,8 +56,8 @@ tools (`mcp__docs__*`, such as `search_docs`). Those tools belong to that server
 `/mcp` serves every enabled tool over Streamable HTTP, so MCP clients call tools directly without the agent loop.
 Cloudflare Access guards the public hostname. The app also checks the Access JWT itself (`McpAccessCheck`), because
 the container port is reachable on the LAN. `MCP_ACCESS_MODE` sets what the check does: `off`, `log` (the default:
-name callers, refuse none) or `enforce` (403 without a valid JWT). Production runs `log` with no AUD configured, so no
-caller is verified yet (home-server #422 sets the AUD, then moves to `enforce`). The modes, the client names and the
+name callers, refuse none) or `enforce` (403 without a valid JWT). Production runs `enforce` (since 2026-12-05), so a
+request without a valid Access JWT gets 403. The modes, the client names and the
 rollout are in [architecture.md](architecture.md#access-check) and [mcp-clients.md](mcp-clients.md).
 
 **How a tool reaches `/mcp`:** `src/api/mcp_server.py` adds one MCP tool per spec that the settings enable:

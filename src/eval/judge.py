@@ -1,17 +1,41 @@
-"""LLM-as-judge — scores agent answers against a rubric."""
+"""LLM-as-judge — scores agent answers against a rubric.
+
+On ``LLM_PROVIDER=openai`` the judge calls the OpenAI API with ``OPENAI_API_KEY``. On ``LLM_PROVIDER=anthropic`` it
+asks Claude through the Claude Agent SDK, with no tools, so it signs in the way the agent does: through the Claude
+Code login (``~/.claude`` or ``CLAUDE_CONFIG_DIR``), never with ``ANTHROPIC_API_KEY`` (#78).
+"""
 
 import json
 import logging
 import re
 
-from langchain_core.language_models import BaseChatModel
+from claude_agent_sdk import ClaudeAgentOptions, query
+from claude_agent_sdk.types import AssistantMessage, Message, ResultMessage, TextBlock
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
-from src.agent.llm import create_anthropic_chat
 from src.eval.models import JudgeScore
 
 logger = logging.getLogger(__name__)
+
+# The judge uses a smaller model than the agent: grading against a rubric is the easier task, and a different model
+# avoids self-evaluation bias.
+JUDGE_MODELS: dict[str, str] = {
+    "openai": "gpt-4o-mini",
+    "anthropic": "claude-haiku-4-5-20251001",
+}
+
+_CLAUDE_JUDGE_SYSTEM = "You are an evaluation judge. Answer only in the format the request asks for."
+
+_SIGN_IN_HINT = (
+    "The eval judge and the agent both sign in through the Claude Code login, not ANTHROPIC_API_KEY. "
+    "Run `claude login` (or set CLAUDE_CONFIG_DIR to a signed-in config directory), then run make eval again."
+)
+
+
+class JudgeUnavailableError(RuntimeError):
+    """The judge could not get an answer from its model: it could not sign in, or the Claude CLI failed."""
+
 
 _JUDGE_PROMPT = """\
 You are an evaluation judge for an SRE assistant chatbot. Your job is to assess \
@@ -46,6 +70,56 @@ and does not contain fabricated data contradicting the available data.
 """
 
 
+def _claude_options(model: str) -> ClaudeAgentOptions:
+    """One turn, no built-in tools and no MCP servers. ``ANTHROPIC_API_KEY`` is emptied for the CLI, as for the agent
+    (``src/agent/sdk_agent.py``), because the CLI would send it as an ``X-Api-Key``."""
+    return ClaudeAgentOptions(
+        system_prompt=_CLAUDE_JUDGE_SYSTEM,
+        model=model,
+        tools=[],
+        mcp_servers={},
+        max_turns=1,
+        env={"ANTHROPIC_API_KEY": ""},
+    )
+
+
+async def _ask_claude(prompt: str, model: str) -> str:
+    """Ask Claude one question through the Agent SDK; return the answer's text.
+
+    Raises ``JudgeUnavailableError`` when the CLI reports an error, such as a refused login.
+    """
+    messages: list[Message] = [msg async for msg in query(prompt=prompt, options=_claude_options(model))]
+    text = ""
+    for msg in messages:
+        if isinstance(msg, AssistantMessage):
+            for block in msg.content:
+                if isinstance(block, TextBlock) and block.text:
+                    text = block.text
+            if msg.error is not None:
+                raise JudgeUnavailableError(f"Claude refused the judge ({msg.error}): {text}")
+        elif isinstance(msg, ResultMessage):
+            if msg.is_error:
+                detail = msg.result or "; ".join(msg.errors or []) or msg.subtype
+                raise JudgeUnavailableError(f"Claude refused the judge: {detail}")
+            if isinstance(msg.result, str) and msg.result.strip():
+                text = msg.result
+    return text
+
+
+async def check_judge(llm_provider: str) -> None:
+    """Check the judge can get an answer before any case runs, so a bad login stops ``make eval`` early.
+
+    On ``anthropic`` this asks the judge model one short question through the Claude CLI. The OpenAI judge is not
+    checked. Raises ``JudgeUnavailableError`` with what went wrong and how to sign in.
+    """
+    if llm_provider != "anthropic":
+        return
+    try:
+        await _ask_claude("Reply with the single word OK.", JUDGE_MODELS["anthropic"])
+    except Exception as exc:
+        raise JudgeUnavailableError(f"The eval judge cannot reach Claude: {exc}\n{_SIGN_IN_HINT}") from exc
+
+
 async def judge_answer(
     question: str,
     answer: str,
@@ -54,7 +128,6 @@ async def judge_answer(
     model: str = "gpt-4o-mini",
     base_url: str | None = None,
     llm_provider: str = "openai",
-    anthropic_api_key: str = "",
     available_data: str = "Not provided.",
 ) -> JudgeScore:
     """Score an agent answer against a rubric using LLM-as-judge.
@@ -63,24 +136,22 @@ async def judge_answer(
         question: The original question asked.
         answer: The agent's answer text.
         rubric: Quality criteria the answer should meet.
-        openai_api_key: OpenAI API key for the grading LLM.
+        openai_api_key: OpenAI API key for the grading LLM (openai only).
         model: Model to use for grading (default: gpt-4o-mini).
-        base_url: Optional OpenAI-compatible proxy URL.
-        llm_provider: "openai" or "anthropic".
-        anthropic_api_key: Anthropic API key (required when llm_provider=anthropic).
+        base_url: Optional OpenAI-compatible proxy URL (openai only).
+        llm_provider: "openai", or "anthropic" to grade through the Claude Agent SDK on the Claude Code login.
         available_data: Summary of mock data available to the agent for hallucination detection.
 
     Returns:
         JudgeScore with passed/failed and explanation.
+
+    Raises:
+        JudgeUnavailableError: on anthropic, when the Claude CLI reports an error such as a refused login.
     """
-    llm: BaseChatModel
+    prompt = _JUDGE_PROMPT.format(question=question, answer=answer, rubric=rubric, available_data=available_data)
+    raw_text: str
     if llm_provider == "anthropic":
-        llm = create_anthropic_chat(
-            api_key=anthropic_api_key,
-            model=model,
-            temperature=0.0,
-            max_tokens=1024,
-        )
+        raw_text = await _ask_claude(prompt, model)
     else:
         llm = ChatOpenAI(
             model=model,
@@ -88,10 +159,8 @@ async def judge_answer(
             api_key=SecretStr(openai_api_key),
             base_url=base_url,
         )
-
-    prompt = _JUDGE_PROMPT.format(question=question, answer=answer, rubric=rubric, available_data=available_data)
-    response = await llm.ainvoke(prompt)
-    raw_text = str(response.content)
+        response = await llm.ainvoke(prompt)
+        raw_text = str(response.content)
 
     # Strip markdown code fences (```json ... ```) that some models add
     stripped = re.sub(r"^```(?:json)?\s*\n?", "", raw_text.strip())

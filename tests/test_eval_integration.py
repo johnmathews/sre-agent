@@ -451,3 +451,171 @@ class TestTruenasCases:
             await run_eval_case(_prometheus_case(), openai_api_key="sk-fake", openai_model="gpt-4o-mini")
 
         assert current() is before
+
+
+def _result(*, text: str, is_error: bool = False) -> Any:
+    from claude_agent_sdk.types import ResultMessage
+
+    return ResultMessage(
+        subtype="success",
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=is_error,
+        num_turns=1,
+        session_id="s",
+        result=text,
+    )
+
+
+def _refused_login() -> list[Any]:
+    """What the Claude CLI yields when it cannot sign in."""
+    from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+    return [
+        AssistantMessage(
+            content=[TextBlock(text="Invalid API key · Please run /login")],
+            model="<synthetic>",
+            error="authentication_failed",
+        ),
+        _result(text="Invalid API key · Please run /login", is_error=True),
+    ]
+
+
+@pytest.mark.integration
+class TestJudgeOnClaude:
+    """On the anthropic provider the judge asks Claude through the Agent SDK, on the agent's own login (#78)."""
+
+    async def test_the_judge_goes_through_the_sdk_and_never_calls_the_api_itself(self) -> None:
+        import respx
+
+        seen: list[Any] = []
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            seen.append((prompt, options))
+            yield _result(text='{"passed": true, "explanation": "All criteria met"}')
+
+        with respx.mock(assert_all_called=False) as router:
+            api = router.route(host="api.anthropic.com").respond(401)
+            with patch("src.eval.judge.query", fake_query):
+                score = await judge_answer(
+                    question="What alerts are firing?",
+                    answer="HighCPU on jellyfin.",
+                    rubric="1. Mentions HighCPU",
+                    llm_provider="anthropic",
+                    model="claude-haiku-4-5-20251001",
+                )
+
+        assert score.passed
+        assert not api.called
+        prompt, options = seen[0]
+        assert "HighCPU on jellyfin." in prompt
+        assert options.model == "claude-haiku-4-5-20251001"
+        assert options.tools == []  # no built-in tools
+        assert options.mcp_servers == {}
+        assert options.max_turns == 1
+        # The CLI would send ANTHROPIC_API_KEY as an X-Api-Key; the judge signs in the way the agent does.
+        assert options.env["ANTHROPIC_API_KEY"] == ""
+
+    async def test_a_refused_login_raises_instead_of_scoring(self) -> None:
+        from src.eval.judge import JudgeUnavailableError
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            for msg in _refused_login():
+                yield msg
+
+        with patch("src.eval.judge.query", fake_query), pytest.raises(JudgeUnavailableError, match="/login"):
+            await judge_answer(question="q", answer="a", rubric="r", llm_provider="anthropic", model="m")
+
+    async def test_the_judge_reads_the_last_text_when_the_result_is_empty(self) -> None:
+        from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            yield AssistantMessage(content=[TextBlock(text='{"passed": false, "explanation": "No"}')], model="m")
+            yield _result(text="")
+
+        with patch("src.eval.judge.query", fake_query):
+            score = await judge_answer(question="q", answer="a", rubric="r", llm_provider="anthropic", model="m")
+
+        assert not score.passed
+        assert score.explanation == "No"
+
+
+@pytest.mark.integration
+class TestCheckJudge:
+    """``check_judge`` makes ``make eval`` stop before the first case when the judge cannot sign in (#78)."""
+
+    async def test_a_refused_login_says_how_to_sign_in(self) -> None:
+        from src.eval.judge import JudgeUnavailableError, check_judge
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            for msg in _refused_login():
+                yield msg
+
+        with patch("src.eval.judge.query", fake_query), pytest.raises(JudgeUnavailableError) as raised:
+            await check_judge("anthropic")
+
+        message = str(raised.value)
+        assert "claude login" in message
+        assert "Invalid API key" in message
+
+    async def test_a_cli_that_will_not_start_is_reported_the_same_way(self) -> None:
+        from src.eval.judge import JudgeUnavailableError, check_judge
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            raise RuntimeError("Claude Code not found")
+            yield  # pragma: no cover
+
+        with patch("src.eval.judge.query", fake_query), pytest.raises(JudgeUnavailableError, match="not found"):
+            await check_judge("anthropic")
+
+    async def test_a_working_login_passes(self) -> None:
+        from src.eval.judge import JUDGE_MODELS, check_judge
+
+        models: list[str] = []
+
+        async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+            models.append(options.model)
+            yield _result(text="OK")
+
+        with patch("src.eval.judge.query", fake_query):
+            await check_judge("anthropic")
+
+        assert models == [JUDGE_MODELS["anthropic"]]
+
+    async def test_the_openai_judge_is_not_checked(self) -> None:
+        from src.eval.judge import check_judge
+
+        query = AsyncMock()
+        with patch("src.eval.judge.query", query):
+            await check_judge("openai")
+
+        query.assert_not_called()
+
+
+@pytest.mark.integration
+class TestRunEvalStopsWhenTheJudgeCannotSignIn:
+    def test_make_eval_exits_2_before_any_case_runs(self, capsys: pytest.CaptureFixture[str]) -> None:
+        import scripts.run_eval as run_eval
+        from src.eval.judge import JudgeUnavailableError
+
+        config = {
+            "llm_provider": "anthropic",
+            "openai_api_key": "",
+            "openai_model": "",
+            "openai_base_url": "",
+            "anthropic_api_key": "sk-ant-fake",
+            "anthropic_model": "claude-sonnet-5-5",
+        }
+        case_runner = AsyncMock()
+        with (
+            patch.object(run_eval, "_get_llm_config", return_value=config),
+            patch.object(run_eval, "check_judge", AsyncMock(side_effect=JudgeUnavailableError("sign in first"))),
+            patch.object(run_eval, "run_eval_case", case_runner),
+            patch("sys.argv", ["run_eval"]),
+            pytest.raises(SystemExit) as exited,
+        ):
+            run_eval.main()
+
+        assert exited.value.code == 2
+        case_runner.assert_not_called()
+        assert "sign in first" in capsys.readouterr().err

@@ -102,8 +102,9 @@ To run the web audit locally: `cd web && npm audit --omit=dev`.
 The LLM provider is selected via `LLM_PROVIDER` in `.env` (`openai` or `anthropic`, default: `openai`). The model is
 configured per-provider via `OPENAI_MODEL` or `ANTHROPIC_MODEL`.
 
-The LLM factory in `src/agent/llm.py` centralises provider selection — all LLM instantiation sites (agent, report
-generator, eval judge) call `create_llm()` instead of constructing provider classes directly.
+The LLM factory in `src/agent/llm.py` centralises provider selection: the openai agent path, the report generator
+and `ask_text()` call `create_llm()` instead of constructing provider classes directly. The eval judge builds its own
+`ChatOpenAI` on openai and goes through the Claude Agent SDK on anthropic (#78).
 
 ### OpenAI Models
 

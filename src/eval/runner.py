@@ -26,7 +26,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from src.agent.agent import SREAgent, build_agent
 from src.agent.tools.truenas_fake import FakeTruenas
 from src.config import Settings
-from src.eval.judge import judge_answer
+from src.eval.judge import JUDGE_MODELS, judge_answer
 from src.eval.models import EvalCase, EvalResult, JudgeScore, MemorySeed, ToolScore
 from src.observability.sdk_metrics import extract_tool_names
 
@@ -53,14 +53,6 @@ async def _with_progress[T](label: str, coro: Coroutine[Any, Any, T]) -> T:
 
 _MAX_RETRIES = 3
 _RETRY_BACKOFF = [30, 60, 120]  # seconds to wait before each retry
-
-# Use a different model for the judge to avoid self-evaluation bias.
-# The judge task (structured rubric assessment) is simpler than the agent task,
-# so a smaller/cheaper model works well.
-_JUDGE_MODELS: dict[str, str] = {
-    "openai": "gpt-4o-mini",
-    "anthropic": "claude-haiku-4-5-20251001",
-}
 
 
 def _is_rate_limit_error(exc: BaseException) -> bool:
@@ -441,7 +433,7 @@ async def run_eval_case(
     judge_score: JudgeScore
     available_data = _summarize_available_data(case)
     try:
-        judge_model = _JUDGE_MODELS.get(llm_provider, "gpt-4o-mini")
+        judge_model = JUDGE_MODELS.get(llm_provider, JUDGE_MODELS["openai"])
         judge_score = await _with_progress(
             "Judge scoring",
             judge_answer(
@@ -452,7 +444,6 @@ async def run_eval_case(
                 model=judge_model,
                 base_url=openai_base_url or None,
                 llm_provider=llm_provider,
-                anthropic_api_key=anthropic_api_key,
                 available_data=available_data,
             ),
         )

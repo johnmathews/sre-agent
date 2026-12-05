@@ -35,14 +35,15 @@ Every package the code imports is declared, and the ones whose next major would 
 `uv lock --upgrade` then stays inside the majors this code is written for. Moving past a cap is a deliberate change
 with its own migration.
 
-The constraints are those in `pyproject.toml`. The locked versions are those in `uv.lock` on 2026-11-28.
+The constraints are those in `pyproject.toml`. The locked versions are those in `uv.lock` on 2026-11-28, except the
+fastmcp and mcp rows (2026-12-05).
 
 | Package                                         | Constraint       | Locked   | Why the cap                                                                                           |
 | ----------------------------------------------- | ---------------- | -------- | ----------------------------------------------------------------------------------------------------- |
 | `anthropic`                                     | `>=0.120,<1`     | 0.125.0  | 2.x rejects `temperature` with a 400, which breaks every no-tools call. Floor is langchain-anthropic's |
 | `openai`                                        | `>=2.34,<3`      | 2.34.0   | 3.0 moves to httpx2; langchain-openai 1.x is built against the 2.x client                             |
-| `fastmcp`                                       | `>=3.4.10,<4`    | 3.4.11   | 4.0 moves to MCP SDK 2.0. Floor 3.4.10 carries the advisory fix                                       |
-| `mcp` (uv `constraint-dependencies`, not a direct dependency) | `>=1.30,<2` | 1.30.0 | fastmcp's MCP SDK. The floor is the first release free of its known advisories. fastmcp 3 already requires `<2`; the constraint keeps that if fastmcp is ever relaxed |
+| `fastmcp`                                       | `>=4.2.7,<5`     | 4.2.7    | 4.x runs on MCP SDK 2 and gives every tool a default `title` (from its name) in `tools/list`; the contract snapshot records it. A 5.x is a new major |
+| `mcp` (uv `constraint-dependencies`, not a direct dependency) | `>=2.3,<3` | 2.3.0 | fastmcp's MCP SDK, also used by claude-agent-sdk (which supports 1.x and 2.x). 2.x renames the Python fields to snake_case (`read_only_hint`, `input_schema`, `is_error`); the wire keeps camelCase. The contract snapshot dumps `by_alias`, so it records the wire names |
 | `claude-agent-sdk`                              | `>=0.2.121,<0.3` | 0.2.189  | 0.x minor bumps break the API. Floor 0.2.121 fixes GHSA-h4mw-j7qp-8mwm (`resume` flag injection; this code passes no `resume`). Bundles Claude Code CLI 2.1.332 |
 | `starlette`                                     | `>=1.3.1,<2`     | 1.10.0   | The ASGI middleware and the manual `/mcp` lifespan entry in `src/api/main.py`. The floor is the first release free of its known advisories |
 | `fastapi`                                       | `>=0.115,<1`     | 0.162.4  | A 1.0 is a new major. 0.162 already hid included routers from `app.routes`                           |
@@ -56,7 +57,8 @@ The constraints are those in `pyproject.toml`. The locked versions are those in 
 | `apscheduler`                                   | `>=3.10,<4`      | 3.11.2   | 4.x is a rewrite of the scheduler API `src/report/scheduler.py` uses                                  |
 
 The other runtime packages (`uvicorn`, `httpx`, `pydantic`, `pydantic-settings`, `python-dotenv`, `pyyaml`,
-`prometheus-client`) carry a floor only. Moves past these caps are tracked in sre-agent #37.
+`prometheus-client`) carry a floor only. sre-agent #37 moved fastmcp and mcp past their old caps (2026-12-05); the
+anthropic and openai moves are tracked there too.
 
 Check after any lock change:
 

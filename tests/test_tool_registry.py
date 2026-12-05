@@ -163,7 +163,7 @@ async def test_surfaces_built_from_registry(mock_settings: Any, tmp_path: Path) 
     The conversation tools are /mcp only; every other tool is on all three surfaces.
     """
     from fastmcp import Client
-    from mcp.types import ListToolsRequest
+    from mcp import Client as McpClient
 
     from src.agent.agent import _get_tools
     from src.agent.mcp_tools import build_mcp_server
@@ -173,7 +173,8 @@ async def test_surfaces_built_from_registry(mock_settings: Any, tmp_path: Path) 
 
     agent_tools = _get_tools()
     sdk_server = build_mcp_server(settings)["instance"]
-    sdk_tools = (await sdk_server.request_handlers[ListToolsRequest](ListToolsRequest(method="tools/list"))).root.tools
+    async with McpClient(sdk_server) as sdk_client:
+        sdk_tools = (await sdk_client.list_tools()).tools
     async with Client(build_fastmcp_server(settings)) as client:
         mcp_tools = await client.list_tools()
 
@@ -192,8 +193,8 @@ async def test_surfaces_built_from_registry(mock_settings: Any, tmp_path: Path) 
         spec = get_spec(tool.name)
         assert spec is not None and tool is spec.tool, f"{tool.name}: the agent's tool is not the registry's"
         served = mcp_by_name[tool.name]
-        assert input_schema(spec) == served.inputSchema, f"{tool.name}: agent and /mcp schemas differ"
-        assert sdk_by_name[tool.name].inputSchema == served.inputSchema, f"{tool.name}: SDK and /mcp schemas differ"
+        assert input_schema(spec) == served.input_schema, f"{tool.name}: agent and /mcp schemas differ"
+        assert sdk_by_name[tool.name].input_schema == served.input_schema, f"{tool.name}: SDK and /mcp schemas differ"
         assert sdk_by_name[tool.name].description == served.description == tool.description
 
 

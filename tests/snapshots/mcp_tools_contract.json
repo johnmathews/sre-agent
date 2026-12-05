@@ -26,14 +26,16 @@
           "required": false,
           "type": "boolean"
         }
-      }
+      },
+      "title": "Container Status"
     },
     "get_current_time": {
       "annotations": {
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "parameters": {}
+      "parameters": {},
+      "title": "Get Current Time"
     },
     "grafana_get_alert_rules": {
       "annotations": {
@@ -68,7 +70,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Grafana Get Alert Rules"
     },
     "grafana_get_alerts": {
       "annotations": {
@@ -87,7 +90,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Grafana Get Alerts"
     },
     "grafana_get_dashboard": {
       "annotations": {
@@ -104,7 +108,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Grafana Get Dashboard"
     },
     "grafana_search_dashboards": {
       "annotations": {
@@ -117,7 +122,8 @@
           "required": true,
           "type": "string"
         }
-      }
+      },
+      "title": "Grafana Search Dashboards"
     },
     "hdd_power_status": {
       "annotations": {
@@ -135,7 +141,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Hdd Power Status"
     },
     "loki_correlate_changes": {
       "annotations": {
@@ -164,7 +171,8 @@
           "required": false,
           "type": "integer"
         }
-      }
+      },
+      "title": "Loki Correlate Changes"
     },
     "loki_list_label_values": {
       "annotations": {
@@ -194,7 +202,8 @@
           "required": false,
           "type": "string"
         }
-      }
+      },
+      "title": "Loki List Label Values"
     },
     "loki_metric_query": {
       "annotations": {
@@ -223,7 +232,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Loki Metric Query"
     },
     "loki_query_logs": {
       "annotations": {
@@ -259,7 +269,8 @@
           "required": false,
           "type": "string"
         }
-      }
+      },
+      "title": "Loki Query Logs"
     },
     "memory_check_baseline": {
       "annotations": {
@@ -280,7 +291,8 @@
           "required": true,
           "type": "string"
         }
-      }
+      },
+      "title": "Memory Check Baseline"
     },
     "memory_get_previous_report": {
       "annotations": {
@@ -295,7 +307,8 @@
           "required": false,
           "type": "integer"
         }
-      }
+      },
+      "title": "Memory Get Previous Report"
     },
     "memory_record_incident": {
       "annotations": {
@@ -338,7 +351,8 @@
           "required": true,
           "type": "string"
         }
-      }
+      },
+      "title": "Memory Record Incident"
     },
     "memory_search_incidents": {
       "annotations": {
@@ -368,14 +382,16 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Memory Search Incidents"
     },
     "pbs_datastore_status": {
       "annotations": {
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "parameters": {}
+      "parameters": {},
+      "title": "Pbs Datastore Status"
     },
     "pbs_list_backups": {
       "annotations": {
@@ -389,7 +405,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Pbs List Backups"
     },
     "pbs_list_tasks": {
       "annotations": {
@@ -409,7 +426,8 @@
           "required": false,
           "type": "integer"
         }
-      }
+      },
+      "title": "Pbs List Tasks"
     },
     "prometheus_instant_query": {
       "annotations": {
@@ -428,7 +446,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Prometheus Instant Query"
     },
     "prometheus_range_query": {
       "annotations": {
@@ -457,7 +476,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Prometheus Range Query"
     },
     "prometheus_search_metrics": {
       "annotations": {
@@ -471,7 +491,8 @@
           "required": true,
           "type": "string"
         }
-      }
+      },
+      "title": "Prometheus Search Metrics"
     },
     "proxmox_get_guest_config": {
       "annotations": {
@@ -498,7 +519,8 @@
           "required": false,
           "type": "integer|null"
         }
-      }
+      },
+      "title": "Proxmox Get Guest Config"
     },
     "proxmox_list_guests": {
       "annotations": {
@@ -515,7 +537,8 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Proxmox List Guests"
     },
     "proxmox_list_tasks": {
       "annotations": {
@@ -535,14 +558,16 @@
           "required": false,
           "type": "integer"
         }
-      }
+      },
+      "title": "Proxmox List Tasks"
     },
     "proxmox_node_status": {
       "annotations": {
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "parameters": {}
+      "parameters": {},
+      "title": "Proxmox Node Status"
     },
     "runbook_search": {
       "annotations": {
@@ -561,7 +586,8 @@
           "required": true,
           "type": "string"
         }
-      }
+      },
+      "title": "Runbook Search"
     },
     "scrape_targets": {
       "annotations": {
@@ -581,7 +607,8 @@
           "required": false,
           "type": "boolean"
         }
-      }
+      },
+      "title": "Scrape Targets"
     },
     "service_health": {
       "annotations": {
@@ -601,7 +628,8 @@
           "required": false,
           "type": "string"
         }
-      }
+      },
+      "title": "Service Health"
     },
     "sre_agent_get_conversation": {
       "annotations": {
@@ -614,7 +642,8 @@
           "required": true,
           "type": "string"
         }
-      }
+      },
+      "title": "Sre Agent Get Conversation"
     },
     "sre_agent_list_conversations": {
       "annotations": {
@@ -629,14 +658,16 @@
           "required": false,
           "type": "integer"
         }
-      }
+      },
+      "title": "Sre Agent List Conversations"
     },
     "truenas_apps": {
       "annotations": {
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "parameters": {}
+      "parameters": {},
+      "title": "Truenas Apps"
     },
     "truenas_list_shares": {
       "annotations": {
@@ -654,14 +685,16 @@
           "required": false,
           "type": "string|null"
         }
-      }
+      },
+      "title": "Truenas List Shares"
     },
     "truenas_pool_status": {
       "annotations": {
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "parameters": {}
+      "parameters": {},
+      "title": "Truenas Pool Status"
     },
     "truenas_snapshots": {
       "annotations": {
@@ -686,14 +719,16 @@
           "required": false,
           "type": "boolean"
         }
-      }
+      },
+      "title": "Truenas Snapshots"
     },
     "truenas_system_status": {
       "annotations": {
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "parameters": {}
+      "parameters": {},
+      "title": "Truenas System Status"
     },
     "upgrade_status": {
       "annotations": {
@@ -715,7 +750,8 @@
           "required": false,
           "type": "integer"
         }
-      }
+      },
+      "title": "Upgrade Status"
     },
     "what_changed": {
       "annotations": {
@@ -736,7 +772,8 @@
           "required": false,
           "type": "string"
         }
-      }
+      },
+      "title": "What Changed"
     }
   }
 }

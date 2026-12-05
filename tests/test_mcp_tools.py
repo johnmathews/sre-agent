@@ -8,7 +8,8 @@ import httpx
 import pytest
 import respx
 from claude_agent_sdk import SdkMcpTool
-from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, ListToolsRequest
+from mcp import Client
+from mcp.types import CallToolResult
 from prometheus_client import REGISTRY
 
 from src.agent.mcp_tools import build_mcp_server, build_sdk_tools
@@ -33,17 +34,16 @@ def _text(result: dict[str, Any]) -> str:
 async def _list_via_server(settings: Any, exclude: set[str] | None = None) -> list[str]:
     """Tool names as the SDK lists them to the CLI."""
     server = build_mcp_server(settings, exclude=exclude or set())["instance"]
-    result = await server.request_handlers[ListToolsRequest](ListToolsRequest(method="tools/list"))
-    return [tool.name for tool in result.root.tools]
+    async with Client(server) as client:
+        result = await client.list_tools()
+    return [tool.name for tool in result.tools]
 
 
 async def _call_via_server(settings: Any, name: str, arguments: dict[str, Any]) -> CallToolResult:
-    """Call a tool the way the SDK does for the CLI: through the server's tools/call handler."""
+    """Call a tool the way the CLI does: a tools/call over an in-process MCP session to the SDK's server."""
     server = build_mcp_server(settings)["instance"]
-    request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
-    result = await server.request_handlers[CallToolRequest](request)
-    assert isinstance(result.root, CallToolResult)
-    return result.root
+    async with Client(server) as client:
+        return await client.call_tool(name, arguments)
 
 
 class TestBuildMcpServer:
@@ -95,7 +95,7 @@ class TestSdkHandler:
         result = await _call_via_server(
             mock_settings, "prometheus_range_query", {"query": "up", "start": "not-a-time", "end": "now"}
         )
-        assert result.isError is True
+        assert result.is_error is True
         assert "Invalid range query parameters" in result.content[0].text  # type: ignore[union-attr]
 
     async def test_unexpected_exception_is_logged_and_an_error(
@@ -108,7 +108,7 @@ class TestSdkHandler:
         ):
             result = await _call_via_server(mock_settings, "get_current_time", {})
 
-        assert result.isError is True
+        assert result.is_error is True
         assert result.content[0].text == "Tool error: RuntimeError: socket gone"  # type: ignore[union-attr]
         [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert record.name == TOOL_CALL_LOGGER
@@ -135,7 +135,7 @@ class TestSdkHandlerObservation:
         with caplog.at_level(logging.INFO, logger=TOOL_CALL_LOGGER):
             result = await _call_via_server(mock_settings, "prometheus_search_metrics", {"search_term": "cpu"})
 
-        assert result.isError is False
+        assert result.is_error is False
         [record] = tool_call_records(caplog)
         parsed = fields(record)
         assert parsed["tool"] == "prometheus_search_metrics"

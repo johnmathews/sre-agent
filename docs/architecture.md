@@ -316,9 +316,10 @@ Client ID). `MCP_CLIENT_NAMES` maps that identity to a client name (`src/api/mcp
   `missing` (no header), `invalid` (a header that failed verification), `unconfigured` (no AUD or team domain) or
   `off`.
 - `MCP_ACCESS_MODE=off` and a restart switch the check off.
-- Production runs `log` with `MCP_CF_ACCESS_AUD` empty, so every request counts as `access="unconfigured"` and every
-  client as `unknown`. home-server #422 sets the AUD and the client names, then switches to `enforce` once only
-  expected clients show as `verified`.
+- Production runs `enforce` (since 2026-12-05, home-server #422), with the AUD of the Access application in front of
+  the MCP host and three client names: `claude-code`, `gatus` and `john` (the claude.ai connector, which signs in
+  through Access's managed OAuth, [mcp-clients.md](mcp-clients.md) §4.1). Before that it ran `log`, first with no AUD
+  (every request `unconfigured`), then from 2026-11-22 with the AUD set.
 
 ### Architecture
 

@@ -40,6 +40,9 @@ test-results/
 # Engineering-team working directory (evaluation reports, plans)
 .engineering-team/
 
+# Playwright MCP browser scratch output (screenshots, page snapshots with internal hosts)
+.playwright-mcp/
+
 # Claude Code workspace-local config
 .claude/
 .superpowers/

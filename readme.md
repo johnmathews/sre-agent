@@ -542,8 +542,8 @@ Complete. Direct API collectors, one LLM narrative, email delivery and a cron sc
 
 ### Phase 7: Agent Memory Store
 
-Built, and off in production. SQLite store for reports, incidents and metric baselines, with four tools. Startup warns
-while `MEMORY_DB_PATH` is unset.
+Complete, and on in production since 2026-12-05 ([ADR-0010](docs/adr/0010-the-memory-store-is-on.md)). SQLite store
+for reports, incidents and metric baselines, with four tools. Startup warns while `MEMORY_DB_PATH` is unset.
 
 ### Phase 8: Upgrade Advisor
 

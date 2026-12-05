@@ -644,13 +644,16 @@ for that section — the report is always generated, even with partial data.
 
 ## Agent Memory Store
 
-Phase 7 adds persistent memory via SQLite, enabling the agent to accumulate knowledge across sessions. **It is off in
-production** (`MEMORY_DB_PATH` is unset there), so startup logs a WARNING and `sre_assistant_memory_store_enabled`
-reads 0. The memory tools, baselines, report archive and query patterns below do nothing until it is set.
+Phase 7 adds persistent memory via SQLite, enabling the agent to accumulate knowledge across sessions. It is on in
+production since 2026-12-05 ([ADR-0010](adr/0010-the-memory-store-is-on.md)): the infra VM sets
+`MEMORY_DB_PATH=/app/memory/memory.db` on a directory owned by uid 1001. Where `MEMORY_DB_PATH` is unset, startup logs a
+WARNING, `sre_assistant_memory_store_enabled` reads 0, and the memory tools, baselines, report archive and query
+patterns below do nothing.
 
 ### Storage
 
-SQLite database at the path configured by `MEMORY_DB_PATH` (empty = disabled). Uses WAL mode for concurrent reads,
+SQLite database at the path configured by `MEMORY_DB_PATH` (empty = disabled). Mount its parent as a writable
+directory, not the file alone: WAL mode writes `-wal` and `-shm` files next to the database. Uses WAL mode for concurrent reads,
 `CREATE TABLE IF NOT EXISTS` for idempotent schema initialization, and parameterized queries to prevent SQL injection.
 
 ### Startup status

@@ -536,7 +536,7 @@ YAML eval case
   → runner.py calls build_agent() + agent.ainvoke() directly
   → runner.py extracts tool calls from AIMessage.tool_calls
   → runner.py scores tool selection deterministically (must_call / must_not_call)
-  → judge.py sends (question, answer, rubric) to grading LLM
+  → judge.py sends (question, answer, rubric) to the grading model
   → report.py prints per-case results + summary
 ```
 
@@ -544,8 +544,11 @@ YAML eval case
 
 1. **Tool selection** (deterministic) — did the agent call the expected tools? Checks `must_call` (required tools) and
    `must_not_call` (forbidden tools). `may_call` tools are allowed but not required.
-2. **Answer quality** (LLM-as-judge) — a grading LLM (`gpt-4o-mini`, temperature 0) scores the answer against a
-   human-written rubric. Returns pass/fail with explanation.
+2. **Answer quality** (LLM-as-judge) — a grading model scores the answer against a human-written rubric and returns
+   pass/fail with an explanation. On `openai` it is `gpt-4o-mini` at temperature 0 through `OPENAI_API_KEY`. On
+   `anthropic` it is Claude Haiku 4.5 through the Agent SDK with no tools, signed in like the agent through the Claude
+   Code login, never `ANTHROPIC_API_KEY` (#78). `make eval` checks the anthropic judge can sign in before the first
+   case and exits 2 with how to sign in if it cannot.
 
 ### Design Choices
 

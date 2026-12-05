@@ -296,9 +296,10 @@ LLM_PROVIDER=openai     → OPENAI_API_KEY required, uses ChatOpenAI
 LLM_PROVIDER=anthropic  → ANTHROPIC_API_KEY required, uses ChatAnthropic
 ```
 
-The factory function `src/agent/llm.py::create_llm()` centralises LLM instantiation. All three call sites — `build_agent()`,
-`_generate_narrative()` (report generator), and `judge_answer()` (eval judge) — use this factory instead of constructing
-`ChatOpenAI` directly. Both providers share the same `MetricsCallbackHandler` — Claude models populate `llm_output` with
+The factory function `src/agent/llm.py::create_llm()` centralises LLM instantiation for `build_agent()` (openai path),
+`_generate_narrative()` (report generator) and `ask_text()`. The eval judge (`src/eval/judge.py::judge_answer()`) is the
+exception: on openai it builds its own `ChatOpenAI`, and on anthropic it asks Claude through the Agent SDK's `query()`
+with no tools, on the Claude Code login, so it never uses `ANTHROPIC_API_KEY` (#78). Both providers share the same `MetricsCallbackHandler` — Claude models populate `llm_output` with
 `token_usage` and `model_name` in the same format as OpenAI, so cost tracking works automatically.
 
 ### Anthropic OAuth Token Handling
@@ -657,6 +658,8 @@ infrastructure. It runs separately from `make test` because it costs tokens.
 ```
 scripts/run_eval.py
   -> load_eval_cases(case_ids)           # YAML files from src/eval/cases/
+  -> check_judge(provider)               # anthropic: one short judge call through the CLI; on a refused
+                                         # login, print how to sign in and exit(2) before any case runs
   -> for each case:
        run_eval_case(case, api_key, model, ...)
          1. Build fake Settings (Settings.model_construct: real LLM key, fake infra URLs, no .env)
@@ -667,7 +670,8 @@ scripts/run_eval.py
             or the SDK's query() (anthropic; its tool server runs in-process, so the mocks answer)
          6. Tool names from AIMessage.tool_calls (LangGraph) or ToolUseBlocks (SDK)
          7. Score tools: missing = must_call - called, forbidden = must_not_call ∩ called
-         8. Judge answer: send (question, answer, rubric) to grading LLM
+         8. Judge answer: send (question, answer, rubric) to the grading model:
+            ChatOpenAI (openai) or the SDK's query() with no tools (anthropic)
          9. Return EvalResult(tool_score, judge_score, answer)
        print_case_result(result)
   -> print_summary(results)

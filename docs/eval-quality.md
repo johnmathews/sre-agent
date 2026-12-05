@@ -31,8 +31,19 @@ Key architecture details:
 - `required_services` controls which service URLs are set in fake settings. Empty URL = tool not
   registered. But the LLM may still attempt to call unregistered tools (returning errors).
 - `_summarize_available_data()` builds judge context from mocks, `truenas:` answers and memory_seed.
+- The judge model is `JUDGE_MODELS` in `src/eval/judge.py`: `gpt-4o-mini` on `openai`, Claude Haiku 4.5 on
+  `anthropic`. The anthropic judge asks through the Agent SDK with no tools, on the same Claude Code login as the
+  agent, and `make eval` runs `check_judge` first, so a refused login stops the run (exit 2) before any case.
 
 ## Improvement History
+
+### 2026-12-05: the anthropic judge signs in like the agent (#78)
+
+The judge built a `ChatAnthropic` from `ANTHROPIC_API_KEY`, so it signed in differently from the agent: with an OAuth
+token it lacked the "You are Claude Code" system line the API wants, and a revoked token showed up only as a judge
+error after the agent had spent its run on every case. On `anthropic` the judge now asks Claude through the Agent SDK
+with no tools and `ANTHROPIC_API_KEY` emptied, as the agent does, and `check_judge` asks one short question before the
+first case. The judge's temperature is the CLI's default; the SDK has no setting for it. Mocked tests only; no paid run.
 
 ### 2026-12-05: TrueNAS cases answer over JSON-RPC (#38 follow-up)
 

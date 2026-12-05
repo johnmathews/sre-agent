@@ -420,32 +420,6 @@ class TestJudgeBaseUrl:
 
 
 @pytest.mark.integration
-class TestJudgeAnthropicProvider:
-    """Verify judge_answer uses ChatAnthropic when llm_provider=anthropic."""
-
-    @pytest.mark.asyncio
-    async def test_anthropic_provider_creates_chat_anthropic(self) -> None:
-        with patch("src.eval.judge.create_anthropic_chat") as mock_create:
-            mock_llm = MagicMock()
-            mock_llm.ainvoke = AsyncMock(return_value=MagicMock(content='{"passed": true, "explanation": "ok"}'))
-            mock_create.return_value = mock_llm
-
-            from src.eval.judge import judge_answer
-
-            await judge_answer(
-                question="test?",
-                answer="test answer",
-                rubric="test rubric",
-                llm_provider="anthropic",
-                anthropic_api_key="sk-ant-test",
-                model="claude-sonnet-4-20250514",
-            )
-            mock_create.assert_called_once()
-            call_kwargs = mock_create.call_args.kwargs
-            assert call_kwargs["max_tokens"] == 1024
-
-
-@pytest.mark.integration
 class TestEvalRunnerBaseUrl:
     """Verify _build_fake_settings includes openai_base_url."""
 

@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import sys
 
+from src.eval.judge import JudgeUnavailableError, check_judge
 from src.eval.loader import load_eval_cases
 from src.eval.report import print_case_result, print_summary
 from src.eval.runner import run_eval_case
@@ -38,7 +39,10 @@ async def _run_all(case_ids: list[str] | None) -> bool:
     model = config["anthropic_model"] if provider == "anthropic" else config["openai_model"]
     print(f"LLM provider: {provider}", file=sys.stderr)
     print(f"LLM model:    {model}", file=sys.stderr)
-    print(f"Runbook search: disabled (evals use mocked HTTP, not RAG)", file=sys.stderr)
+    print("Runbook search: disabled (evals use mocked HTTP, not RAG)", file=sys.stderr)
+
+    # A judge that cannot sign in would fail every case after the agent has spent its run: stop before the first.
+    await check_judge(provider)
     print(f"Running {len(cases)} eval case(s)...\n", file=sys.stderr, flush=True)
 
     # Anthropic has a 30k input tokens/min rate limit — each case uses ~16k tokens
@@ -83,7 +87,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    all_passed = asyncio.run(_run_all(args.case))
+    try:
+        all_passed = asyncio.run(_run_all(args.case))
+    except JudgeUnavailableError as exc:
+        print(f"\n{exc}\nNo case ran.", file=sys.stderr)
+        sys.exit(2)
     sys.exit(0 if all_passed else 1)
 
 

@@ -22,13 +22,25 @@ Key architecture details:
 - Every `get_settings()` call during a case returns the case's fake `Settings` (one patch on
   `src.config._load_settings`), so no tool reads the real `.env`.
 - Unmocked URLs return **503** via `router.route().mock(return_value=httpx.Response(503, ...))`.
+- TrueNAS speaks JSON-RPC over `wss://` (#38), which respx cannot see. Every case runs with its own `FakeTruenas`
+  (`src/agent/tools/truenas_fake.py`) answering the case's `truenas:` map of method → result; `auth.login_ex`
+  succeeds, and a method the case does not list gets TrueNAS's "Method does not exist" error, the JSON-RPC
+  counterpart of the 503. No case can reach a real TrueNAS.
 - `_extract_tool_calls()` captures the LLM's **requested** calls from `AIMessage.tool_calls`,
   not just successful executions. A call to a non-existent tool still appears in the list.
 - `required_services` controls which service URLs are set in fake settings. Empty URL = tool not
   registered. But the LLM may still attempt to call unregistered tools (returning errors).
-- `_summarize_available_data()` builds judge context from mocks + memory_seed.
+- `_summarize_available_data()` builds judge context from mocks, `truenas:` answers and memory_seed.
 
 ## Improvement History
+
+### 2026-12-05: TrueNAS cases answer over JSON-RPC (#38 follow-up)
+
+W1 moved the TrueNAS tools from REST to JSON-RPC over a websocket, so the REST mocks in `truenas-pool-health` and
+`truenas-nfs-shares` would never be reached and both cases would fail on the tool. Their bodies moved unchanged to a
+`truenas:` map keyed by method (`pool.query`, `pool.dataset.query`, `sharing.nfs.query`, `sharing.smb.query`): the
+JSON-RPC results have the REST shapes. `TestTruenasCases` runs both through `run_eval_case` with a mocked model, and a
+loader test refuses a TrueNAS REST mock in any case. No paid run.
 
 ### 2026-12-05: the runner runs a case again (#51)
 
@@ -146,7 +158,11 @@ Lessons learned from debugging these failures:
      `/api/v1/label/__name__/values`
    - Grafana: `/api/alertmanager/grafana/api/v2/alerts/groups`,
      `/api/prometheus/grafana/api/v1/rules` (alert rules with state and health)
-3. **Remember the 503 catch-all.** Any unmocked URL returns 503. If the agent tries to call
+3. **Fake TrueNAS with `truenas:`, never `mocks:`.** List each JSON-RPC method the tool calls with its result:
+   `truenas_pool_status` calls `pool.query` and `pool.dataset.query`, `truenas_list_shares` calls
+   `sharing.nfs.query` and `sharing.smb.query` (and `smb.status` with `include_sessions`). The tools' own calls
+   are in `src/agent/tools/truenas.py`. The case also needs `required_services: [truenas]`.
+4. **Remember the 503 catch-all.** Any unmocked URL returns 503. If the agent tries to call
    tools from services not in `required_services`, those HTTP calls also return 503. The agent
    may interpret multiple 503s as a systemic connectivity issue.
 

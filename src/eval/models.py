@@ -74,6 +74,10 @@ class EvalCase(BaseModel):
     required_services: list[str] = Field(default_factory=list)
     expected_tools: ExpectedTools
     mocks: list[MockResponse]
+    truenas: dict[str, object] = Field(default_factory=dict)
+    """TrueNAS JSON-RPC answers, method → result (e.g. ``pool.query``). TrueNAS speaks JSON-RPC over a websocket,
+    which respx cannot see, so the runner answers it with ``FakeTruenas``; a method not listed gets TrueNAS's
+    "Method does not exist" error."""
     rubric: str
     memory_seed: MemorySeed | None = None
 

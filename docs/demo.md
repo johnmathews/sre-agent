@@ -11,6 +11,7 @@ visitors start it without a login ([ADR-0009](adr/0009-the-public-demo-runs-in-t
 | `DEMO_ENABLED` | `false` | Off: `POST /auth/demo` answers 404 and every demo session ends. |
 | `DEMO_FIXTURE_URL` | empty | The fixture server (below). It is the one host a demo request may reach. |
 | `DEMO_ANTHROPIC_API_KEY` | empty | The demo's own key, with a spend limit set at Anthropic. |
+| `DEMO_ANTHROPIC_BASE_URL` | empty | Where the demo's calls go. Empty: Anthropic's own API. Set: an Anthropic-compatible gateway (the home server's LLM gateway); `DEMO_ANTHROPIC_API_KEY` is then what the gateway accepts (its token for the demo, or the demo's real key, which it passes through). |
 | `DEMO_MODEL` | `claude-sonnet-5-5` | The demo's model. |
 | `DEMO_MAX_TURNS` | `8` | Agent turns per question. |
 | `DEMO_DAILY_PER_ADDRESS` | `10` | Questions per client address per UTC day. |
@@ -51,7 +52,13 @@ from them in layers. Each layer fails closed, and `tests/test_demo_isolation.py`
    - an empty config directory, so a spent or wrong key fails instead of finding production's login;
    - an environment with every inherited variable blanked except `PATH`, locale, `TZ`, `TMPDIR` and `TERM`. The
      SDK starts the CLI with the server's whole environment and can only override variables, so each one is
-     overridden with an empty value, again on every call (`demo_cli_env`).
+     overridden with an empty value, again on every call (`demo_cli_env`);
+   - `ANTHROPIC_BASE_URL` set to `DEMO_ANTHROPIC_BASE_URL`, or blank, never a value the server inherited.
+
+   `DEMO_ANTHROPIC_BASE_URL` is the demo's own setting, not `ANTHROPIC_BASE_URL` on the container: the chat path's
+   CLI runs on the owner's subscription login, which must never go to the gateway, and `build_sdk_options` blanks
+   `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_URL` in that CLI's environment. The outbound guard (layer 3) checks
+   `httpx` requests in the server process only; the CLI child's model calls go to the base URL (or Anthropic).
 
    Its tool server offers only `DEMO_TOOLS`, and every handler on it runs inside the demo context, whatever context
    the SDK calls it from. Production's OAuth refresh is skipped in demo requests.

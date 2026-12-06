@@ -22,6 +22,7 @@ from src.agent.tool_registry import TOOL_SPECS, run_tool
 from src.config import DEMO_KEPT_FIELDS, Settings, demo_request, demo_view, get_settings
 
 FIXTURE = "http://demo-fixtures.test:8099"
+GATEWAY = "http://llm-gateway.test:4000"
 FIXTURE_HOST = "demo-fixtures.test"
 
 # One valid call per demo tool; each must reach the fixture host (and only it) or be refused.
@@ -209,6 +210,34 @@ class TestDemoAgent:
         assert os.path.isdir(config_dir)
         assert os.listdir(config_dir) == []  # no credentials to fall back to
 
+    def test_its_calls_go_to_the_demo_base_url_when_set(self, demo_settings: Any) -> None:
+        """DEMO_ANTHROPIC_BASE_URL sends the demo's API-key calls to the LLM gateway, the demo's CLI only."""
+        demo_settings.demo_anthropic_base_url = GATEWAY
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+        assert agent.sdk_options.env["ANTHROPIC_BASE_URL"] == GATEWAY
+        assert agent.sdk_options.env["ANTHROPIC_API_KEY"] == "sk-ant-demo-key"
+
+    def test_its_calls_go_to_anthropic_when_unset(self, demo_settings: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unset, the CLI's base URL is blank: Anthropic's own API, whatever the process environment says."""
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://production-only.test")
+        agent = build_demo_agent(demo_settings)
+        assert agent is not None
+        assert agent.sdk_options.env["ANTHROPIC_BASE_URL"] == ""
+
+    def test_the_demo_base_url_never_reaches_the_production_agent(self, demo_settings: Any) -> None:
+        """The chat path runs on the owner's login: it never goes to the gateway, set on the container or not."""
+        from src.agent.sdk_agent import build_sdk_options
+
+        demo_settings.demo_anthropic_base_url = GATEWAY
+        env = build_sdk_options(demo_settings).env
+        assert env["ANTHROPIC_BASE_URL"] == ""
+        assert env["ANTHROPIC_API_URL"] == ""
+
+    def test_the_demo_view_keeps_the_demo_base_url(self, demo_settings: Any) -> None:
+        demo_settings.demo_anthropic_base_url = GATEWAY
+        assert demo_view(demo_settings).demo_anthropic_base_url == GATEWAY
+
     @pytest.mark.parametrize(
         ("field", "value"),
         [("demo_enabled", False), ("demo_anthropic_api_key", ""), ("demo_model", ""), ("demo_fixture_url", "")],
@@ -273,6 +302,15 @@ class TestDemoCliChild:
         assert env["ANTHROPIC_API_KEY"] == "sk-ant-demo-key"
         for name in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GRAFANA_SERVICE_ACCOUNT_TOKEN"):
             assert env[name] == ""
+
+    async def test_the_cli_is_started_with_the_demo_base_url(
+        self, demo_settings: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The base URL survives the per-call environment cleaning, so the spawned CLI really goes to the gateway."""
+        demo_settings.demo_anthropic_base_url = GATEWAY
+        env = (await self._spawn_args(demo_settings, monkeypatch))["env"]
+        assert env["ANTHROPIC_BASE_URL"] == GATEWAY
+        assert env["ANTHROPIC_API_KEY"] == "sk-ant-demo-key"
 
     async def test_no_builtin_tools_no_settings_and_an_empty_home(
         self, demo_settings: Any, monkeypatch: pytest.MonkeyPatch

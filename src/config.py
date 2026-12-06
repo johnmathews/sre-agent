@@ -120,6 +120,10 @@ class Settings(BaseSettings):
     demo_enabled: bool = False
     demo_fixture_url: str = ""  # the fixture server; the only host a demo request may reach
     demo_anthropic_api_key: str = ""  # the demo's own spend-limited key
+    # Where the demo's CLI sends its calls (ANTHROPIC_BASE_URL in its env only): an Anthropic-compatible gateway, or
+    # empty for Anthropic's own API. Never the SDK's own ANTHROPIC_BASE_URL on the container: the chat path's CLI
+    # runs on the owner's subscription login and must not go to the gateway (docs/demo.md).
+    demo_anthropic_base_url: str = ""
     demo_model: str = "claude-sonnet-5-5"
     demo_max_turns: int = 8
     demo_daily_per_address: int = 10  # questions per client address per UTC day
@@ -306,6 +310,7 @@ DEMO_KEPT_FIELDS: frozenset[str] = frozenset(
         "demo_enabled",
         "demo_fixture_url",
         "demo_anthropic_api_key",
+        "demo_anthropic_base_url",
         "demo_model",
         "demo_max_turns",
         "demo_daily_per_address",

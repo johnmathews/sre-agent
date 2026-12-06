@@ -176,8 +176,14 @@ def build_sdk_options(
         # header (auth precedence item 3), which fails when the value is an
         # OAuth token (sk-ant-oat*).  The CLI should fall through to OAuth
         # credentials in .credentials.json (auth precedence item 5).
+        #
+        # ANTHROPIC_BASE_URL and ANTHROPIC_API_URL are blanked for the same reason: the SDK merges env over the
+        # process environment, so a base URL set on the container for the LangChain paths (the LLM gateway) would
+        # otherwise send the subscription's calls there too. The demo sets its own (DEMO_ANTHROPIC_BASE_URL).
         env={
             "ANTHROPIC_API_KEY": "",
+            "ANTHROPIC_BASE_URL": "",
+            "ANTHROPIC_API_URL": "",
             "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": _STREAM_CLOSE_TIMEOUT_MS,
         },
     )

@@ -2,7 +2,7 @@
 
 The demo runs inside the production process, so "made-up data only" rests on code, in layers:
 
-1. The demo agent is its own SDK agent: the demo's key and model, a low turn limit, and a tool server offering
+1. The demo agent is its own SDK agent: the demo's key, base URL and model, a low turn limit, and a tool server offering
    only ``DEMO_TOOLS``, whose handlers always run inside ``demo_context``. Its claude CLI child gets no built-in
    tool, no settings sources, an empty home and working directory, an empty config directory (no production
    login to fall back to), and an environment with every inherited variable blanked but a few harmless ones
@@ -173,6 +173,8 @@ def build_demo_agent(settings: Settings) -> Any:
         {
             **options.env,
             "ANTHROPIC_API_KEY": view.demo_anthropic_api_key,
+            # The demo's own base URL (the LLM gateway), or blank for Anthropic's: never one the process inherited.
+            "ANTHROPIC_BASE_URL": view.demo_anthropic_base_url,
             "ANTHROPIC_AUTH_TOKEN": "",
             "CLAUDE_CODE_OAUTH_TOKEN": "",
             "HOME": home,

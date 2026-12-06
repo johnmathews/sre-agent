@@ -163,6 +163,7 @@ def mock_settings() -> Generator[Any]:
             "demo_enabled": False,
             "demo_fixture_url": "",
             "demo_anthropic_api_key": "",
+            "demo_anthropic_base_url": "",
             "demo_model": "claude-sonnet-5-5",
             "demo_max_turns": 8,
             "demo_daily_per_address": 10,

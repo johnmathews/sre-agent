@@ -202,7 +202,10 @@ from `$CLAUDE_CONFIG_DIR/.credentials.json`. Two critical details:
 
 1. **`ANTHROPIC_API_KEY` must be stripped** from the subprocess environment. The CLI's auth precedence treats
    `ANTHROPIC_API_KEY` as an `X-Api-Key` header (item 3), which fails when the value is an OAuth token. The SDK
-   options set `env={"ANTHROPIC_API_KEY": ""}` so the CLI falls through to OAuth credentials (item 5).
+   options set `env={"ANTHROPIC_API_KEY": ""}` so the CLI falls through to OAuth credentials (item 5). They also
+   blank `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_URL`: the SDK merges `env` over the server's environment, so a base
+   URL set on the container for the LangChain paths (the home server's LLM gateway) would otherwise send the
+   subscription's calls there too. The public demo sets its own, `DEMO_ANTHROPIC_BASE_URL` ([demo.md](demo.md)).
 
 2. **OAuth access tokens expire every ~8 hours.** The CLI does not auto-refresh them in headless/Docker environments.
    `src/agent/oauth_refresh.py` checks `expiresAt` before each query, and on a background timer

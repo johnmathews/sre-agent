@@ -26,14 +26,17 @@ refused.
 nginx sends a Content-Security-Policy with the UI's own pages (`location /` and `/assets/`):
 
 ```
-default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self';
-connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none';
-form-action 'self'; frame-ancestors 'none'
+default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self';
+img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self';
+object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
 ```
 
-The page loads nothing from another origin and cannot be framed. Model answers are markdown, so an answer could
-hold a remote image (`![](https://...)`); `img-src` keeps the browser from fetching it, which would tell a
-third party that the page was read. Loaded in a browser from the built image, the app runs under this policy
+The page loads nothing from another origin but Cloudflare Web Analytics' beacon, and cannot be framed. Cloudflare's
+edge injects the beacon script from `https://static.cloudflareinsights.com` into the page, so `script-src` admits
+that origin; the beacon reports to this origin's `/cdn-cgi/rum`, so `connect-src` stays `'self'`.
+
+Model answers are markdown, so an answer could hold a remote image (`![](https://...)`); `img-src` keeps the
+browser from fetching it, which would tell a third party that the page was read. Loaded in a browser from the built image, the app runs under this policy
 with no violation. An `add_header` inside a location drops the server-level ones, so both locations set the
 policy; `tests/test_web_nginx.py` checks it is there, the same in both, and has no `unsafe-` source. The proxied
 `/api/` paths, the Upgrade Advisor's approval pages among them, keep the server's own headers.

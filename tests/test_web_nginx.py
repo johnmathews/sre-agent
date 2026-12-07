@@ -148,7 +148,9 @@ def _csp(location: str) -> dict[str, list[str]]:
 def test_the_ui_pages_load_only_from_their_own_origin(location: str) -> None:
     policy = _csp(location)
     assert policy["default-src"] == ["'self'"]
-    assert policy["script-src"] == ["'self'"]
+    # Plus Cloudflare Web Analytics' beacon, which Cloudflare's edge injects into the page. It
+    # reports to this origin's /cdn-cgi/rum, so connect-src stays 'self'.
+    assert policy["script-src"] == ["'self'", "https://static.cloudflareinsights.com"]
     # No remote image: a model answer with ![](https://...) must not reach out of the page.
     assert policy["img-src"] == ["'self'", "data:"]
     assert policy["connect-src"] == ["'self'"]

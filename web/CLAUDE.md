@@ -74,7 +74,9 @@ root `tests/test_web_nginx.py`.
 
 nginx sends a Content-Security-Policy with the UI's pages (only this origin,
 no remote images, no framing; repo root `docs/web/deployment.md`). Load
-nothing from another origin: no CDN script, font or image.
+nothing from another origin: no CDN script, font or image. The one exception
+is the Cloudflare Web Analytics beacon that Cloudflare's edge injects
+(`script-src` admits `https://static.cloudflareinsights.com`).
 
 When changing endpoints, change the backend (repo root `src/api/main.py`), the
 types in `src/api/*.ts` and repo root `docs/web/api-integration.md` in the same

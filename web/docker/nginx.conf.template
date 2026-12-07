@@ -17,15 +17,18 @@ server {
 
     # The UI's pages load only from this origin: no remote script, style, font or
     # image (a model answer with a remote image must not reach out of the page), no
-    # framing. An add_header inside a location drops the server's, so both
-    # locations below set it; tests/test_web_nginx.py checks they match. The
-    # proxied /api/ paths (the Upgrade Advisor's approval pages) keep their own.
+    # framing. The one exception is Cloudflare Web Analytics' beacon script, which
+    # Cloudflare's edge injects into the page; it reports to this origin's
+    # /cdn-cgi/rum, so connect-src stays 'self'. An add_header inside a location
+    # drops the server's, so both locations below set it; tests/test_web_nginx.py
+    # checks they match. The proxied /api/ paths (the Upgrade Advisor's approval
+    # pages) keep their own.
 
     # Cache hashed build assets aggressively, never cache index.html
     location /assets/ {
         expires 1y;
         add_header Cache-Control "public, immutable";
-        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
         try_files $uri =404;
     }
 
@@ -34,7 +37,7 @@ server {
     location / {
         try_files $uri $uri/ /index.html;
         add_header Cache-Control "no-cache";
-        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
     }
 
     # Everything under /api/ that the regex location below does not name. The

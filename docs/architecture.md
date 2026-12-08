@@ -666,8 +666,8 @@ for that section, which then reads "No data" — the report is always generated,
    its command on the same line ("media vm `make media-stack-upgrade`", or "no make target"; a host's groups without
    a command last), then its containers as pills. A pill's colour is the update's size (`render.update_kind`): green
    a minor update (same major version, or the same tag rebuilt, `latest`, `24.04`), orange a major version (its
-   versions inside: "prowlarr · 2.6 → 3.1"), white when a version is missing or not a number; a key of three
-   swatches closes the section. `REPORT_UPGRADE_COMMANDS` holds
+   versions inside: "prowlarr · 2.6 → 3.1"), white when a version is missing or not a number. No colour key: John
+   had one removed on 2026-12-09. `REPORT_UPGRADE_COMMANDS` holds
    the commands: `command=container container;command=container`, checked at startup; home-server sets it from
    `infra_vm_sre_report_upgrade_commands`. Then the ones the Upgrade Advisor deploys itself, as pills with its verdict
    ("dozzle · held: too new", "loki · upgrade approved", "navidrome · waiting for you" in red), coloured the same way.

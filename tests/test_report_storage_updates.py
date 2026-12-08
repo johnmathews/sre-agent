@@ -289,9 +289,11 @@ class TestImageUpdatesSection:
         assert re.search(r"background:#ffffff;[^>]*>onecli-postgres-1</span>", part)
         assert ">&lt;x&gt;</span>" in part and "<x>" not in part
         assert re.search(r"background:#ecfdf3;[^>]*>dozzle · held: too new</span>", part)
-        # The key: three swatches after the pills.
-        assert part.count("border-radius:10px;") == 6 + 3
-        assert ">major version</span>" in part and ">version unknown</span>" in part
+        # One pill per container and no colour key (John, 2026-12-09).
+        assert part.count("border-radius:10px;") == 6
+        assert ">major version</span>" not in part and ">version unknown</span>" not in part
+        # The headline is the size of "To upgrade by hand": no font-size of its own.
+        assert '<p style="font-weight:600;margin:0 0 10px;">6 containers have a newer image</p>' in part
         assert "#f9fafb" not in part  # no grey pill left
 
     def test_a_waiting_one_is_red(self) -> None:

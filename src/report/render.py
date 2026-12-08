@@ -1349,13 +1349,14 @@ def _updates_html(updates: UpdatesView | None) -> str:
     if updates.advisor:
         out.append(f'<div style="{_SUBHEAD}margin-top:12px;">The Upgrade Advisor deploys these itself</div>')
         out.append(f'<div style="margin:0 0 4px;">{"".join(_update_pill_html(p) for p in updates.advisor)}</div>')
-    out.append(f'<div style="{_SMALL}margin-top:4px;">{_KEY_HTML}</div>')
-    if updates.note:
-        out.append(f'<div style="{_SMALL}">{_esc(updates.note)}</div>')
+    # No colour key (John, 2026-12-09): the colours read without one.
+    out.append(
+        f'<div style="{_SMALL}">{_esc(updates.note)}</div>' if updates.note else '<div style="margin:0 0 20px;"></div>'
+    )
     return "".join(out)
 
 
-_HEADLINE = "font-size:16px;font-weight:600;margin:0 0 12px;"
+_HEADLINE = "font-weight:600;margin:0 0 10px;"  # the size of "To upgrade by hand" (John, 2026-12-09)
 _SUBHEAD = "font-weight:600;margin:0 0 6px;"
 _HOST = "font-size:14px;font-weight:600;color:#101828;margin:10px 0 4px;"
 _UPDATE_PILL = (
@@ -1374,12 +1375,6 @@ _PILL_COLOURS: dict[str, tuple[str, str, str]] = {
 def _pill_swatch(kind: str, text: str) -> str:
     border, background, ink = _PILL_COLOURS[kind]
     return f'<span style="{_UPDATE_PILL}border-color:{border};background:{background};color:{ink};">{text}</span>'
-
-
-_KEY_HTML = "".join(
-    _pill_swatch(kind, label)
-    for kind, label in (("minor", "minor"), ("major", "major version"), ("unknown", "version unknown"))
-)
 
 
 def _update_pill_html(pill: UpdatePill) -> str:

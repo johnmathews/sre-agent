@@ -131,3 +131,6 @@ outdated containers report no version (onecli-postgres-1, atuin_database, portai
 running one), so "minor" cannot be claimed for them: they get a white pill, and a three-swatch key explains the colours.
 A same-tag rebuild (`latest` to `latest`, `24.04`) counts as minor. In Log errors the status sits beside the service's
 name and the count follows the strip directly, closing the gap the right-aligned count column left.
+
+On 2026-12-09 John had the colour key under the pills removed, and "16 containers have a newer image" brought down
+to the size of "To upgrade by hand".

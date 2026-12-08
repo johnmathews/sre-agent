@@ -230,6 +230,14 @@ class TestSiteLabel:
         hosts = ["blog.example.org", "blog.example.net", PARK]
         assert [site_label(h, hosts) for h in hosts] == ["blog.example.org", "blog.example.net", "parkahead"]
 
+    def test_a_name_given_in_the_setting_wins(self) -> None:
+        """``blog=johnmathews.is``: the apex's first label would read "johnmathews" (John, 2026-12-08)."""
+        from src.config import host_names
+
+        names = host_names("blog=johnmathews.is, parkahead.eu")
+        assert site_label("johnmathews.is", ["johnmathews.is", PARK], names) == "blog"
+        assert site_label(PARK, ["johnmathews.is", PARK], names) == "parkahead"
+
 
 # ---------------------------------------------------------------------------
 # Not configured, and failures: never raise, say so
@@ -501,6 +509,21 @@ class TestSettings:
         assert parse_hosts(f" {BLOG} ,, ParkAhead.EU ,") == [BLOG, PARK]
         assert parse_hosts("") == []
 
+    def test_a_host_may_carry_a_name(self) -> None:
+        from src.config import host_names, parse_hosts
+
+        raw = " Blog = JohnMathews.is , parkahead.eu"
+        assert parse_hosts(raw) == ["johnmathews.is", PARK]
+        assert host_names(raw) == {"johnmathews.is": "blog"}
+        assert self._settings(report_cloudflare_hosts=raw).report_cloudflare_hosts == raw
+
+    @pytest.mark.parametrize("value", ["=parkahead.eu", "my blog=johnmathews.is", "a=b=johnmathews.is"])
+    def test_a_bad_name_is_refused(self, value: str) -> None:
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="REPORT_CLOUDFLARE_HOSTS"):
+            self._settings(report_cloudflare_hosts=value)
+
     @pytest.mark.parametrize("value", ["https://parkahead.eu", "parkahead.eu/x", "park ahead.eu", "a.eu:443"])
     def test_a_url_or_junk_is_refused(self, value: str) -> None:
         from pydantic import ValidationError
@@ -568,3 +591,13 @@ class TestGenerateReportWithCloudflare:
         assert merged is not None
         assert merged.sites == traefik.sites
         assert merged.cloudflare == "failed"
+
+
+class TestNamedHostRow:
+    @respx.mock
+    async def test_the_row_takes_the_name_from_the_setting(self, cf_settings: Any) -> None:
+        cf_settings.report_cloudflare_hosts = f"blog=johnmathews.is,{PARK}"
+        respx.post(GRAPHQL_URL).mock(side_effect=fake_cloudflare({13: [group("johnmathews.is", 4, 3)]}))
+        result = await collect_cloudflare(7, end=END)
+        assert [s.site for s in result.sites] == ["blog", "parkahead"]
+        assert _rows(result)["blog"][:2] == (3, 4)

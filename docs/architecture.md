@@ -781,8 +781,10 @@ The blog and Parkahead are not behind Traefik, so they are not in these counts: 
 ### Cloudflare Web Analytics
 
 `src/report/cloudflare.py` adds one row per host in `REPORT_CLOUDFLARE_HOSTS` (production:
-`python-blog.johnmathews.is,parkahead.eu`), read from Cloudflare Web Analytics, the beacon on those sites
-(home-server `documentation/site-analytics.md`).
+`blog=johnmathews.is,parkahead.eu`), read from Cloudflare Web Analytics, the beacon on those sites
+(home-server `documentation/site-analytics.md`). A row is named by its `name=` (`blog`), else by the host's first
+label (`parkahead`). Until 2026-12-08 the blog row counted `python-blog.johnmathews.is`, the 2022 blog John keeps as a
+time capsule, not the live one.
 
 - **What it counts:** page loads (`count`) and visits (`sum.visits`). Cloudflare has no unique-visitor count, so the
   rows say visits, never visitors, and their numbers are never added to the board's visitor total. The beacon never

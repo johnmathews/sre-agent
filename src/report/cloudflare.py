@@ -19,13 +19,13 @@ wrong sum. ``collect_cloudflare`` never raises; it returns ``CloudflareTraffic``
 import dataclasses
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from src.config import get_settings, parse_hosts
+from src.config import get_settings, host_names, parse_hosts
 from src.report.render import CloudflareState, TrafficData, TrafficSite
 
 logger = logging.getLogger(__name__)
@@ -70,8 +70,11 @@ def day_windows(end: datetime, days: int) -> list[tuple[datetime, datetime]]:
     return [(first + timedelta(days=i), first + timedelta(days=i + 1)) for i in range(2 * days)]
 
 
-def site_label(host: str, hosts: Sequence[str]) -> str:
-    """The row's name: the host's first label (``www.`` skipped), or the whole host when two hosts would share it."""
+def site_label(host: str, hosts: Sequence[str], names: Mapping[str, str] | None = None) -> str:
+    """The row's name: the name the setting gives it (``blog=johnmathews.is``), else the host's first label
+    (``www.`` skipped), or the whole host when two hosts would share that label."""
+    if names and host in names:
+        return names[host]
 
     def first(name: str) -> str:
         labels = name.split(".")
@@ -137,6 +140,7 @@ async def collect_cloudflare(lookback_days: int, end: datetime | None = None) ->
     """This week's and last week's visits and page loads per configured host. Never raises."""
     settings = get_settings()
     hosts = parse_hosts(settings.report_cloudflare_hosts)
+    names = host_names(settings.report_cloudflare_hosts)
     token, account = settings.cloudflare_analytics_token, settings.cloudflare_account_id
     if not (token and account and hosts):
         return CloudflareTraffic(state="not_configured")
@@ -180,7 +184,7 @@ async def collect_cloudflare(lookback_days: int, end: datetime | None = None) ->
         now, last = weeks.get((THIS_WEEK, host), _Week()), weeks.get((LAST_WEEK, host), _Week())
         sites.append(
             TrafficSite(
-                site=site_label(host, hosts),
+                site=site_label(host, hosts, names),
                 visitors=now.visits,
                 page_loads=now.page_loads,
                 visitors_last_week=last.visits,

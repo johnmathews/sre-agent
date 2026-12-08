@@ -16,11 +16,30 @@ CLIENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 # One hostname in REPORT_CLOUDFLARE_HOSTS: labels and dots, no scheme, port or path.
 HOSTNAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
+ROW_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
+
+
+def _host_items(raw: str) -> list[tuple[str, str]]:
+    """``(name, host)`` per item of a comma-separated host list; an item may be ``name=host``, name "" otherwise."""
+    items: list[tuple[str, str]] = []
+    for item in raw.split(","):
+        name, _, host = item.rpartition("=")
+        if host.strip():
+            items.append((name.strip().lower(), host.strip().lower()))
+    return items
 
 
 def parse_hosts(raw: str) -> list[str]:
-    """Split a comma-separated host list: trimmed, lower-cased, empty items skipped, order kept."""
-    return [host for item in raw.split(",") if (host := item.strip().lower())]
+    """Split a comma-separated host list: trimmed, lower-cased, empty items skipped, order kept.
+
+    An item may carry a name, ``blog=johnmathews.is``; this returns the hosts only (``host_names`` has the names).
+    """
+    return [host for _, host in _host_items(raw)]
+
+
+def host_names(raw: str) -> dict[str, str]:
+    """The names given in a host list (``blog=johnmathews.is`` -> ``{"johnmathews.is": "blog"}``), lower-cased."""
+    return {host: name for name, host in _host_items(raw) if name}
 
 
 def parse_client_names(raw: str) -> dict[str, str]:
@@ -255,9 +274,17 @@ class Settings(BaseSettings):
     @field_validator("report_cloudflare_hosts")
     @classmethod
     def _validate_cloudflare_hosts(cls, value: str) -> str:
-        """Hostnames only: the list is matched against Cloudflare's requestHost, so a URL would match nothing."""
-        for position, host in enumerate(parse_hosts(value), start=1):
-            if not HOSTNAME_RE.fullmatch(host):
+        """Hostnames only, each with an optional ``name=`` (a row name: letters, digits and hyphens).
+
+        The list is matched against Cloudflare's requestHost, so a URL would match nothing.
+        """
+        for position, item in enumerate((i for i in value.split(",") if i.strip()), start=1):
+            name, sep, host = item.strip().lower().partition("=")
+            if not sep:
+                name, host = "", name
+            elif not ROW_NAME_RE.fullmatch(name.strip()):
+                raise ValueError(f"REPORT_CLOUDFLARE_HOSTS item {position} has a name that is not letters, digits or -")
+            if not HOSTNAME_RE.fullmatch(host.strip()):
                 raise ValueError(f"REPORT_CLOUDFLARE_HOSTS item {position} is not a hostname (no scheme, port or path)")
         return value
 

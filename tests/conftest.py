@@ -158,6 +158,7 @@ def mock_settings() -> Generator[Any]:
             "cloudflare_account_id": "",
             "report_cloudflare_hosts": "",
             "report_power_entity": "sensor.tech_shelf_power",
+            "report_upgrade_commands": "",
             # Conversation history
             "conversation_history_dir": "",
             # Accounts and login (off: tests sign in through the signed_in fixture or the real_auth marker)

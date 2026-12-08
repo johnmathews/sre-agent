@@ -257,10 +257,25 @@ class StorageView:
 
 
 @dataclass(frozen=True)
+class UpdatePill:
+    name: str  # the container
+    versions: str | None = None  # "2.6 → 3.1", only when the major version changes
+    note: str | None = None  # the advisor's verdict: "held: too new"
+    waiting: bool = False  # the advisor waits for John: red
+
+
+@dataclass(frozen=True)
+class UpdateGroup:
+    pills: tuple[UpdatePill, ...]
+    command: str | None  # "make media-stack-upgrade"; None when REPORT_UPGRADE_COMMANDS names none
+
+
+@dataclass(frozen=True)
 class UpdatesView:
     total: int
-    by_hand: tuple[tuple[str, str], ...]  # (host, "bazarr, prowlarr (2.6 → 3.1)"), one per host
-    advisor: tuple[Part, ...]  # the advisor's containers, joined with ", "; a needs_you one in red
+    by_hand: tuple[tuple[str, tuple[UpdateGroup, ...]], ...]  # (host, its groups: by command, the rest last)
+    by_hand_count: int
+    advisor: tuple[UpdatePill, ...]  # the containers the advisor deploys itself, with its verdict
     note: str | None  # the advisor store could not be read, muted
 
 
@@ -569,7 +584,7 @@ def build_view(
         needs_you=needs_you,
         needs_you_note=_RULES_NOTE if data.get("needs_you_source") == "rules" else None,
         updates=_updates_view(updates),
-        errors=_errors_view(loki, statuses, ZoneInfo(timezone)),
+        errors=_errors_view(loki, statuses),
         storage=_storage_view(backup, storage, generated),
         spindowns=_spindown_view(data.get("spindowns")),
         power=_power_view(data.get("power")),
@@ -616,9 +631,21 @@ def _errors_row(loki: "LokiErrorSummary | None", statuses: dict[str, LogStatus])
         # Every rated service: the top five and the new sources the range query also covered, the same set the
         # needs-you rules draw from, so the board never says "none" while an item below names one.
         red = sum(1 for status in statuses.values() if status.state == "red")
+        unresolved = sum(1 for status in statuses.values() if status.state != "stopped")
         if red:
-            return BoardRow("Log errors", "act", (Part(f"{total:,}"), Part(f"{red} still happening", "bad", bold=True)))
-        return BoardRow("Log errors", "ok", (Part(f"{total:,}"), Part("none new or rising", "good")))
+            return BoardRow(
+                "Log errors", "act", (Part(f"{total:,}"), Part(f"{unresolved} unresolved", "bad", bold=True))
+            )
+        if unresolved:
+            return BoardRow(
+                "Log errors",
+                "none",
+                (
+                    Part(f"{total:,}"),
+                    Part(f"{unresolved} unresolved, at {'its' if unresolved == 1 else 'their'} usual level", "muted"),
+                ),
+            )
+        return BoardRow("Log errors", "ok", (Part(f"{total:,}"), Part("all resolved", "good")))
     # No timelines (the range query failed): W2's week-on-week row.
     previous = loki.get("previous_total_errors")
     parts = [Part(f"{total:,}")]
@@ -706,26 +733,21 @@ def _traffic_row(traffic: TrafficData | None) -> BoardRow:
     return BoardRow("Site traffic", "none", tuple(parts))
 
 
-def _hour(moment: datetime) -> str:
-    """``Thu 07:00``."""
-    return f"{_WEEKDAYS[moment.weekday()]} {moment.hour:02d}:00"
-
-
-def _status_cells(status: LogStatus | None, tz: ZoneInfo) -> tuple[Part | None, str | None]:
+def _status_cells(status: LogStatus | None) -> tuple[Part | None, str | None]:
     """(the HTML status cell, the plain-text status) for one row."""
     if status is None:
         return None, None
+    # Resolved or unresolved: whether to look into it, the one decision the section leads to (John, 2026-12-08).
+    # Resolved = no error in the last STOPPED_AFTER_HOURS. Red still marks the unresolved ones that are new, rising
+    # or constant; grey the ones at their usual level.
     if status.state == "stopped":
-        when = _hour(status.last_seen.astimezone(tz))
-        return Part(f"Stopped · last seen {when}", "good"), f"stopped, last seen {when}"
-    # The reason (new, up 214%, usual level) stays out: it did not change what John does (2026-12-08). Red still
-    # marks the ones that are new, rising or constant.
+        return Part("Resolved", "good"), "resolved"
     if status.state == "red":
-        return Part("Still happening", "bad", bold=True), "still happening"
-    return Part("Still happening", "muted"), "still happening"
+        return Part("Unresolved", "bad", bold=True), "unresolved"
+    return Part("Unresolved", "muted"), "unresolved"
 
 
-def _errors_view(loki: "LokiErrorSummary | None", statuses: dict[str, LogStatus], tz: ZoneInfo) -> ErrorsView | None:
+def _errors_view(loki: "LokiErrorSummary | None", statuses: dict[str, LogStatus]) -> ErrorsView | None:
     if loki is None:
         return None
     timelines = loki.get("timelines") if has_timelines(loki) else None
@@ -735,7 +757,7 @@ def _errors_view(loki: "LokiErrorSummary | None", statuses: dict[str, LogStatus]
     rows: list[ErrorRow] = []
     for service, count in shown:
         hourly = timelines.get(service) if timelines is not None else None
-        status, status_text = _status_cells(statuses.get(service), tz)
+        status, status_text = _status_cells(statuses.get(service))
         rows.append(
             ErrorRow(
                 service=service,
@@ -790,7 +812,7 @@ def _disk_row(name: str, where: str, used: int, total: int, percent: float) -> D
 def _storage_view(
     backup: "BackupHealthData | None", storage: "StorageData | None", now: datetime
 ) -> StorageView | None:
-    """Backups first, then the disks: the NAS pools, the Proxmox guest storage, the PBS datastores."""
+    """Backups first, then the disks, fullest first: the NAS pools, the Proxmox guest storage, the PBS datastores."""
     if backup is None and storage is None:
         return None
     disks: list[DiskRow] = []
@@ -810,6 +832,8 @@ def _storage_view(
     if storage is None:
         missing.append("TrueNAS and Proxmox")
     note = f"No data from {' or '.join(missing)}." if missing else None
+    # Fullest first (John, 2026-12-08); a stable sort keeps NAS, Proxmox, PBS order on a tie.
+    disks.sort(key=lambda disk: -disk.percent)
     return StorageView(
         backups=tuple(_backup_lines(backup, now)) if backup is not None else (),
         disks=tuple(disks),
@@ -823,12 +847,18 @@ def _short_version(version: str) -> str | None:
     return found.group(0) if found else None
 
 
-def _update_text(update: "ImageUpdate") -> str:
-    """The container, with its versions when the major version changes (``prowlarr (2.6 → 3.1)``)."""
+def _versions(update: "ImageUpdate") -> str | None:
+    """``2.6 → 3.1`` when the major version changes, else None."""
     old, new = _short_version(update["current"]), _short_version(update["available"])
     if old and new and old.split(".")[0] != new.split(".")[0]:
-        return f"{update['container']} ({old} → {new})"
-    return update["container"]
+        return f"{old} → {new}"
+    return None
+
+
+def _pill_text(pill: UpdatePill) -> str:
+    """The plain-text form: ``prowlarr (2.6 → 3.1)``, ``dozzle (held: too new)``."""
+    extra = [part for part in (pill.versions, pill.note) if part]
+    return f"{pill.name} ({', '.join(extra)})" if extra else pill.name
 
 
 _ADVISOR_WORDS = {"upgrade": "upgrade approved", "needs_you": "waiting for you"}
@@ -838,24 +868,38 @@ _ADVISOR_UNREAD = "The Upgrade Advisor's store could not be read, so every image
 def _updates_view(updates: "ImageUpdatesData | None") -> UpdatesView | None:
     if updates is None:
         return None
-    hosts: dict[str, list[str]] = {}
-    advisor: list[Part] = []
+    hosts: dict[str, dict[str | None, list[UpdatePill]]] = {}
+    advisor: list[UpdatePill] = []
+    by_hand_count = 0
     for update in updates["updates"]:
         verdict = update["advisor"]
         if verdict is None:
-            hosts.setdefault(update["host"], []).append(_update_text(update))
+            by_hand_count += 1
+            groups = hosts.setdefault(update["host"], {})
+            groups.setdefault(update.get("command"), []).append(UpdatePill(update["container"], _versions(update)))
             continue
         word = (
             f"held: {update['reason']}"
             if verdict == "hold" and update["reason"]
             else _ADVISOR_WORDS.get(verdict, "held")
         )
-        text = f"{_update_text(update)} ({word})"
-        advisor.append(Part(text, "bad", bold=True) if verdict == "needs_you" else Part(text))
+        advisor.append(UpdatePill(update["container"], _versions(update), word, waiting=verdict == "needs_you"))
+    by_hand = tuple(
+        (
+            host,
+            tuple(
+                UpdateGroup(tuple(pills), command)
+                # The ones with a command first, by command; the ones without last.
+                for command, pills in sorted(groups.items(), key=lambda item: (item[0] is None, item[0] or ""))
+            ),
+        )
+        for host, groups in sorted(hosts.items())
+    )
     note = None if updates["advisor_ok"] else _ADVISOR_UNREAD
     return UpdatesView(
         total=len(updates["updates"]),
-        by_hand=tuple((host, ", ".join(names)) for host, names in sorted(hosts.items())),
+        by_hand=by_hand,
+        by_hand_count=by_hand_count,
         advisor=tuple(advisor),
         note=note,
     )
@@ -961,12 +1005,9 @@ def _traffic_view(traffic: TrafficData | None) -> TrafficView | None:
 _TEXT_MARK: dict[Status, str] = {"act": "[!!]", "ok": "[ok]", "none": "[--]"}
 
 
-def _by_hand_count(updates: UpdatesView) -> int:
-    return sum(len(names.split(", ")) for _, names in updates.by_hand)
-
-
-def _updates_heading(updates: UpdatesView) -> str:
-    return _plural(updates.total, "container", "containers") + " with a newer image"
+def _updates_headline(updates: UpdatesView) -> str:
+    """``16 containers have a newer image``, its own emphasised line (John, 2026-12-08)."""
+    return f"{_plural(updates.total, 'container has', 'containers have')} a newer image"
 
 
 def _text_line(parts: Line) -> str:
@@ -992,14 +1033,21 @@ def render_text(view: ReportView) -> str:
     if updates is None:
         out += ["", "## Image updates", "", _NO_DATA["updates"]]
     else:
-        out += ["", f"## Image updates ({_updates_heading(updates)})", ""]
+        out += ["", "## Image updates", ""]
         if not updates.total:
             out.append("Every image is up to date.")
+        else:
+            out += [f"**{_updates_headline(updates)}.**", ""]
         if updates.by_hand:
-            out.append(f"To upgrade by hand ({_by_hand_count(updates)}):")
-            out += [f"- {host}: {names}" for host, names in updates.by_hand]
+            out.append(f"To upgrade by hand ({updates.by_hand_count}):")
+            for host, groups in updates.by_hand:
+                out.append(f"- {host}")
+                for group in groups:
+                    names = ", ".join(_pill_text(p) for p in group.pills)
+                    out.append(f"  - {names}: {group.command or 'no make target'}")
         if updates.advisor:
-            out.append(f"The Upgrade Advisor deploys these itself: {', '.join(p.text for p in updates.advisor)}.")
+            names = ", ".join(_pill_text(p) for p in updates.advisor)
+            out.append(f"The Upgrade Advisor deploys these itself: {names}.")
         if updates.note:
             out.append(updates.note)
 
@@ -1272,19 +1320,53 @@ def _power_html(power: PowerView | None) -> str:
 def _updates_html(updates: UpdatesView | None) -> str:
     if updates is None:
         return _heading("Image updates") + f'<p style="{_SMALL}">{_esc(_NO_DATA["updates"])}</p>'
-    out = [_heading("Image updates", _updates_heading(updates))]
+    out = [_heading("Image updates")]
     if not updates.total:
         out.append('<p style="margin:0 0 20px;color:#067647;">Every image is up to date.</p>')
         return "".join(out)
+    out.append(f'<p style="{_HEADLINE}">{_esc(_updates_headline(updates))}</p>')
     if updates.by_hand:
-        out.append(f'<p style="margin:0 0 2px;">To upgrade by hand ({_by_hand_count(updates)}):</p>')
-        items = "".join(f"<li><b>{_esc(host)}:</b> {_esc(names)}</li>" for host, names in updates.by_hand)
-        out.append(f'<ul style="margin:0 0 8px;padding-left:20px;">{items}</ul>')
+        out.append(f'<div style="{_SUBHEAD}">To upgrade by hand ({updates.by_hand_count})</div>')
+        for host, groups in updates.by_hand:
+            out.append(f'<div style="margin:0 0 8px;"><div style="{_HOST}">{_esc(host)}</div>')
+            for group in groups:
+                pills = "".join(_update_pill_html(p) for p in group.pills)
+                command = (
+                    f'<code style="{_CODE}">{_esc(group.command)}</code>'
+                    if group.command
+                    else '<span style="color:#475467;">no make target</span>'
+                )
+                out.append(f'<div style="margin:0 0 4px;">{pills}<div style="font-size:13px;">{command}</div></div>')
+            out.append("</div>")
     if updates.advisor:
-        names = ", ".join(_part_html(p) for p in updates.advisor)
-        out.append(f'<p style="margin:0 0 8px;">The Upgrade Advisor deploys these itself: {names}.</p>')
+        out.append(f'<div style="{_SUBHEAD}margin-top:12px;">The Upgrade Advisor deploys these itself</div>')
+        out.append(f'<div style="margin:0 0 8px;">{"".join(_update_pill_html(p) for p in updates.advisor)}</div>')
     out.append(f'<div style="{_SMALL}">{_esc(updates.note or "")}</div>')
     return "".join(out)
+
+
+_HEADLINE = "font-size:16px;font-weight:600;margin:0 0 12px;"
+_SUBHEAD = "font-weight:600;margin:0 0 6px;"
+_HOST = "font-size:13px;color:#475467;margin:0 0 3px;"
+_UPDATE_PILL = (
+    "display:inline-block;padding:1px 8px;margin:0 4px 4px 0;border:1px solid #d0d5dd;border-radius:10px;"
+    "background:#f9fafb;font-size:13px;line-height:20px;white-space:nowrap;"
+)
+_UPDATE_PILL_WAITING = "border-color:#fda29b;background:#fef3f2;color:#b42318;font-weight:600;"
+
+
+def _update_pill_html(pill: UpdatePill) -> str:
+    """One container as a pill: the name, then its versions and the advisor's verdict, muted."""
+    extra = " · ".join(part for part in (pill.versions, pill.note) if part)
+    if not extra:
+        tail = ""
+    elif pill.waiting:
+        tail = f" {_esc(extra)}"
+    else:
+        tail = f' <span style="color:#475467;">{_esc(extra)}</span>'
+
+    style = _UPDATE_PILL + (_UPDATE_PILL_WAITING if pill.waiting else "")
+    return f'<span style="{style}">{_esc(pill.name)}{tail}</span>'
 
 
 def _cost_html(cost: CostView | None) -> str:

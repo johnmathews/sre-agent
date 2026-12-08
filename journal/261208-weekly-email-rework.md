@@ -107,3 +107,18 @@ pydantic `Literal`.
 
 John trimmed both on the preview: Disk spindowns shows the pool and the coloured daily figure only (no serials, no
 weekly total), Power the coloured average only (no "on average", no kWh).
+
+## Night: storage order, resolved or unresolved, pills and make commands
+
+John's next round, on the email with spindowns and power:
+
+- **Data storage** lists the disks fullest first.
+- **Log errors** says "Resolved" or "Unresolved" and nothing else; the only decision the section leads to is whether
+  to look into it. Resolved means no error in the last 24 h: the errors stopped, which is not the same as fixed. The
+  red/grey colour stays on Unresolved (red: new, rising or constant). The board counts every unresolved service and is
+  red when any is red.
+- **Image updates**: the count on its own emphasised line, every container a pill, and under each group the `make`
+  target that upgrades it. The mapping lives in home-server (`infra_vm_sre_report_upgrade_commands`, rendered into
+  `REPORT_UPGRADE_COMMANDS`), next to the makefile it names, so sre-agent holds no homelab target names. On the first
+  email 7 of the 12 by-hand containers have a target (`media-stack-upgrade`, `journal-upgrade`); atuin_database,
+  fitness-mail-proxy, iperf3, portainer and onecli-postgres-1 have none and say "no make target".

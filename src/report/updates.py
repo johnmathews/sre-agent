@@ -17,12 +17,12 @@ import asyncio
 import logging
 import sqlite3
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 import httpx
 
 from src.agent.tools.upgrade_status import _vector, exporter_images  # pyright: ignore[reportPrivateUsage]
-from src.config import get_settings
+from src.config import get_settings, parse_upgrade_commands
 from src.upgrades import store
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ class ImageUpdate(TypedDict):
     available: str
     advisor: AdvisorState | None  # the advisor's latest verdict; None = not reviewed, upgraded by hand
     reason: str  # a hold's reason, "" otherwise
+    command: NotRequired[str | None]  # REPORT_UPGRADE_COMMANDS' command for it; absent in reports before 2026-12-08
 
 
 class ImageUpdatesData(TypedDict):
@@ -85,6 +86,7 @@ async def collect_image_updates() -> ImageUpdatesData | None:
     except (OSError, sqlite3.Error) as exc:
         logger.warning("Image updates: the advisor store could not be read: %s", type(exc).__name__)
         verdicts, advisor_ok = {}, False
+    commands = parse_upgrade_commands(get_settings().report_upgrade_commands)
     updates: list[ImageUpdate] = []
     for image in exporter_images(outdated, info):
         if image.outdated is not True:
@@ -98,6 +100,7 @@ async def collect_image_updates() -> ImageUpdatesData | None:
                 available=image.available_version,
                 advisor=verdict,
                 reason=reason,
+                command=commands.get(image.container),
             )
         )
     updates.sort(key=lambda u: (u["host"], u["container"]))

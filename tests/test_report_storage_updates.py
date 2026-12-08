@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from src.agent.tools.truenas_rpc import TruenasError
+from src.config import parse_upgrade_commands
 from src.report import storage as storage_mod
 from src.report import updates as updates_mod
 from src.report.generator import _needs_you_input, rule_based_needs_you
@@ -58,7 +59,7 @@ def _storage(*disks: DiskUsage, missing: list[str] | None = None) -> StorageData
 def _update(container: str, host: str, current: str = "1.0", available: str = "1.1", **kw: Any) -> ImageUpdate:
     return ImageUpdate(
         container=container, host=host, current=current, available=available,
-        advisor=kw.get("advisor"), reason=kw.get("reason", ""),
+        advisor=kw.get("advisor"), reason=kw.get("reason", ""), command=kw.get("command"),
     )  # fmt: skip
 
 
@@ -67,8 +68,8 @@ UPDATES = ImageUpdatesData(
         _update("onecli-postgres-1", "agent lxc", "?", "?"),
         _update("dozzle", "infra vm", "v11.5.0", "v11.6.1", advisor="hold", reason="too new"),
         _update("portainer", "infra vm"),
-        _update("prowlarr", "media vm", "2.6.5.5623-ls165", "3.1.0.5799-ls171"),
-        _update("sonarr", "media vm", "4.0.20.3014-ls1", "4.0.20.3014-ls8"),
+        _update("prowlarr", "media vm", "2.6.5.5623-ls165", "3.1.0.5799-ls171", command="make media-stack-upgrade"),
+        _update("sonarr", "media vm", "4.0.20.3014-ls1", "4.0.20.3014-ls8", command="make media-stack-upgrade"),
         _update("<x>", "media vm"),
     ],
     advisor_ok=True,
@@ -175,6 +176,7 @@ def _vector(outdated: list[dict[str, Any]], info: list[dict[str, Any]]) -> Async
 class TestCollectImageUpdates:
     async def test_outdated_containers_with_the_advisor_verdict(self, mock_settings: Any) -> None:
         verdicts = {"dozzle": ("hold", "too new")}
+        mock_settings.report_upgrade_commands = "make media-stack-upgrade=sonarr radarr;make other=x"
         with (
             patch.object(updates_mod, "_vector", _vector(OUTDATED, INFO)),
             patch.object(updates_mod, "_advisor_verdicts", return_value=verdicts),
@@ -183,7 +185,7 @@ class TestCollectImageUpdates:
         assert data == ImageUpdatesData(
             updates=[
                 _update("dozzle", "infra vm", "v11.5.0", "v11.6.1", advisor="hold", reason="too new"),
-                _update("sonarr", "media vm", "4.0.1", "4.0.2"),
+                _update("sonarr", "media vm", "4.0.1", "4.0.2", command="make media-stack-upgrade"),
             ],
             advisor_ok=True,
         )
@@ -262,20 +264,28 @@ class TestImageUpdatesSection:
     def test_text(self) -> None:
         text = render_text(view_of(empty_data(image_updates=UPDATES)))
         part = section(text, "## Image updates", "## Log errors")
-        assert part.startswith("## Image updates (6 containers with a newer image)")
+        assert part.startswith("## Image updates\n\n**6 containers have a newer image.**\n")
         assert "To upgrade by hand (5):\n" in part
-        assert "- agent lxc: onecli-postgres-1\n" in part
-        assert "- infra vm: portainer\n" in part
-        # A major-version jump shows its versions; a patch or an unknown version does not.
-        assert "- media vm: prowlarr (2.6 → 3.1), sonarr, <x>\n" in part
+        assert "- agent lxc\n  - onecli-postgres-1: no make target\n" in part
+        assert "- infra vm\n  - portainer: no make target\n" in part
+        # Grouped by command, the ones without one last; a major-version jump shows its versions.
+        assert (
+            "- media vm\n  - prowlarr (2.6 → 3.1), sonarr: make media-stack-upgrade\n  - <x>: no make target\n" in part
+        )
         assert "The Upgrade Advisor deploys these itself: dozzle (held: too new)." in part
 
     def test_html_sits_after_needs_you_and_escapes(self) -> None:
         page = render_html(view_of(empty_data(image_updates=UPDATES)))
-        assert page.index("Needs you</div>") < page.index("Image updates <span") < page.index("Log errors</div>")
-        part = section(page, "Image updates <span", "Log errors</div>")
-        assert "<li><b>media vm:</b> prowlarr (2.6 → 3.1), sonarr, &lt;x&gt;</li>" in part
-        assert "dozzle (held: too new)" in part
+        assert page.index("Needs you</div>") < page.index("Image updates</div>") < page.index("Log errors</div>")
+        part = section(page, "Image updates</div>", "Log errors</div>")
+        assert "6 containers have a newer image</p>" in part
+        # Every container its own pill; the command under its group; escaped.
+        assert part.count("border-radius:10px;") == 6
+        assert re.search(r">prowlarr <span[^>]*>2\.6 → 3\.1</span></span>", part)
+        assert ">sonarr</span>" in part and ">&lt;x&gt;</span>" in part and "<x>" not in part
+        assert "make media-stack-upgrade</code>" in part
+        assert part.count("no make target") == 3
+        assert re.search(r">dozzle <span[^>]*>held: too new</span></span>", part)
 
     def test_a_waiting_one_is_red(self) -> None:
         data = ImageUpdatesData(
@@ -286,8 +296,8 @@ class TestImageUpdatesSection:
             advisor_ok=True,
         )
         page = render_html(view_of(empty_data(image_updates=data)))
-        assert re.search(r'<span style="color:#b42318;font-weight:600;">navidrome \(waiting for you\)</span>', page)
-        assert "loki (upgrade approved)" in page
+        assert re.search(r'background:#fef3f2;color:#b42318;font-weight:600;">navidrome waiting for you</span>', page)
+        assert re.search(r">loki <span[^>]*>upgrade approved</span>", page)
         assert "To upgrade by hand" not in page
 
     def test_advisor_unread_note(self) -> None:
@@ -322,7 +332,9 @@ class TestDataStorageSection:
         assert "- tank (NAS): 57% full, 9.2 of 16.1 TB\n" in text
         assert "- local-zfs (Proxmox): 74% full, 345 of 467 GB\n" in text
         assert "- backups (PBS): 50% full, 489 of 983 GB\n" in text
-        assert text.index("- All 18 backups fresh") < text.index("- tank (NAS)") < text.index("- backups (PBS)")
+        # Fullest first (John, 2026-12-08), whatever the source.
+        order = [text.index(f"- {name}") for name in ("All 18", "local-zfs", "tank", "backups (PBS)")]
+        assert order == sorted(order)
         page = render_html(view)
         part = section(page, "Data storage</div>", "Claude cost")
         assert re.search(r'tank <span style="font-size:11px;color:#475467;">NAS</span>', part)
@@ -365,3 +377,27 @@ class TestNeedsYouRules:
         assert payload["image_updates_waiting_for_john"] == []
         empty = _needs_you_input(empty_data())
         assert (empty["disks_percent_used"], empty["image_updates_waiting_for_john"]) == (None, None)
+
+
+class TestUpgradeCommands:
+    def test_parse(self) -> None:
+        raw = " make media-stack-upgrade = gluetun sonarr ;;make nanoclaw-broker-upgrade V=sha-1=broker;make x=sonarr"
+        assert parse_upgrade_commands(raw) == {
+            "gluetun": "make media-stack-upgrade",
+            "sonarr": "make x",  # named twice: the last command wins
+            "broker": "make nanoclaw-broker-upgrade V=sha-1",  # the command keeps its own "="
+        }
+        assert parse_upgrade_commands("") == {}
+
+    @pytest.mark.parametrize("raw", ["make a", "=sonarr", "make a=", "make a=b;oops"])
+    def test_malformed_is_refused(self, raw: str) -> None:
+        with pytest.raises(ValueError, match="REPORT_UPGRADE_COMMANDS item"):
+            parse_upgrade_commands(raw)
+
+    def test_the_setting_is_checked_at_startup(self) -> None:
+        from pydantic import ValidationError
+
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match="REPORT_UPGRADE_COMMANDS"):
+            Settings(report_upgrade_commands="make a")  # pyright: ignore[reportCallIssue]

@@ -650,8 +650,8 @@ for that section, which then reads "No data" — the report is always generated,
    no "Needs you" row: the title already counts those items.
    - Image updates: grey "16 newer images · 12 to upgrade by hand"; red when the advisor waits for John's approval on
      an outdated container ("1 waiting for your approval"); green when every image is up to date.
-   - Log errors: red with the number of rated services that are red ("17,653 · 4 still happening"), green "… · none
-     new or rising" when none is. Without timelines (the range query failed) it falls back to the week-on-week row:
+   - Log errors: red when any rated service is red, with the number that are unresolved ("17,653 · 5 unresolved");
+     grey "… · 1 unresolved, at its usual level" when none is red; green "… · all resolved". Without timelines (the range query failed) it falls back to the week-on-week row:
      red when a new source appeared (no errors last week, at least 10 this week) or the total rose more than 25% on
      last week; green otherwise.
    - Data storage: "18 of 18 backups fresh · fullest: local-zfs (Proxmox) 74%". Red when a backup group is stale
@@ -661,22 +661,26 @@ for that section, which then reads "No data" — the report is always generated,
    - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors · busiest: journal". Traefik's
      numbers only (Cloudflare counts visits, another unit); "no data" when Loki did not answer.
 3. **Needs you** — the numbered list (LLM or rules).
-4. **Image updates** — "N containers with a newer image", from the container-status exporter: first the ones to
-   upgrade by hand, one line per host (`media vm: bazarr, prowlarr (2.6 → 3.1), sonarr`; versions only when the
-   major version changes), then the ones the Upgrade Advisor deploys itself with its verdict ("dozzle (held: too
-   new)", "loki (upgrade approved)", "navidrome (waiting for you)" in red). The advisor's containers are those it has a
+4. **Image updates** — "16 containers have a newer image" on its own emphasised line, from the container-status
+   exporter. Then the ones to upgrade by hand, by host, each container a pill (versions inside it only when the major
+   version changes: "prowlarr 2.6 → 3.1"), grouped by the command that upgrades them, shown under each group
+   (`make media-stack-upgrade`), the containers without one last ("no make target"). `REPORT_UPGRADE_COMMANDS` holds
+   the commands: `command=container container;command=container`, checked at startup; home-server sets it from
+   `infra_vm_sre_report_upgrade_commands`. Then the ones the Upgrade Advisor deploys itself, as pills with its verdict
+   ("dozzle · held: too new", "loki · upgrade approved", "navidrome · waiting for you" in red). Pills since
+   2026-12-08: a comma list ran into one block. The advisor's containers are those it has a
    verdict for. It replaced the footer line "N image updates pending, in Monday's advisor digest.", which John found
    hidden (2026-12-08) and which counted Grafana's image alerts: they covered 12 containers when the exporter had 16,
    and the advisor deploys only 4 of them. Those Grafana alerts (`render.IMAGE_UPDATE_RULES`) are still never listed
    as faults or given to the LLM.
 5. **Log errors** — the top 5 services by count, each with a strip of its week, the count and its status:
-   "Still happening" (red when new, rising or constant, grey otherwise) or "Stopped · last seen Thu 07:00" (green).
+   "Unresolved" (red when new, rising or constant, grey otherwise) or "Resolved" (green).
    The reason (new, up 214%, usual level), the strip key and the line for the other services were cut on 2026-12-08:
    they did not change what John does. Without timelines the rows show W2's grey bars and the status "—". The plain
-   text has the same rows without the strip: `- mikrotik_exporter: 7,469 · still happening`,
-   `- journal-server: 139 · stopped, last seen Thu 07:00`.
+   text has the same rows without the strip: `- mikrotik_exporter: 7,469 · unresolved`,
+   `- journal-server: 139 · resolved`.
 6. **Data storage** — all backups fresh (by type) or the stale groups in red, then one row per disk with how full it
-   is (a bar on a light track, the percent, used of total): the NAS pools (largest first), the Proxmox guest storage,
+   is (a bar on a light track, the percent, used of total), fullest first: the NAS pools, the Proxmox guest storage,
    the PBS datastores. Percentages are the ones each product's UI shows: TrueNAS's pool allocated over size, Proxmox's
    storage used over total. A source that did not answer is named in a muted line.
 7. **Disk spindowns** — per NAS hard disk, named by its pool, spindowns a day on average over the period, in a cell
@@ -706,7 +710,7 @@ The SLO and tool-usage tables are no longer in the email: the agent's SLIs feed 
 component counts as degraded below 99.95% (`render.DEGRADED_AVAILABILITY`). NaN and infinite values from Prometheus
 (for example a p95 over a week with no `/ask` requests) are read as missing.
 
-### Log errors: still happening or stopped?
+### Log errors: resolved or unresolved?
 
 John (2026-12-08): "the most important thing for me to know is if an issue is ongoing or if its resolved". Option C of
 mockup question 2 (`docs/mockups/261208-weekly-email/`): the top 5 table stays, with a strip and a status column in
@@ -723,13 +727,15 @@ place of the change on last week.
   `render.timeline_index` puts each point in the hour that ends at its stamp.
   `report_data["loki_errors"]` keeps the timelines and `timeline_end`, so the archive holds them.
 - **The status rules** (John: "As proposed"; constants in `src/report/render.py`):
-  - **Stopped** — no error in any hour that overlaps the last 24 h (`STOPPED_AFTER_HOURS`). Green: "Stopped · last
-    seen Thu 07:00", the start of the last hour with an error, in `USER_TIMEZONE`.
-  - **Still happening, red** — new (no errors last week, at least 10 this week), up more than 50% on last week
-    (`RISING_SHARE`), or constant: errors in at least 75% of the hours since first seen (`CONSTANT_SHARE`), first
-    seen at least 6 h before the end (`CONSTANT_MIN_HOURS`). The cell names the first reason that applies, in that
-    order: "Still happening · new", "· up 131%", "· constant".
-  - **Still happening, grey** — otherwise: "Still happening · usual level" (no reason when last week is unknown).
+  - **Resolved** (green) — no error in any hour that overlaps the last 24 h (`STOPPED_AFTER_HOURS`). It means the
+    errors stopped, not that anyone fixed them.
+  - **Unresolved, red** — an error in the last 24 h, and new (no errors last week, at least 10 this week), up more
+    than 50% on last week (`RISING_SHARE`), or constant: errors in at least 75% of the hours since first seen
+    (`CONSTANT_SHARE`), first seen at least 6 h before the end (`CONSTANT_MIN_HOURS`).
+  - **Unresolved, grey** — an error in the last 24 h, at its usual level.
+  - The cell says only "Resolved" or "Unresolved" (John, 2026-12-08: whether to look into it is the one decision the
+    section leads to). It said "Still happening" or "Stopped · last seen Thu 07:00" until then, and the reason
+    ("new", "up 131%", "constant", "usual level") before that; the LLM's input still carries the reason.
   - Only red services can become "needs you" items, by the rules or by the LLM.
 - **The strip:** a nested table of 28 cells, 7 × 14 px, one per 6 hours counted back from the end; a grey ramp
   (`render.STRIP_GREYS`, white = none) scaled to the service's own busiest block, a darker 1 px divider before the

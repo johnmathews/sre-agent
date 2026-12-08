@@ -1269,11 +1269,11 @@ class TestLogErrorsWithStatus:
         rows = [(r.service, r.count, r.status.text if r.status else None) for r in errors.rows]
         # No reason (new, up 131%, usual level) since 2026-12-08: the colour still marks new, rising or constant.
         assert rows == [
-            ("mikrotik_exporter", "7,510", "Still happening"),
-            ("sre-demo-loki", "3,439", "Still happening"),
-            ("onecli", "2,495", "Still happening"),
-            ("alloy", "2,430", "Still happening"),
-            ("slskd", "382", "Still happening"),
+            ("mikrotik_exporter", "7,510", "Unresolved"),
+            ("sre-demo-loki", "3,439", "Unresolved"),
+            ("onecli", "2,495", "Unresolved"),
+            ("alloy", "2,430", "Unresolved"),
+            ("slskd", "382", "Unresolved"),
         ]
         tones = [(r.status.tone, r.status.bold) for r in errors.rows if r.status]
         assert tones == [("bad", True)] * 4 + [("muted", False)]
@@ -1290,17 +1290,19 @@ class TestLogErrorsWithStatus:
         view = view_of(empty_data(loki_errors=loki))
         assert view.errors is not None
         status = view.errors.rows[0].status
-        assert status == Part("Stopped · last seen Thu 07:00", "good")
+        # Resolved or unresolved, nothing more (John, 2026-12-08): the "last seen" time went with "Stopped".
+        assert status == Part("Resolved", "good")
         text = render_text(view)
-        assert "- journal-server: 30 · stopped, last seen Thu 07:00" in text
-        assert "- b: 10 · still happening\n" in text
-        assert "Stopped · last seen Thu 07:00" in render_html(view)
+        assert "- journal-server: 30 · resolved\n" in text
+        assert "- b: 10 · unresolved\n" in text
+        assert ">Resolved<" in render_html(view) and "last seen" not in render_html(view)
 
     def test_text_rows(self) -> None:
         text = render_text(view_of(empty_data(loki_errors=fixture_20261208_logs())))
-        assert "- mikrotik_exporter: 7,510 · still happening\n" in text
-        assert "- onecli: 2,495 · still happening\n" in text
-        assert "- slskd: 382 · still happening\n" in text
+        assert "- mikrotik_exporter: 7,510 · unresolved\n" in text
+        assert "- onecli: 2,495 · unresolved\n" in text
+        assert "- slskd: 382 · unresolved\n" in text
+        assert "still happening" not in text.lower()
         assert "usual level" not in text
         assert "6-hour blocks" not in text  # no strip, so no key, in plain text
 
@@ -1316,15 +1318,29 @@ class TestLogErrorsWithStatus:
     def test_board_counts_red_services(self) -> None:
         loki = fixture_20261208_logs()
         total = f"{loki['total_errors']:,}"
-        assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == ("act", f"{total} · 4 still happening")
+        # Red when any is red; the count is every unresolved one (4 red and slskd at its usual level).
+        assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == ("act", f"{total} · 5 unresolved")
         row = next(r for r in view_of(empty_data(loki_errors=loki)).board if r.label == "Log errors")
-        assert row.parts[1] == Part("4 still happening", "bad", bold=True)
+        assert row.parts[1] == Part("5 unresolved", "bad", bold=True)
 
     def test_board_green_when_nothing_is_red(self) -> None:
         loki = _loki(15, 30, {"a": 10, "b": 5}, {"a": 20, "b": 10})
         loki["timelines"] = {"a": _at(1, count=10), "b": _at(100, count=5)}
         loki["timeline_end"] = GENERATED_AT
-        assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == ("ok", "15 · none new or rising")
+        assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == (
+            "none",
+            "15 · 1 unresolved, at its usual level",
+        )
+        loki["timelines"] = {"a": _at(1, count=10), "b": _at(2, count=5)}
+        assert (
+            board(view_of(empty_data(loki_errors=loki)))["Log errors"][1] == "15 · 2 unresolved, at their usual level"
+        )
+
+    def test_board_green_when_all_resolved(self) -> None:
+        loki = _loki(30, 20, {"journal-server": 30}, {"journal-server": 20})
+        loki["timelines"] = {"journal-server": _hours(JOURNAL_SERVER, one_hour=True)}
+        loki["timeline_end"] = GENERATED_AT
+        assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == ("ok", "30 · all resolved")
 
     def test_board_counts_a_red_new_source_outside_the_top_five(self) -> None:
         """The board and the needs-you list agree: a new source ranked 6th that is still happening turns the row red."""
@@ -1334,7 +1350,7 @@ class TestLogErrorsWithStatus:
         loki["timelines"] = {name: _at(1, count=count) for name, count in current.items()}
         loki["timeline_end"] = GENERATED_AT
         view = view_of(empty_data(loki_errors=loki))
-        assert board(view)["Log errors"] == ("act", "412 · 1 still happening")
+        assert board(view)["Log errors"] == ("act", "412 · 6 unresolved")
         assert [item.title for item in rule_based_needs_you(empty_data(loki_errors=loki))][:1] == [
             "f: 12 errors, still happening (new)."
         ]
@@ -1410,5 +1426,5 @@ class TestErrorsFitAPhone:
         errors = section(page, "Log errors <span", "Data storage</div>")
         # The status follows the strip in one unbreakable span, so on a phone it drops under the strip whole.
         assert re.search(
-            r'</tr></table><span style="display:inline-block;white-space:nowrap;">(<span[^>]*>)?Still happening', errors
+            r'</tr></table><span style="display:inline-block;white-space:nowrap;">(<span[^>]*>)?Unresolved', errors
         )

@@ -29,6 +29,23 @@ def _host_items(raw: str) -> list[tuple[str, str]]:
     return items
 
 
+def parse_upgrade_commands(raw: str) -> dict[str, str]:
+    """``make a-upgrade=svc1 svc2;make b-upgrade=svc3`` -> container -> command. Empty items are skipped.
+
+    The command is everything before the last ``=`` (a command may hold ``=``, a container name never does); a
+    container named twice keeps its last command. Raises ValueError on an item without ``=``, command or container.
+    """
+    commands: dict[str, str] = {}
+    for position, item in enumerate((i for i in raw.split(";") if i.strip()), start=1):
+        command, sep, containers = item.rpartition("=")
+        names = containers.split()
+        if not sep or not command.strip() or not names:
+            raise ValueError(f"REPORT_UPGRADE_COMMANDS item {position} is not 'command=container container ...'")
+        for name in names:
+            commands[name] = command.strip()
+    return commands
+
+
 def parse_hosts(raw: str) -> list[str]:
     """Split a comma-separated host list: trimmed, lower-cased, empty items skipped, order kept.
 
@@ -149,6 +166,9 @@ class Settings(BaseSettings):
     # The Home Assistant power sensor whose weekly average the report shows (src/report/hardware.py), as Prometheus
     # labels it (homeassistant_sensor_power_w{entity=...}). Empty leaves the Power section out.
     report_power_entity: str = "sensor.tech_shelf_power"
+    # The command that upgrades a container, shown under the report's "To upgrade by hand" (src/report/updates.py):
+    # "command=container container;command=container". Containers it does not name show no command. Empty = none.
+    report_upgrade_commands: str = ""
     # The same counts into Loki every 3 hours for the Site visitors dashboard (src/report/cloudflare_export.py), in UTC
     # because its windows end on UTC 3-hour boundaries. Runs only with the three settings above and LOKI_URL set.
     cloudflare_export_cron: str = "20 */3 * * *"
@@ -289,6 +309,12 @@ class Settings(BaseSettings):
             _ = re.compile(value)
         except re.error as exc:
             raise ValueError(f"REPORT_TRAFFIC_HOME_IPS is not a regex: {exc}") from exc
+        return value
+
+    @field_validator("report_upgrade_commands")
+    @classmethod
+    def _validate_upgrade_commands(cls, value: str) -> str:
+        _ = parse_upgrade_commands(value)
         return value
 
     @field_validator("report_cloudflare_hosts")

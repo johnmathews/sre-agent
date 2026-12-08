@@ -52,6 +52,11 @@ def _int(value: object) -> int:
     return 0
 
 
+def _flag(value: object) -> bool:
+    """A Proxmox 0/1 flag, also read right when it comes as a JSON boolean."""
+    return value if isinstance(value, bool) else _int(value) != 0
+
+
 def _disk(name: str, where: str, used: int, total: int) -> DiskUsage:
     percent = round(used / total * 100, 1) if total > 0 else 0.0
     return DiskUsage(name=name, where=where, used_bytes=used, total_bytes=total, usage_percent=percent)
@@ -76,7 +81,7 @@ def proxmox_disks(storages: object) -> list[DiskUsage]:
     for storage in storages if isinstance(storages, list) else []:
         if not isinstance(storage, dict) or storage.get("type") not in GUEST_STORAGE_TYPES:
             continue
-        if _int(storage.get("shared")) or not _int(storage.get("active", 1)):
+        if _flag(storage.get("shared")) or not _flag(storage.get("active", 1)):
             continue
         total = _int(storage.get("total"))
         if total <= 0:

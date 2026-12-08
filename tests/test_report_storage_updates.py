@@ -94,6 +94,14 @@ class TestDiskRows:
         assert [(d["name"], d["usage_percent"]) for d in proxmox_disks(STORAGES)] == [("local-zfs", 73.9)]
         assert proxmox_disks({"not": "a list"}) == []
 
+    def test_flags_as_json_booleans(self) -> None:
+        rows = [
+            {"storage": "on", "type": "zfspool", "total": 10, "used": 1, "active": True, "shared": False},
+            {"storage": "off", "type": "zfspool", "total": 10, "used": 1, "active": False, "shared": False},
+            {"storage": "net", "type": "zfspool", "total": 10, "used": 1, "active": True, "shared": True},
+        ]
+        assert [d["name"] for d in proxmox_disks(rows)] == ["on"]
+
     def test_odd_numbers_count_as_zero(self) -> None:
         rows = [{"storage": "s", "type": "zfspool", "total": "100", "used": True, "active": 1, "shared": 0}]
         assert proxmox_disks(rows) == [_disk("s", "Proxmox", 0, 100)]
@@ -194,13 +202,28 @@ class TestCollectImageUpdates:
         assert data["advisor_ok"] is False
         assert all(u["advisor"] is None for u in data["updates"])
 
-    def test_verdicts_from_the_store(self, mock_settings: Any) -> None:
-        mock_settings.upgrade_advisor_db_path = "/data/advisor.db"
+    def test_verdicts_from_the_store(self, mock_settings: Any, tmp_path: Any) -> None:
+        path = tmp_path / "advisor.db"
+        path.touch()
+        mock_settings.upgrade_advisor_db_path = str(path)
         verdict = MagicMock(container="dozzle", verdict="hold", summary="too new: first seen 2026-12-06")
         upgrade = MagicMock(container="loki", verdict="upgrade", summary="Apply this patch: it fixes a CVE")
-        with patch.object(updates_mod, "read_advisor", return_value=MagicMock(verdicts=[verdict, upgrade])) as read:
-            assert updates_mod._advisor_verdicts() == {"dozzle": ("hold", "too new"), "loki": ("upgrade", "")}
-        assert read.call_args.args[:2] == ("/data/advisor.db", None)
+        # More than the tool's 50: every container is read (the security review, 2026-12-08).
+        many = [MagicMock(container=f"c{n}", verdict="hold", summary="too new: x") for n in range(60)]
+        conn = MagicMock()
+        with (
+            patch.object(updates_mod.store, "connect_readonly", return_value=conn) as connect,
+            patch.object(updates_mod.store, "latest_verdicts", return_value=[verdict, upgrade, *many]),
+        ):
+            verdicts = updates_mod._advisor_verdicts()
+        assert (verdicts["dozzle"], verdicts["loki"], len(verdicts)) == (("hold", "too new"), ("upgrade", ""), 62)
+        connect.assert_called_once_with(str(path))
+        conn.close.assert_called_once()
+
+    def test_a_missing_store_file_raises(self, mock_settings: Any, tmp_path: Any) -> None:
+        mock_settings.upgrade_advisor_db_path = str(tmp_path / "gone.db")
+        with pytest.raises(FileNotFoundError):
+            updates_mod._advisor_verdicts()
 
     def test_no_store_configured(self, mock_settings: Any) -> None:
         mock_settings.upgrade_advisor_db_path = ""

@@ -16,13 +16,14 @@ container "by hand" and sets ``advisor_ok`` False.
 import asyncio
 import logging
 import sqlite3
-from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, TypedDict
 
 import httpx
 
-from src.agent.tools.upgrade_status import _vector, exporter_images, read_advisor  # pyright: ignore[reportPrivateUsage]
+from src.agent.tools.upgrade_status import _vector, exporter_images  # pyright: ignore[reportPrivateUsage]
 from src.config import get_settings
+from src.upgrades import store
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +54,22 @@ def _reason(verdict: str, summary: str) -> str:
 
 
 def _advisor_verdicts() -> dict[str, tuple[AdvisorState, str]]:
-    """Container -> (latest verdict, hold reason). Raises OSError or sqlite3.Error; runs in a thread."""
+    """Container -> (latest verdict, hold reason), every container. Raises OSError or sqlite3.Error; runs in a thread.
+
+    Reads the store itself, not through the ``upgrade_status`` tool's ``read_advisor``, which keeps only the first 50
+    verdicts for display: a container cut off there would be listed as "by hand".
+    """
     path = get_settings().upgrade_advisor_db_path
     if not path:
         return {}
-    view = read_advisor(path, None, datetime.now(UTC))
-    return {v.container: (v.verdict, _reason(v.verdict, v.summary)) for v in view.verdicts}
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"file not found: {path}")
+    conn = store.connect_readonly(path)
+    try:
+        verdicts = store.latest_verdicts(conn)
+    finally:
+        conn.close()
+    return {v.container: (v.verdict, _reason(v.verdict, v.summary)) for v in verdicts}
 
 
 async def collect_image_updates() -> ImageUpdatesData | None:

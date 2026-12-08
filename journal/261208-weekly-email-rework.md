@@ -38,3 +38,13 @@ verbose and I never read it." Engineering-team run `manual-20261208T082027Z`, sc
   recipe in home-server `documentation/site-analytics.md` is corrected.
 - Visitors to journal and library through the tunnel reach Traefik with the cloudflared container's LAN address,
   so they count as one "unknown" visitor. Not fixed here.
+
+## Later the same day
+
+- **Correction: the tunnel finding above was wrong.** The only journal and library page loads from the cloudflared
+  LXC's address in the week were three `curl` checks at 23:47 CET on 12-07, run by hand during the move behind
+  Traefik, and the page-load pipeline drops `curl` user agents. Real tunnel visits log the visitor's own address.
+- **Every schedule now reads weekday numbers as cron does** (311353b, live 14:48 CET). The image digest's default
+  `0 10 * * 1,4` had fired on Tuesday and Friday (Loki: Tue 1, Fri 4, Tue 8 Dec) for the same reason the report's cron
+  did. `cron_trigger` in `src/report/scheduler.py` writes day numbers as names before APScheduler reads them, and the
+  default is now `mon,thu`. Next digest: Thu 10 Dec 10:00.

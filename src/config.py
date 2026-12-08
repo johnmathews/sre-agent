@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     report_lookback_days: int = 7
     # The weekly email's Claude cost row turns red when the week's spend across all apps is above this (USD).
     report_cost_warn_usd: float = 50.0
+    # Site traffic (src/report/traffic.py): IPs never counted, as a regex matched against the whole address (the
+    # Site visitors dashboard's "Leave out IPs" box). Empty counts everyone, the home connection too. No backticks.
+    report_traffic_exclude_ips: str = ""
+    # The apps page's host (apps.<domain>): its referrals read "apps page", and other hosts of that domain are left
+    # out of "Came from". Empty shows every referrer host as it is.
+    report_traffic_apps_page_host: str = ""
 
     # Extra document directories for RAG ingestion (comma-separated absolute paths)
     extra_docs_dirs: str = ""
@@ -220,6 +226,18 @@ class Settings(BaseSettings):
     def _validate_session_days(cls, value: int) -> int:
         if value < 1:
             raise ValueError("AUTH_SESSION_DAYS must be at least 1")
+        return value
+
+    @field_validator("report_traffic_exclude_ips")
+    @classmethod
+    def _validate_traffic_exclude_ips(cls, value: str) -> str:
+        """It goes into a LogQL backtick string: no backtick, and it must be a regex."""
+        if "`" in value:
+            raise ValueError("REPORT_TRAFFIC_EXCLUDE_IPS must not contain a backtick")
+        try:
+            _ = re.compile(value)
+        except re.error as exc:
+            raise ValueError(f"REPORT_TRAFFIC_EXCLUDE_IPS is not a regex: {exc}") from exc
         return value
 
     @field_validator("upgrade_advisor_public_base_url")

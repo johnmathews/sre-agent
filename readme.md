@@ -242,6 +242,7 @@ Optional settings. An empty value turns the feature off:
 | `REQUEST_TIMEOUT_SECONDS`                   | `/ask` timeout (default 120). A request that runs longer gets HTTP 504        |
 | `USER_TIMEZONE`                             | IANA timezone for the prompt, `get_current_time` and the cron jobs. Default `UTC` |
 | `REPORT_SCHEDULE_CRON`, `SMTP_*`            | Scheduled weekly report and its email                                         |
+| `REPORT_TRAFFIC_EXCLUDE_IPS`, `REPORT_TRAFFIC_APPS_PAGE_HOST` | The report's site traffic: IPs left out (a regex; empty counts everyone) and the apps page's host |
 | `UPGRADE_ADVISOR_*`                         | Upgrade Advisor                                                               |
 | `INCIDENT_*`, `GATUS_*`, `PUSHOVER_*`       | Incident explainer                                                            |
 
@@ -469,7 +470,8 @@ call count.
 ## Weekly Reliability Report
 
 A short weekly email: a five-line status board (needs you, log errors, backups, Claude cost, site traffic), then what
-needs John and one short section per area. Collectors query Prometheus, Grafana, Loki and PBS directly; one LLM call
+needs John and one short section per area. Collectors query Prometheus, Grafana, Loki and PBS directly (site traffic:
+page loads in the Traefik log, as Grafana's Site visitors dashboard counts them); one LLM call
 writes at most three "needs you" lines, and every number comes from the data. Details: `docs/architecture.md`.
 
 - **On demand:** `POST /report` or `make report`; `make report-preview` writes `report-preview.html` and `.txt` and

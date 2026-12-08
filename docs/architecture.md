@@ -607,6 +607,8 @@ collect_report_data(lookback_days)
   +-- _collect_claude_cost()        → Prometheus (llm_gateway_cost_usd_total by app + the agent's own counter)
   +-- _collect_loki_errors()        → Loki (errors by service + week-over-week delta + error samples)
   +-- _collect_backup_health()      → PBS (datastore usage + backup freshness)
+  +-- traffic.collect_traffic()     → Loki (page loads in the Traefik log: visitors and pages per site, this week
+  |                                   and last, referrer hosts; six instant queries, one at a time)
   |
   v
 _load_previous_report()             → Memory store (last week's text, for the LLM's context)
@@ -639,8 +641,9 @@ for that section, which then reads "No data" — the report is always generated,
      than 25% on last week; green otherwise.
    - Backups: red when any group is stale (older than 24 h) or a PBS datastore is above 85% full; green otherwise.
    - Claude cost: red when the week's total across all apps is above `REPORT_COST_WARN_USD` (default $50).
-   - Site traffic: always grey (fewer visitors is nothing to fix); "not yet available" until a traffic collector
-     fills it.
+   - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors · up 12% · busiest: blog". The
+     change is "new" when last week had no visitors, and left out when last week's query failed; "no data" when
+     Loki did not answer.
 3. **Needs you** — the numbered list (LLM or rules).
 4. **Log errors** — the top 5 services with grey bars scaled to the largest, the count and the change on last week
    (red when up, green when down, bold red "new"), then "+ N more services, M errors" and the biggest drop outside
@@ -651,9 +654,11 @@ for that section, which then reads "No data" — the report is always generated,
    `sre_assistant_llm_estimated_cost_dollars_total` as `sre-agent` (the agent does not call through the gateway). Apps
    under half a cent are left out; token counts are not shown. If one of the two queries fails, the other is kept and
    the missing source is named.
-7. **Site traffic** — one grey line, "not yet available", until a collector fills it. `render.TrafficData` is the slot a traffic collector fills (per-site
-   visitors, page loads, last week, source; totals; referrers); the module docstring of `src/report/render.py` is the
-   contract.
+7. **Site traffic** — per site, most visitors first: grey bars, visitors, page loads and the change on last week in
+   grey ("new" for a site with no visitors last week; a site with visitors last week and none this week stays, at 0).
+   Then "Came from": the top 4 referrer hosts by visitors. A grey note says where the counts come from and whether
+   the home connection is left out. See "Site traffic" below. `render.TrafficData` is the contract between the
+   collectors and the renderer (module docstring of `src/report/render.py`).
 8. **Footer** — "N image updates pending, in Monday's advisor digest." when Grafana's image-update rules (`Container
    image stale`, `App update available`; `render.IMAGE_UPDATE_RULES`) are firing, then the sent-by line. Those alerts
    are never listed as faults or given to the LLM.
@@ -661,6 +666,45 @@ for that section, which then reads "No data" — the report is always generated,
 The SLO and tool-usage tables are no longer in the email: the agent's SLIs feed the "Needs you" input instead, where a
 component counts as degraded below 99.95% (`render.DEGRADED_AVAILABILITY`). NaN and infinite values from Prometheus
 (for example a p95 over a week with no `/ask` requests) are read as missing.
+
+### Site traffic
+
+`src/report/traffic.py` counts the sites behind Traefik (the apps page and the apps it shows: apps, finances, journal,
+tracker, timer, sre, library) from Traefik's access log in Loki, with the Site visitors dashboard's own expressions,
+so the email's numbers equal that dashboard's over the same seven days. The counting itself is home-server's
+(`documentation/site-analytics.md`): Alloy labels each page load in the access log `analytics="page"`.
+
+- **What a visitor is:** a distinct IP address. A phone on mobile data, or a laptop with IPv6 privacy addresses, can
+  count more than once; one IP on two sites counts once in the total and once per site.
+- **The queries:** instant queries (`/loki/api/v1/query`, `time` = the report's end), each over `[7d]`
+  (`REPORT_LOOKBACK_DAYS`), and the same with `offset 7d` for last week. All read only the stream
+  `{service_name="traefik", analytics="page"}`, then `traffic.PAGE_LOAD_PIPELINE`: the dashboard's `regexp` line
+  parse and its user-agent filter (bots, monitors, link previews, AI fetchers), copied verbatim. A test pins the
+  three queries below against the dashboard's expressions, copied into the test (the home-server repo is not in CI).
+  - visitors per site: `count by (site) (sum by (site, ip) (count_over_time(<page loads> [7d])))`
+  - page loads per site: `sum by (site) (count_over_time(<page loads> [7d]))`
+  - total visitors: `count(sum by (ip) (count_over_time(<page loads> [7d])))`
+  - referrer hosts: `count by (ref_host) (sum by (ref_host, ip) (count_over_time(<page loads> | ref_host!="" [7d])))`
+  - last week: visitors per site and the total, with `[7d] offset 7d`
+- **Loki's memory:** a 30-day scan of every Traefik line OOM-killed Loki on 2026-12-07, so the email never reads a
+  broader stream, and its six queries run one after another (30 s timeout each), never together.
+- **`REPORT_TRAFFIC_EXCLUDE_IPS`:** IPs never counted, a regex matched against the whole address
+  (`` | ip!~`^(?:<regex>)$` ``), as the dashboard's "Leave out IPs" box. Set it to the home connection's public IP, as the
+  box's default. It defaults to empty, which counts everyone, and the email's note then says the home connection is
+  counted. The public IP is not written in this public repo; production sets it in home-server's `.env` template. A
+  backtick or an invalid regex is refused at startup.
+- **`REPORT_TRAFFIC_APPS_PAGE_HOST`:** the apps page's host. Its referrals read "apps page", and the other hosts of
+  its domain (a site referring to itself or to another of John's sites) are left out of "Came from", as the
+  dashboard leaves them out. Empty shows every referrer host as it is.
+- **Failure:** Loki not configured, or any of this week's queries failing (an HTTP error, a timeout, a non-vector or
+  non-finite answer), leaves the section at "No data: Loki did not answer or is not configured." with a grey board
+  dot. When only last week's queries fail, this week is shown without changes.
+- **History:** counting began on 2026-12-07 (the access log had no user agent before), so the first report's last
+  week is empty and every site shows "new". Loki keeps 31 days.
+- **Archive:** the data JSON saved with each report holds the traffic too (`report_data["traffic"]`).
+
+The blog and Parkahead are not behind Traefik, so they are not in these counts. `TrafficSite.source` already allows
+`"cloudflare"` rows for a Cloudflare Web Analytics collector (planned in JOH-28; not built yet).
 
 ### Delivery
 

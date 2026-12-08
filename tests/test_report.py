@@ -255,8 +255,8 @@ class TestSplitAlerts:
             assert "Container image stale" not in body
             assert "App update available" not in body
         # The line sits after every section, in the footer.
-        assert text.index("14 image updates pending") > text.index("Site traffic: not yet available.")
-        assert page.index("14 image updates pending") > page.index("Site traffic: not yet available.")
+        assert text.index("14 image updates pending") > text.index("## Site traffic")
+        assert page.index("14 image updates pending") > page.index("Site traffic</div>")
 
     def test_no_footer_line_without_image_alerts(self) -> None:
         view = view_of(empty_data())
@@ -283,7 +283,7 @@ class TestViewFromFixture:
         assert rows["Log errors"] == ("act", "3,999 · down 53% · 2 new sources")
         assert rows["Backups"] == ("ok", "18 of 18 fresh · PBS 50% full")
         assert rows["Claude cost"] == ("ok", "$37.34 this week · below the $50 weekly threshold")
-        assert rows["Site traffic"] == ("none", "not yet available")
+        assert rows["Site traffic"] == ("none", "no data")
 
     def test_log_errors_top_five(self) -> None:
         errors = view_of(fixture_20261201()).errors
@@ -354,8 +354,8 @@ class TestViewFromFixture:
             "## Log errors",
             "## Backups",
             "## Claude cost",
+            "## Site traffic",
         ]
-        assert text.index("Site traffic: not yet available.") > text.index("## Claude cost")
         page = render_html(view)
         anchors = (
             "2 things need you</div>",
@@ -363,7 +363,7 @@ class TestViewFromFixture:
             "Log errors <span",
             "Backups</div>",
             "Claude cost <span",
-            "Site traffic: not yet available.",
+            "Site traffic</div>",
         )
         order = [page.index(s) for s in anchors]
         assert order == sorted(order)
@@ -733,9 +733,9 @@ class TestMissingData:
         assert "No data: Loki did not answer or is not configured." in text
         assert "No data: PBS did not answer or is not configured." in text
         assert "No data: Prometheus did not answer." in text
-        assert "Site traffic: not yet available." in text
+        assert "## Site traffic\n\nNo data: Loki did not answer or is not configured." in text
         page = render_html(view)
-        assert "Site traffic: not yet available." in page
+        assert "Site traffic</div>" in page
 
     def test_rules_note_when_claude_did_not_write_the_list(self) -> None:
         data = fixture_20261201(needs_you=[{"title": "x", "action": "y"}], source="rules")
@@ -801,7 +801,7 @@ class TestTrafficRender:
         assert "<b>Came from:</b> google.com 38, github.com 9" in page
         assert html.escape(note) in page
         assert "&lt;x&gt;" in page
-        assert "not yet available" not in page
+        assert page.count("No data: Loki did not answer") == 1  # the log errors' line, not the traffic's
         # Traffic changes stay grey: no red or green text in the traffic table.
         table = page[page.rindex("Site traffic") : page.index("Came from")]
         assert "#b42318" not in table

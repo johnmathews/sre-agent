@@ -493,14 +493,15 @@ POST /report {lookback_days: 7}
                  _collect_claude_cost(),     # Prometheus: gateway cost by app + the agent's own
                  _collect_loki_errors(),     # Loki (current + previous period + samples)
                  _collect_backup_health(),   # PBS API (if configured)
-               )
+                 traffic.collect_traffic(),  # Loki: six instant queries in turn (this week, last week, referrers)
+               )                             #   → TrafficData, or None on Loki failure
        -> ReportData(...)                       # collected data, needs_you empty
        -> _load_previous_report()               # Memory store (if configured)
        -> _generate_needs_you(report_data, prev)
             -> _generate_narrative()            # One LLM call on _needs_you_input() (no retry for on-demand)
             -> parse_needs_you(answer)          # JSON array → ≤ 3 NeedsYouItem, or None
             -> rule_based_needs_you()           # when None: fixed rules, source "rules"
-       -> render.build_view(report_data, timezone, cost_warn_usd)   # one ReportView
+       -> render.build_view(report_data, timezone, cost_warn_usd, traffic=report_data["traffic"])
        -> render.render_text(view)              # plain text
        -> render.render_html(view)              # HTML email, inline styles
        -> _archive_report(report_data, text)    # Memory store (if configured)

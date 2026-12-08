@@ -386,12 +386,13 @@ class TestCollectReportData:
         data = await collect_report_data(7)
 
         # All should be None due to failures, not crash
-        assert set(data) == {"alerts", "slo_status", "cost", "loki_errors", "backup_health"}
+        assert set(data) == {"alerts", "slo_status", "cost", "loki_errors", "backup_health", "traffic"}
         assert data["alerts"] is None
         assert data["slo_status"] is None
         assert data["cost"] is None
         assert data["loki_errors"] is None
         assert data["backup_health"] is None
+        assert data["traffic"] is None
 
 
 # ---------------------------------------------------------------------------

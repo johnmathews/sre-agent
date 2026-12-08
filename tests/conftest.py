@@ -152,6 +152,8 @@ def mock_settings() -> Generator[Any]:
             "report_schedule_cron": "",
             "report_lookback_days": 7,
             "report_cost_warn_usd": 50.0,
+            "report_traffic_exclude_ips": "",
+            "report_traffic_apps_page_host": "",
             # Conversation history
             "conversation_history_dir": "",
             # Accounts and login (off: tests sign in through the signed_in fixture or the real_auth marker)
@@ -234,6 +236,7 @@ def mock_settings() -> Generator[Any]:
         "src.agent.retrieval.embeddings.get_settings",
         "src.api.main.get_settings",
         "src.report.generator.get_settings",
+        "src.report.traffic.get_settings",
         "src.report.email.get_settings",
         "src.report.scheduler.get_settings",
         "src.memory.store.get_settings",

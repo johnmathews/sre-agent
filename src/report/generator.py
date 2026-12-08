@@ -1,12 +1,14 @@
 """Weekly reliability report: collectors and orchestration.
 
-Queries Prometheus, Grafana, Loki and PBS directly (not through the LangChain agent), then makes one LLM call that
-writes the "Needs you" list: at most three items, as JSON. Every number in the email comes from the collected data;
-when the LLM fails or answers garbage, fixed rules write the list instead. ``src/report/render.py`` builds the view
-model and both email bodies. Each collector is independent and wrapped so a partial report is always produced.
+Queries Prometheus, Grafana, Loki and PBS directly, not through the LangChain agent (site traffic comes from
+``src/report/traffic.py``), then makes one LLM call that writes the "Needs you" list: at most three items, as JSON.
+Every number in the email comes from the collected data; when the LLM fails or answers garbage, fixed rules write the
+list instead. ``src/report/render.py`` builds the view model and both email bodies. Each collector is independent and
+wrapped so a partial report is always produced.
 """
 
 import asyncio
+import dataclasses
 import json
 import logging
 import ssl
@@ -30,6 +32,7 @@ from src.report.render import (
     REPORT_SENT_BY,
     NeedsYouItem,
     NeedsYouSource,
+    TrafficData,
     build_view,
     finite,
     new_error_sources,
@@ -37,6 +40,7 @@ from src.report.render import (
     render_text,
     split_alerts,
 )
+from src.report.traffic import collect_traffic
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +146,7 @@ class ReportData(TypedDict):
     cost: CostData | None
     loki_errors: LokiErrorSummary | None
     backup_health: NotRequired[BackupHealthData | None]
+    traffic: NotRequired[TrafficData | None]
     needs_you: list[NeedsYouData]
     needs_you_source: NeedsYouSource
 
@@ -619,6 +624,7 @@ async def collect_report_data(lookback_days: int) -> dict[str, object]:
         "cost": _collect_claude_cost(lookback_days),
         "loki_errors": _collect_loki_errors(lookback_days),
         "backup_health": _collect_backup_health(lookback_days),
+        "traffic": collect_traffic(lookback_days),
     }
 
     results: dict[str, object] = {}
@@ -962,6 +968,7 @@ async def generate_report(
         cost=cast("CostData | None", collected.get("cost")),
         loki_errors=cast("LokiErrorSummary | None", collected.get("loki_errors")),
         backup_health=cast("BackupHealthData | None", collected.get("backup_health")),
+        traffic=cast("TrafficData | None", collected.get("traffic")),
         needs_you=[],
         needs_you_source="claude",
     )
@@ -971,7 +978,12 @@ async def generate_report(
     report_data["needs_you"] = [NeedsYouData(title=i.title, action=i.action) for i in items]
     report_data["needs_you_source"] = source
 
-    view = build_view(report_data, timezone=settings.user_timezone, cost_warn_usd=settings.report_cost_warn_usd)
+    view = build_view(
+        report_data,
+        timezone=settings.user_timezone,
+        cost_warn_usd=settings.report_cost_warn_usd,
+        traffic=report_data.get("traffic"),
+    )
     text = render_text(view)
     html = render_html(view)
 
@@ -1005,6 +1017,13 @@ def _load_previous_report() -> str | None:
         return None
 
 
+def _archivable(value: object) -> object:
+    """JSON for what ``json`` cannot write itself: dataclasses (the traffic) as dicts, anything else as text."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    return str(value)
+
+
 def _archive_report(report_data: ReportData, text: str) -> None:
     """Save the report's plain-text body and its data to the memory store (best-effort, never raises)."""
     try:
@@ -1017,7 +1036,7 @@ def _archive_report(report_data: ReportData, text: str) -> None:
 
         if not is_memory_configured():
             return
-        data_json = json.dumps(dict(report_data), default=str)
+        data_json = json.dumps(dict(report_data), default=_archivable)
         metrics = _extract_report_metrics(data_json)
         conn = get_initialized_connection()
         try:

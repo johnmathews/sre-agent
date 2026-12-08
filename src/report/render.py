@@ -9,18 +9,20 @@ one model out, so the two bodies never disagree. The layout is option A of ``doc
 4. Log errors: the top five services with grey bars and the change on last week, then one line for the rest.
 5. Backups: fresh or stale groups, PBS datastore use.
 6. Claude cost: per app, grey bars, the total in the heading.
-7. Site traffic: one grey line until a traffic collector fills ``traffic``.
+7. Site traffic: per site, grey bars and grey changes; one grey "No data" line when the collector returned nothing.
 8. Footer: the pending image updates (one line) and the sent-by line.
 
 Every number shown comes from the data; the LLM only writes the Needs you sentences. The HTML uses inline styles only
 (Gmail drops ``<style>`` blocks and CSS variables) and escapes every value.
 
-Contract for site traffic (W3 adds the Traefik collector, W4 Cloudflare): pass a ``TrafficData`` to ``build_view``.
-Each ``TrafficSite`` is one row (site name, distinct visitors, page loads, last week's visitors or ``None`` when the
-site is new, and the source: ``"traefik"`` or ``"cloudflare"``); ``total_visitors`` and
-``total_visitors_last_week`` (``None`` = no comparison) feed the status board, and ``referrers`` (host, count) the
-"Came from" line. Traffic is never red or green: its dot and its changes stay grey. The source note names Cloudflare
-only when a Cloudflare row is present.
+Contract for site traffic (``src/report/traffic.py`` fills it from the Traefik log; W4 adds Cloudflare): pass a
+``TrafficData`` to ``build_view``. Each ``TrafficSite`` is one row (site name, distinct visitors, page loads, last
+week's visitors or ``None`` when the site is new, and the source: ``"traefik"`` or ``"cloudflare"``);
+``total_visitors`` and ``total_visitors_last_week`` feed the status board. ``total_visitors_last_week`` is ``None``
+when there is no comparison (last week's query failed): then no row shows a change; 0 means a first week, shown as
+"new". ``referrers`` (host, count) feed the "Came from" line. ``home_excluded`` is False when the Traefik counts
+include the home connection (``REPORT_TRAFFIC_EXCLUDE_IPS`` empty), and the note says so. Traffic is never red or
+green: its dot and its changes stay grey. The source note names Cloudflare only when a Cloudflare row is present.
 """
 
 import html
@@ -72,6 +74,12 @@ _TRAFFIC_NOTE_BOTH = (
     "Analytics, which misses visitors with ad blockers. Your home connection is left out of both."
 )
 _TRAFFIC_NOTE_TRAEFIK = "Counted from the Traefik log. Your home connection is left out."
+_HOME_COUNTED = "your home connection too (REPORT_TRAFFIC_EXCLUDE_IPS is empty)"
+_TRAFFIC_NOTE_TRAEFIK_ALL = f"Counted from the Traefik log. Every IP is counted, {_HOME_COUNTED}."
+_TRAFFIC_NOTE_BOTH_ALL = (
+    f"The sites behind Traefik are counted from its access log, every IP, {_HOME_COUNTED}; the blog and Parkahead "
+    "from Cloudflare Web Analytics, which misses visitors with ad blockers and the household."
+)
 _TRAFFIC_NOTE_CLOUDFLARE = (
     "Counted by Cloudflare Web Analytics, which misses visitors with ad blockers. Your home connection is left out."
 )
@@ -80,8 +88,8 @@ _NO_DATA = {
     "errors": "No data: Loki did not answer or is not configured.",
     "backups": "No data: PBS did not answer or is not configured.",
     "cost": "No data: Prometheus did not answer.",
+    "traffic": "No data: Loki did not answer or is not configured.",
 }
-_TRAFFIC_PLACEHOLDER = "Site traffic: not yet available."
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +130,7 @@ class TrafficData:
     total_visitors: int
     total_visitors_last_week: int | None
     referrers: Sequence[Referrer]
+    home_excluded: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -449,10 +458,12 @@ def _cost_row(cost: "CostData | None", warn_usd: float) -> BoardRow:
 
 def _traffic_row(traffic: TrafficData | None) -> BoardRow:
     if traffic is None:
-        return BoardRow("Site traffic", "none", (Part("not yet available", "muted"),))
+        return BoardRow("Site traffic", "none", (Part("no data", "muted"),))
     parts = [Part(_plural(traffic.total_visitors, "visitor", "visitors"))]
     last = traffic.total_visitors_last_week
-    if last:
+    if last == 0 and traffic.total_visitors > 0:
+        parts.append(Part("new", "muted"))
+    elif last:
         change = (traffic.total_visitors - last) / last
         if change > 0:
             parts.append(Part(f"up {change:.0%}", "muted"))
@@ -460,8 +471,8 @@ def _traffic_row(traffic: TrafficData | None) -> BoardRow:
             parts.append(Part(f"down {-change:.0%}", "muted"))
         else:
             parts.append(Part("same as last week", "muted"))
-    if traffic.sites:
-        busiest = max(traffic.sites, key=lambda s: s.visitors)
+    busiest = max(traffic.sites, key=lambda s: s.visitors, default=None)
+    if busiest is not None and busiest.visitors > 0:
         parts.append(Part(f"busiest: {busiest.site}", "muted"))
     return BoardRow("Site traffic", "none", tuple(parts))
 
@@ -579,23 +590,24 @@ def _traffic_view(traffic: TrafficData | None) -> TrafficView | None:
         return None
     sites = sorted(traffic.sites, key=lambda s: s.visitors, reverse=True)
     largest = sites[0].visitors if sites else 0
+    compared = traffic.total_visitors_last_week is not None
     rows = tuple(
         TrafficRow(
             site=s.site,
             visitors=f"{s.visitors:,}",
             page_loads=f"{s.page_loads:,}",
             bar=_bar(s.visitors, largest),
-            change=_traffic_change(s.visitors, s.visitors_last_week),
+            change=_traffic_change(s.visitors, s.visitors_last_week) if compared else "",
         )
         for s in sites
     )
     sources = {s.source for s in traffic.sites}
-    if sources == {"traefik"}:
-        note = _TRAFFIC_NOTE_TRAEFIK
-    elif sources == {"cloudflare"}:
+    if sources == {"cloudflare"}:
         note = _TRAFFIC_NOTE_CLOUDFLARE
+    elif sources == {"traefik"} or not sources:
+        note = _TRAFFIC_NOTE_TRAEFIK if traffic.home_excluded else _TRAFFIC_NOTE_TRAEFIK_ALL
     else:
-        note = _TRAFFIC_NOTE_BOTH
+        note = _TRAFFIC_NOTE_BOTH if traffic.home_excluded else _TRAFFIC_NOTE_BOTH_ALL
     came_from = ", ".join(f"{r.host} {r.count:,}" for r in traffic.referrers) or None
     heading_note = _plural(traffic.total_visitors, "visitor", "visitors")
     if traffic.total_visitors_last_week is not None:
@@ -661,11 +673,14 @@ def render_text(view: ReportView) -> str:
 
     traffic = view.traffic
     if traffic is None:
-        out += ["", _TRAFFIC_PLACEHOLDER]
+        out += ["", "## Site traffic", "", _NO_DATA["traffic"]]
     else:
         out += ["", f"## Site traffic ({traffic.heading_note})", ""]
         for t in traffic.rows:
-            out.append(f"- {t.site}: {t.visitors} visitors, {t.page_loads} pages ({t.change})")
+            change = f" ({t.change})" if t.change else ""
+            visitors = "visitor" if t.visitors == "1" else "visitors"
+            pages = "page" if t.page_loads == "1" else "pages"
+            out.append(f"- {t.site}: {t.visitors} {visitors}, {t.page_loads} {pages}{change}")
         if traffic.came_from:
             out.append(f"- Came from: {traffic.came_from}")
         out.append(traffic.note)
@@ -805,7 +820,7 @@ def _cost_html(cost: CostView | None) -> str:
 
 def _traffic_html(traffic: TrafficView | None) -> str:
     if traffic is None:
-        return f'<p style="{_SMALL}">{_esc(_TRAFFIC_PLACEHOLDER)}</p>'
+        return _heading("Site traffic") + f'<p style="{_SMALL}">{_esc(_NO_DATA["traffic"])}</p>'
     head = "text-align:right;padding:2px 0 2px 10px;"
     out = [_heading("Site traffic", traffic.heading_note)]
     out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 6px;">')

@@ -6,7 +6,9 @@ one model out, so the two bodies never disagree. The layout is option A of ``doc
 1. Title (``N things need you`` / ``Nothing needs you``) and a meta line (report date and the period, local time).
 2. Status board: five rows, each with a dot. Red = act on it, green = normal, grey = neutral or no data.
 3. Needs you: at most three numbered items (written by Claude, or by fixed rules when Claude fails).
-4. Log errors: the top five services with grey bars and the change on last week, then one line for the rest.
+4. Log errors: the top five services, each with a strip of its week (6-hour blocks, a divider before the last 24 h)
+   and whether it is still happening or has stopped, then one line for the rest. Without timelines (the range query
+   failed) the rows keep W2's grey bars and the status reads "—".
 5. Backups: fresh or stale groups, PBS datastore use.
 6. Claude cost: per app, grey bars, the total in the heading.
 7. Site traffic: per site, grey bars and grey changes; one grey "No data" line when the collector returned nothing.
@@ -30,7 +32,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo
 
@@ -55,6 +57,25 @@ ERRORS_RISE_ALARM = 0.25
 # A service with no errors last week counts as a new source from this many errors on; below it is noise.
 NEW_SOURCE_MIN_ERRORS = 10
 TOP_ERROR_SERVICES = 5
+
+# Is a log-error source still happening? John's rules (2026-12-08, mockup question 2: "As proposed"), on each service's
+# hourly timeline (one Loki range query, src/report/generator.py):
+# - stopped: no error in any hour that overlaps the last STOPPED_AFTER_HOURS (green, with when it was last seen);
+# - still happening, red when new (none last week, at least NEW_SOURCE_MIN_ERRORS), up more than RISING_SHARE on last
+#   week, or constant: errors in at least CONSTANT_SHARE of the hours since first seen, first seen at least
+#   CONSTANT_MIN_HOURS before the end;
+# - still happening, grey otherwise: its usual level.
+# Only red services can become "needs you" items, and the board's Log errors row counts them.
+STOPPED_AFTER_HOURS = 24
+RISING_SHARE = 0.50
+CONSTANT_SHARE = 0.75
+CONSTANT_MIN_HOURS = 6
+# The strip: one cell per STRIP_BLOCK_HOURS (28 for a week), a grey ramp scaled to the service's own peak (white =
+# none), a divider before the last STRIP_RECENT_BLOCKS cells (the last 24 h) and a faint line between days.
+STRIP_BLOCK_HOURS = 6
+STRIP_RECENT_BLOCKS = 4
+STRIP_GREYS = ("#ffffff", "#e4e7ec", "#c0c5ce", "#8a93a3", "#475467", "#1d2939")
+STRIP_KEY = "Each strip is the week in 6-hour blocks, darker = more errors; the last 24 hours are after the line."
 # Backups turn red above this datastore use.
 DATASTORE_FULL_PERCENT = 85.0
 # Apps that spent less than half a cent are left out of the cost list.
@@ -63,6 +84,7 @@ MIN_APP_COST_USD = 0.005
 TRAFFIC_PERCENT_FROM = 10
 
 Status = Literal["act", "ok", "none"]
+LogState = Literal["red", "grey", "stopped"]
 Tone = Literal["plain", "bad", "good", "muted"]
 NeedsYouSource = Literal["claude", "rules"]
 
@@ -161,8 +183,10 @@ class BoardRow:
 class ErrorRow:
     service: str
     count: str
-    bar: int  # percent of the largest row, 1-100
-    change: Part | None  # None when last week is unknown
+    bar: int  # percent of the largest row, 1-100; drawn only when there is no strip
+    strip: tuple[int, ...] | None  # grey levels 0-5 per 6-hour block, oldest first; None without a timeline
+    status: Part | None  # the HTML status cell; None = no status ("—")
+    status_text: str | None  # the same status for the plain-text body
 
 
 @dataclass(frozen=True)
@@ -171,6 +195,7 @@ class ErrorsView:
     previous_total: int | None
     rows: tuple[ErrorRow, ...]
     footnote: str | None
+    key: str | None  # the strip key, when the rows have strips
 
 
 @dataclass(frozen=True)
@@ -264,6 +289,101 @@ def new_error_sources(loki: "LokiErrorSummary | None") -> list[tuple[str, int]]:
     return sorted(found, key=lambda item: item[1], reverse=True)
 
 
+@dataclass(frozen=True)
+class LogStatus:
+    """Whether one service's errors are still happening, by John's rules (``log_status``)."""
+
+    state: LogState
+    reason: str | None  # red: "new", "up 131%" or "constant"; grey: "usual level", or None when last week is unknown
+    first_seen: datetime  # the start of the first hour with an error (UTC)
+    last_seen: datetime  # the start of the last hour with an error (UTC)
+
+
+def _ceil_hour(moment: datetime) -> datetime:
+    moment = moment.astimezone(UTC)
+    floor = moment.replace(minute=0, second=0, microsecond=0)
+    return floor if floor == moment else floor + timedelta(hours=1)
+
+
+def timeline_hour_end(end: datetime, hours: int, index: int) -> datetime:
+    """When hour *index* of an hourly timeline of *hours* hours, queried up to *end*, ends.
+
+    Loki stamps each point of an hourly range query at the END of its hour, on the clock hour (it aligns the steps), so
+    the timeline's last hour is the one *end* falls in: it ends at *end* rounded up to the hour.
+    """
+    return _ceil_hour(end) - timedelta(hours=hours - 1 - index)
+
+
+def timeline_index(stamp: float, end: datetime, hours: int) -> int | None:
+    """The hour a Loki point stamped *stamp* (Unix seconds) counts in, or None when it is outside the timeline.
+
+    Works for stamps on the clock hour (Loki's aligned steps) and for stamps at ``end``, ``end - 1h``, ... (a Loki that
+    does not align): a point covers the hour before its stamp, which ends in hour ``ceil(...)``.
+    """
+    first_end = timeline_hour_end(end, hours, 0).timestamp()
+    index = math.ceil((stamp - first_end) / 3600 - 1e-9)
+    return index if 0 <= index < hours else None
+
+
+def log_status(count: int, previous: int | None, hourly: Sequence[int], end: datetime) -> LogStatus | None:
+    """One service's status by John's rules (the constants above). None when its timeline holds no error.
+
+    *count* is the week's total, *previous* last week's (None when unknown, 0 when it logged none), *hourly* the
+    timeline, oldest hour first, and *end* the end of the report period.
+    """
+    active = [index for index, n in enumerate(hourly) if n > 0]
+    if not active:
+        return None
+    hours = len(hourly)
+    first, last = active[0], active[-1]
+    first_seen = timeline_hour_end(end, hours, first) - timedelta(hours=1)
+    last_end = timeline_hour_end(end, hours, last)
+    last_seen = last_end - timedelta(hours=1)
+    if last_end <= end - timedelta(hours=STOPPED_AFTER_HOURS):
+        return LogStatus("stopped", None, first_seen, last_seen)
+    if previous == 0 and count >= NEW_SOURCE_MIN_ERRORS:
+        return LogStatus("red", "new", first_seen, last_seen)
+    if previous and count > previous * (1 + RISING_SHARE):
+        return LogStatus("red", f"up {(count - previous) / previous:.0%}", first_seen, last_seen)
+    since_first = hours - first
+    if first_seen <= end - timedelta(hours=CONSTANT_MIN_HOURS) and len(active) >= CONSTANT_SHARE * since_first:
+        return LogStatus("red", "constant", first_seen, last_seen)
+    return LogStatus("grey", "usual level" if previous else None, first_seen, last_seen)
+
+
+def has_timelines(loki: "LokiErrorSummary | None") -> bool:
+    """True when the range query answered, so the services it covered have a status and a strip."""
+    return loki is not None and "timelines" in loki and "timeline_end" in loki
+
+
+def log_statuses(loki: "LokiErrorSummary | None") -> dict[str, LogStatus]:
+    """The status of every service with a timeline (the table's top five and new sources); empty without timelines."""
+    if loki is None or not has_timelines(loki):
+        return {}
+    end = datetime.fromisoformat(loki["timeline_end"])
+    previous = loki.get("previous_errors_by_service")
+    by_service = loki["errors_by_service"]
+    statuses: dict[str, LogStatus] = {}
+    for service, hourly in loki["timelines"].items():
+        before = None if previous is None else previous.get(service, 0)
+        status = log_status(by_service.get(service, sum(hourly)), before, hourly, end)
+        if status is not None:
+            statuses[service] = status
+    return statuses
+
+
+def strip_levels(hourly: Sequence[int], block_hours: int = STRIP_BLOCK_HOURS) -> tuple[int, ...]:
+    """The strip's cells: errors per block of *block_hours*, counted back from the end, as grey levels 0-5.
+
+    0 = no error; 1-5 scale with the block's share of the service's own busiest block, so the darkest cell is its peak.
+    """
+    head = len(hourly) % block_hours
+    blocks = [sum(hourly[:head])] if head else []
+    blocks += [sum(hourly[i : i + block_hours]) for i in range(head, len(hourly), block_hours)]
+    peak = max(blocks, default=0) or 1
+    return tuple(0 if n == 0 else 1 + min(4, int(4 * n / peak)) for n in blocks)
+
+
 def needs_you_count_text(count: int) -> str:
     """``Nothing needs you``, ``1 thing needs you``, ``2 things need you``."""
     if count == 0:
@@ -353,9 +473,10 @@ def build_view(
     cost = data.get("cost")
     image_updates, _ = split_alerts(data.get("alerts"))
 
+    statuses = log_statuses(loki)
     board = (
         _needs_you_row(len(needs_you)),
-        _errors_row(loki),
+        _errors_row(loki, statuses),
         _backups_row(backup),
         _cost_row(cost, cost_warn_usd),
         _traffic_row(traffic),
@@ -374,7 +495,7 @@ def build_view(
         board=board,
         needs_you=needs_you,
         needs_you_note=_RULES_NOTE if data.get("needs_you_source") == "rules" else None,
-        errors=_errors_view(loki),
+        errors=_errors_view(loki, statuses, ZoneInfo(timezone)),
         backups=_backups_view(backup, generated),
         cost=_cost_view(cost),
         traffic=_traffic_view(traffic),
@@ -388,10 +509,23 @@ def _needs_you_row(count: int) -> BoardRow:
     return BoardRow("Needs you", "act", (Part(f"{_plural(count, 'item', 'items')}, below", "bad", bold=True),))
 
 
-def _errors_row(loki: "LokiErrorSummary | None") -> BoardRow:
+def _top_errors(loki: "LokiErrorSummary") -> list[tuple[str, int]]:
+    """Every service by error count, largest first."""
+    return sorted(loki["errors_by_service"].items(), key=lambda item: item[1], reverse=True)
+
+
+def _errors_row(loki: "LokiErrorSummary | None", statuses: dict[str, LogStatus]) -> BoardRow:
     if loki is None:
         return BoardRow("Log errors", "none", (Part("no data", "muted"),))
     total = loki["total_errors"]
+    if has_timelines(loki):
+        # Every rated service: the top five and the new sources the range query also covered, the same set the
+        # needs-you rules draw from, so the board never says "none" while an item below names one.
+        red = sum(1 for status in statuses.values() if status.state == "red")
+        if red:
+            return BoardRow("Log errors", "act", (Part(f"{total:,}"), Part(f"{red} still happening", "bad", bold=True)))
+        return BoardRow("Log errors", "ok", (Part(f"{total:,}"), Part("none new or rising", "good")))
+    # No timelines (the range query failed): W2's week-on-week row.
     previous = loki.get("previous_total_errors")
     parts = [Part(f"{total:,}")]
     act = False
@@ -477,25 +611,48 @@ def _traffic_row(traffic: TrafficData | None) -> BoardRow:
     return BoardRow("Site traffic", "none", tuple(parts))
 
 
-def _errors_view(loki: "LokiErrorSummary | None") -> ErrorsView | None:
+def _hour(moment: datetime) -> str:
+    """``Thu 07:00``."""
+    return f"{_WEEKDAYS[moment.weekday()]} {moment.hour:02d}:00"
+
+
+def _status_cells(status: LogStatus | None, tz: ZoneInfo) -> tuple[Part | None, str | None]:
+    """(the HTML status cell, the plain-text status) for one row."""
+    if status is None:
+        return None, None
+    if status.state == "stopped":
+        when = _hour(status.last_seen.astimezone(tz))
+        return Part(f"Stopped · last seen {when}", "good"), f"stopped, last seen {when}"
+    if status.state == "red":
+        return Part(f"Still happening · {status.reason}", "bad", bold=True), f"still happening ({status.reason})"
+    if status.reason:
+        return Part(f"Still happening · {status.reason}", "muted"), f"still happening ({status.reason})"
+    return Part("Still happening", "muted"), "still happening"
+
+
+def _errors_view(loki: "LokiErrorSummary | None", statuses: dict[str, LogStatus], tz: ZoneInfo) -> ErrorsView | None:
     if loki is None:
         return None
     by_service = loki["errors_by_service"]
     previous = loki.get("previous_errors_by_service")
-    ranked = sorted(by_service.items(), key=lambda item: item[1], reverse=True)
+    timelines = loki.get("timelines") if has_timelines(loki) else None
+    ranked = _top_errors(loki)
     shown, rest = ranked[:TOP_ERROR_SERVICES], ranked[TOP_ERROR_SERVICES:]
     largest = shown[0][1] if shown else 0
     rows: list[ErrorRow] = []
     for service, count in shown:
-        change: Part | None = None
-        if previous is not None:
-            before = previous.get(service, 0)
-            if before == 0 and count > 0:
-                change = Part("new", "bad", bold=True)
-            else:
-                delta = count - before
-                change = Part(_signed(delta), "bad" if delta > 0 else "good" if delta < 0 else "muted")
-        rows.append(ErrorRow(service=service, count=f"{count:,}", bar=_bar(count, largest), change=change))
+        hourly = timelines.get(service) if timelines is not None else None
+        status, status_text = _status_cells(statuses.get(service), tz)
+        rows.append(
+            ErrorRow(
+                service=service,
+                count=f"{count:,}",
+                bar=_bar(count, largest),
+                strip=strip_levels(hourly) if hourly is not None else None,
+                status=status,
+                status_text=status_text,
+            )
+        )
 
     notes: list[str] = []
     if rest:
@@ -518,6 +675,7 @@ def _errors_view(loki: "LokiErrorSummary | None") -> ErrorsView | None:
         previous_total=loki.get("previous_total_errors"),
         rows=tuple(rows),
         footnote=" ".join(notes) or None,
+        key=STRIP_KEY if any(row.strip is not None for row in rows) else None,
     )
 
 
@@ -652,8 +810,8 @@ def render_text(view: ReportView) -> str:
         if not errors.rows:
             out.append("No errors logged this week.")
         for row in errors.rows:
-            change = f" ({row.change.text})" if row.change else ""
-            out.append(f"- {row.service}: {row.count}{change}")
+            status = f" · {row.status_text}" if row.status_text else ""
+            out.append(f"- {row.service}: {row.count}{status}")
         if errors.footnote:
             out.append(errors.footnote)
 
@@ -783,16 +941,49 @@ def _errors_html(errors: ErrorsView | None) -> str:
         return "".join(out)
     out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 4px;">')
     for index, row in enumerate(errors.rows):
-        widths = (" width:150px;", " width:52px;", " width:58px;") if index == 0 else ("", "", "")
-        change = _part_html(row.change) if row.change else ""
+        status = _part_html(row.status) if row.status else "—"
+        muted = "" if row.status else "color:#475467;"
+        if row.strip:
+            # Two lines per service, so a phone (about 330 px of content) never scrolls sideways: the name and count,
+            # then the strip with the status beside it, wrapping under the strip when there is no room.
+            out.append(
+                f'<tr><td style="padding:6px 0 2px;">{_esc(row.service)}</td>'
+                f'<td style="padding:6px 0 2px;text-align:right;width:60px;">{_esc(row.count)}</td></tr>'
+                f'<tr><td colspan="2" style="padding:0 0 4px;font-size:13px;{muted}">'
+                f'{_strip_html(row.strip, inline=True)}<span style="display:inline-block;white-space:nowrap;">'
+                f"{status}</span></td></tr>"
+            )
+            continue
+        widths = (" width:130px;", " width:52px;", " width:170px;") if index == 0 else ("", "", "")
         out.append(
-            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.service)}</td>{_bar_cell(row.bar)}'
-            f'<td style="padding:3px 0;text-align:right;{widths[1]}">{_esc(row.count)}</td>'
-            f'<td style="padding:3px 0 3px 10px;text-align:right;{widths[2]}">{change}</td></tr>'
+            f'<tr><td style="padding:4px 0;{widths[0]}">{_esc(row.service)}</td>{_bar_cell(row.bar)}'
+            f'<td style="padding:4px 0;text-align:right;{widths[1]}">{_esc(row.count)}</td>'
+            f'<td style="padding:4px 0 4px 10px;font-size:13px;{muted}{widths[2]}">{status}</td></tr>'
         )
     out.append("</table>")
+    if errors.key:
+        out.append(f'<div style="font-size:13px;color:#475467;margin:0 0 2px;">{_esc(errors.key)}</div>')
     out.append(f'<div style="{_SMALL}">{_esc(errors.footnote or "")}</div>')
     return "".join(out)
+
+
+def _strip_html(levels: tuple[int, ...], inline: bool = False) -> str:
+    """The week strip: one 7 x 14 px cell per block, a divider before the last 24 hours, a faint line between days."""
+    divider = len(levels) - STRIP_RECENT_BLOCKS
+    cells: list[str] = []
+    for index, level in enumerate(levels):
+        if index == divider:
+            edge = "border-left:1px solid #98a2b3;"
+        elif index and (len(levels) - index) % STRIP_RECENT_BLOCKS == 0:
+            edge = "border-left:1px solid #f2f4f7;"
+        else:
+            edge = ""
+        cells.append(f'<td style="width:7px;height:14px;padding:0;background:{STRIP_GREYS[level]};{edge}"></td>')
+    place = "display:inline-table;vertical-align:middle;margin:2px 10px 2px 0;" if inline else ""
+    return (
+        f'<table role="presentation" style="border-collapse:collapse;border:1px solid #d0d5dd;{place}">'
+        f"<tr>{''.join(cells)}</tr></table>"
+    )
 
 
 def _backups_html(backups: BackupsView | None) -> str:

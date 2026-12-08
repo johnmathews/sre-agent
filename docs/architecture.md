@@ -593,9 +593,10 @@ The report module queries APIs **directly** (not through the LangChain agent) be
 The LLM's only job is the "Needs you" list: at most three items, each a title (what is wrong) and an action (what
 John should do), returned as a JSON array. It is told not to write counts, percentages, costs or dates. **Every number
 in the email comes from the collected data.** When the call fails for good or the answer is not a usable array, fixed
-rules write the list instead (stale backups, a datastore above 85%, firing alerts other than image updates, services
-logging errors for the first time with at least 10 of them, agent components below 99.5% availability) and the email
-says so in one grey line.
+rules write the list instead (stale backups, a datastore above 85%, firing alerts other than image updates, log-error
+services still happening and red — see "Log errors: still happening or stopped?" below —, agent components below 99.5%
+availability) and the email says so in one grey line. The LLM sees each rated service's status and is told to raise a
+log-error service only when its status is red, never one that has stopped or is at its usual level.
 
 ### Data Flow
 
@@ -605,7 +606,8 @@ collect_report_data(lookback_days)
   +-- _collect_alert_summary()      → Grafana API (rule count + firing alerts by name)
   +-- _collect_slo_status()         → Prometheus (p95, tool success, LLM errors, per-component availability)
   +-- _collect_claude_cost()        → Prometheus (llm_gateway_cost_usd_total by app + the agent's own counter)
-  +-- _collect_loki_errors()        → Loki (errors by service + week-over-week delta + error samples)
+  +-- _collect_loki_errors()        → Loki (errors by service + week-over-week delta, then together: error samples
+  |                                   and one hourly range query, the timelines of the top 5 and new sources)
   +-- _collect_backup_health()      → PBS (datastore usage + backup freshness)
   +-- traffic.collect_traffic()     → Loki (page loads in the Traefik log: visitors and pages per site, this week
   |                                   and last, referrer hosts; six instant queries, one at a time)
@@ -637,17 +639,20 @@ for that section, which then reads "No data" — the report is always generated,
    the period it covers in `USER_TIMEZONE`, e.g. "Tue 8 Dec · covers Tue 1 – Tue 8 Dec".
 2. **Status board** — five rows with a coloured dot: red = act on it, green = normal, grey = neutral or no data.
    - Needs you: red with the item count, green "nothing".
-   - Log errors: red when a new source appeared (no errors last week, at least 10 this week) or the total rose more
-     than 25% on last week; green otherwise.
+   - Log errors: red with the number of the top 5 services that are red ("17,653 · 4 still happening"), green "…
+     · none new or rising" when none is. Without timelines (the range query failed) it falls back to the week-on-week
+     row: red when a new source appeared (no errors last week, at least 10 this week) or the total rose more than 25%
+     on last week; green otherwise.
    - Backups: red when any group is stale (older than 24 h) or a PBS datastore is above 85% full; green otherwise.
    - Claude cost: red when the week's total across all apps is above `REPORT_COST_WARN_USD` (default $50).
    - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors · up 12% · busiest: blog". The
      change is "new" when last week had no visitors, and left out when last week's query failed; "no data" when
      Loki did not answer.
 3. **Needs you** — the numbered list (LLM or rules).
-4. **Log errors** — the top 5 services with grey bars scaled to the largest, the count and the change on last week
-   (red when up, green when down, bold red "new"), then "+ N more services, M errors" and the biggest drop outside
-   the top 5.
+4. **Log errors** — the top 5 services by count, each with a strip of its week, the count and its status (below),
+   then a one-line key to the strip, "+ N more services, M errors" and the biggest drop outside the top 5. Without
+   timelines the rows show W2's grey bars and the status "—". The plain text has the same rows without the strip:
+   `- mikrotik_exporter: 7,469 · still happening (new)`, `- journal-server: 139 · stopped, last seen Thu 07:00`.
 5. **Backups** — all fresh (by type) or the stale groups in red; each PBS datastore's use.
 6. **Claude cost** — per app, largest first, grey bars, the total in the heading. The LLM gateway's
    `sum by (app) (increase(llm_gateway_cost_usd_total[7d]))` plus the agent's own
@@ -666,6 +671,38 @@ for that section, which then reads "No data" — the report is always generated,
 The SLO and tool-usage tables are no longer in the email: the agent's SLIs feed the "Needs you" input instead, where a
 component counts as degraded below 99.95% (`render.DEGRADED_AVAILABILITY`). NaN and infinite values from Prometheus
 (for example a p95 over a week with no `/ask` requests) are read as missing.
+
+### Log errors: still happening or stopped?
+
+John (2026-12-08): "the most important thing for me to know is if an issue is ongoing or if its resolved". Option C of
+mockup question 2 (`docs/mockups/261208-weekly-email/`): the top 5 table stays, with a strip and a status column in
+place of the change on last week.
+
+- **The query:** after the instant counts, one range query (`/loki/api/v1/query_range`, 30 s timeout) for the top 5
+  services plus up to 5 new sources outside them, so a new source that has already stopped is not raised:
+  `sum by (service_name) (count_over_time({detected_level=~"error|critical", service_name=~"<names>"}[1h]))`, `step=1h`,
+  `end` = the report's end rounded up to the hour, `start` = that minus `REPORT_LOOKBACK_DAYS`. In the regex `-` and `_` match either (the counts
+  merge such names); everything else is escaped. It runs alongside the error-sample queries.
+- **The hours:** Loki stamps each point at the **end** of its hour. Because the query is asked on whole hours, every
+  stamp is a clock hour whether or not Loki aligns its steps, and the last point covers the hour the report runs in.
+  The timeline is the 168 clock hours (7 days) ending at `end` rounded up to the hour (`render.timeline_hour_end`);
+  `render.timeline_index` puts each point in the hour that ends at its stamp.
+  `report_data["loki_errors"]` keeps the timelines and `timeline_end`, so the archive holds them.
+- **The status rules** (John: "As proposed"; constants in `src/report/render.py`):
+  - **Stopped** — no error in any hour that overlaps the last 24 h (`STOPPED_AFTER_HOURS`). Green: "Stopped · last
+    seen Thu 07:00", the start of the last hour with an error, in `USER_TIMEZONE`.
+  - **Still happening, red** — new (no errors last week, at least 10 this week), up more than 50% on last week
+    (`RISING_SHARE`), or constant: errors in at least 75% of the hours since first seen (`CONSTANT_SHARE`), first
+    seen at least 6 h before the end (`CONSTANT_MIN_HOURS`). The cell names the first reason that applies, in that
+    order: "Still happening · new", "· up 131%", "· constant".
+  - **Still happening, grey** — otherwise: "Still happening · usual level" (no reason when last week is unknown).
+  - Only red services can become "needs you" items, by the rules or by the LLM.
+- **The strip:** a nested table of 28 cells, 7 × 14 px, one per 6 hours counted back from the end; a grey ramp
+  (`render.STRIP_GREYS`, white = none) scaled to the service's own busiest block, a darker 1 px divider before the
+  last 4 cells (the last 24 h) and a faint line between days. Five strips add about 11 KB (the 2026-12-08 preview
+  was 21 KB in all); a test keeps the whole email under 60 KB, well below Gmail's 102 KB clipping limit.
+- **Failure:** a failed or slow range query is logged and leaves the timelines out: the table shows counts, W2's bars
+  and status "—", the board row and the rules fall back to new sources, and nothing else changes.
 
 ### Site traffic
 

@@ -1,6 +1,8 @@
 """Integration tests for the report module — mocked HTTP via respx."""
 
 import json
+import math
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,6 +19,7 @@ from src.report.generator import (
     _collect_claude_cost,
     _collect_loki_errors,
     _collect_slo_status,
+    _service_regex,
     collect_report_data,
     generate_report,
 )
@@ -233,6 +236,19 @@ def _loki_stream(service: str, lines: list[str]) -> dict[str, object]:
     }
 
 
+def _range_router(samples: dict[str, str]) -> Any:
+    """A query_range mock: each service's sample line for a log query, an empty matrix for the timeline query."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        query = request.url.params["query"]
+        if "count_over_time" in query:
+            return httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": []}})
+        service = query.split('service_name="')[1].split('"')[0]
+        return httpx.Response(200, json=_loki_stream(service, [samples[service]]))
+
+    return answer
+
+
 class TestCollectLokiErrors:
     @respx.mock
     async def test_success_with_previous_period(self, mock_settings: Any) -> None:
@@ -244,12 +260,9 @@ class TestCollectLokiErrors:
                 httpx.Response(200, json=_loki_vector({"traefik": 60, "jellyfin": 15})),
             ]
         )
-        # Error sample queries (one per top-5 service, 2 services here)
+        # Error sample queries (one per top-5 service, 2 services here) and the timeline query
         respx.get("http://loki.test:3100/loki/api/v1/query_range").mock(
-            side_effect=[
-                httpx.Response(200, json=_loki_stream("traefik", ["502 Bad Gateway"])),
-                httpx.Response(200, json=_loki_stream("jellyfin", ["connection refused"])),
-            ]
+            side_effect=_range_router({"traefik": "502 Bad Gateway", "jellyfin": "connection refused"})
         )
 
         result = await _collect_loki_errors(7)
@@ -270,7 +283,7 @@ class TestCollectLokiErrors:
             ]
         )
         respx.get("http://loki.test:3100/loki/api/v1/query_range").mock(
-            return_value=httpx.Response(200, json=_loki_stream("node_exporter", ["scrape failed"]))
+            side_effect=_range_router({"node_exporter": "scrape failed"})
         )
 
         result = await _collect_loki_errors(7)
@@ -290,9 +303,7 @@ class TestCollectLokiErrors:
                 httpx.Response(503),  # previous period fails
             ]
         )
-        respx.get("http://loki.test:3100/loki/api/v1/query_range").mock(
-            return_value=httpx.Response(200, json=_loki_stream("traefik", ["error"]))
-        )
+        respx.get("http://loki.test:3100/loki/api/v1/query_range").mock(side_effect=_range_router({"traefik": "error"}))
 
         result = await _collect_loki_errors(7)
 
@@ -304,6 +315,162 @@ class TestCollectLokiErrors:
         mock_settings.loki_url = ""
         result = await _collect_loki_errors(7)
         assert result is None
+
+
+def _loki_matrix(series: dict[str, list[tuple[float, int]]]) -> dict[str, object]:
+    """Build a Loki range-query matrix response: per service, (stamp in seconds, count) points."""
+    return {
+        "status": "success",
+        "data": {
+            "resultType": "matrix",
+            "result": [
+                {"metric": {"service_name": name}, "values": [[stamp, str(count)] for stamp, count in points]}
+                for name, points in series.items()
+            ],
+        },
+    }
+
+
+def _ceil_hour(seconds: float) -> float:
+    return math.ceil(seconds / 3600) * 3600
+
+
+class TestCollectLokiTimelines:
+    """W7: one hourly range query for the top services gives each its timeline."""
+
+    @staticmethod
+    def _loki(
+        current: dict[str, float],
+        previous: dict[str, float],
+        timeline: Any,
+        seen: list[httpx.Request],
+    ) -> None:
+        respx.get("http://loki.test:3100/loki/api/v1/query").mock(
+            side_effect=[
+                httpx.Response(200, json=_loki_vector(current)),
+                httpx.Response(200, json=_loki_vector(previous)),
+            ]
+        )
+
+        def range_query(request: httpx.Request) -> httpx.Response:
+            if "count_over_time" in request.url.params["query"]:
+                seen.append(request)
+                return timeline(request) if callable(timeline) else timeline
+            return httpx.Response(200, json=_loki_stream("x", ["boom"]))
+
+        respx.get("http://loki.test:3100/loki/api/v1/query_range").mock(side_effect=range_query)
+
+    @respx.mock
+    async def test_query_and_hourly_series(self, mock_settings: Any) -> None:
+        """Loki stamps each point at the end of its hour, on the clock hour, so the last one lies after the end."""
+        seen: list[httpx.Request] = []
+
+        def timeline(request: httpx.Request) -> httpx.Response:
+            end = int(request.url.params["end"]) / 1e9
+            last = _ceil_hour(end)
+            return httpx.Response(
+                200,
+                json=_loki_matrix(
+                    {
+                        "mikrotik_exporter": [
+                            (last - 169 * 3600, 99),  # the hour before the window: dropped
+                            (last - 167 * 3600, 1),  # the first hour of the window
+                            (last - 24 * 3600, 3),
+                            (last, 7),  # the hour the report runs in
+                        ],
+                        "a.b": [(last - 3600, 2)],
+                    }
+                ),
+            )
+
+        self._loki({"mikrotik_exporter": 11, "a.b": 2}, {"mikrotik_exporter": 11, "a.b": 2}, timeline, seen)
+        result = await _collect_loki_errors(7)
+
+        assert result is not None
+        assert len(seen) == 1
+        params = seen[0].url.params
+        assert params["query"] == (
+            'sum by (service_name) (count_over_time({detected_level=~"error|critical", '
+            'service_name=~"mikrotik[-_]exporter|a\\\\.b"}[1h]))'
+        )
+        assert params["step"] == "1h"
+        assert int(params["end"]) - int(params["start"]) == 7 * 86400 * 10**9
+        timelines = result.get("timelines")
+        assert timelines is not None
+        series = timelines["mikrotik_exporter"]
+        assert len(series) == 168
+        assert (series[0], series[-25], series[-1], sum(series)) == (1, 3, 7, 11)
+        assert timelines["a.b"][-2] == 2
+        # The query is asked on whole hours, ending at the report's end rounded up, so every point Loki returns sits
+        # on a clock hour and covers exactly one hour of the timeline, whether or not Loki aligns its steps.
+        end = datetime.fromisoformat(result.get("timeline_end", ""))
+        assert int(params["end"]) % (3600 * 10**9) == 0
+        assert int(params["end"]) // 10**9 == int(_ceil_hour(end.timestamp()))
+
+    @respx.mock
+    async def test_unaligned_stamps_map_to_the_same_hours(self, mock_settings: Any) -> None:
+        """A Loki that does not align steps stamps points at the query's end, end - 1h, ...: the query's end is on the
+        hour, so those are the same hours as an aligning Loki's."""
+        seen: list[httpx.Request] = []
+
+        def timeline(request: httpx.Request) -> httpx.Response:
+            end = int(request.url.params["end"]) / 1e9
+            points = [(end - 168 * 3600, 99), (end - 167 * 3600, 1), (end - 3600, 2), (end, 7)]
+            return httpx.Response(200, json=_loki_matrix({"onecli": points}))
+
+        self._loki({"onecli": 10}, {"onecli": 10}, timeline, seen)
+        result = await _collect_loki_errors(7)
+
+        assert result is not None
+        series = result.get("timelines", {})["onecli"]
+        assert (series[0], series[-2], series[-1], sum(series)) == (1, 2, 7, 10)
+
+    @respx.mock
+    async def test_hyphen_and_underscore_series_merge(self, mock_settings: Any) -> None:
+        seen: list[httpx.Request] = []
+
+        def timeline(request: httpx.Request) -> httpx.Response:
+            last = _ceil_hour(int(request.url.params["end"]) / 1e9)
+            return httpx.Response(200, json=_loki_matrix({"node_exporter": [(last, 5)], "node-exporter": [(last, 2)]}))
+
+        self._loki({"node_exporter": 500, "node-exporter": 14}, {}, timeline, seen)
+        result = await _collect_loki_errors(7)
+
+        assert result is not None
+        assert "node[-_]exporter" in seen[0].url.params["query"]
+        assert result.get("timelines", {})["node_exporter"][-1] == 7
+
+    @respx.mock
+    async def test_top_five_plus_new_sources(self, mock_settings: Any) -> None:
+        seen: list[httpx.Request] = []
+        current = {"s1": 900, "s2": 800, "s3": 700, "s4": 600, "s5": 500, "old": 400, "fresh": 50, "tiny": 9}
+        previous = {"s1": 900, "s2": 800, "s3": 700, "s4": 600, "s5": 500, "old": 400}
+        self._loki(current, previous, httpx.Response(200, json=_loki_matrix({})), seen)
+        result = await _collect_loki_errors(7)
+
+        assert result is not None
+        regex = seen[0].url.params["query"].split('service_name=~"')[1].split('"')[0]
+        assert regex.split("|") == ["s1", "s2", "s3", "s4", "s5", "fresh"]
+        # A service Loki returned nothing for gets an empty timeline.
+        assert result.get("timelines", {})["fresh"] == [0] * 168
+
+    @respx.mock
+    async def test_range_query_failure_keeps_the_counts(self, mock_settings: Any) -> None:
+        seen: list[httpx.Request] = []
+        self._loki({"traefik": 85}, {"traefik": 60}, httpx.Response(503), seen)
+        result = await _collect_loki_errors(7)
+
+        assert result is not None
+        assert result["errors_by_service"] == {"traefik": 85}
+        assert result.get("previous_total_errors") == 60
+        assert result.get("error_samples") == {"traefik": "boom"}
+        assert "timelines" not in result
+        assert "timeline_end" not in result
+
+    def test_service_regex_escapes_for_regex_and_the_logql_string(self) -> None:
+        assert _service_regex(["node-exporter", "a.b", 'we"ird', "x+y"]) == (
+            'node[-_]exporter|a\\\\.b|we\\"ird|x\\\\+y'
+        )
 
 
 class TestCollectBackupHealth:

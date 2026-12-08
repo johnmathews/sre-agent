@@ -1,6 +1,6 @@
 # Weekly SRE email: layout
 
-- **Status:** decided — option A, status board then detail (John, 2026-12-08)
+- **Status:** question 1 decided (layout A); question 2 decided (log errors: C, top 5 with a week strip and a status column; rules as proposed)
 - **Link:** https://claude.ai/artifact/BMgQoeViRawgmpFJ24Ae5P
 - **Question:** how should the weekly report email be laid out so John reads it?
 
@@ -23,8 +23,11 @@ site-traffic section (JOH-28).
 1. Layout: A (John: "A. Status board").
 2. Claude cost covers every app through the LLM gateway plus the SRE agent's own, per app (John: "All apps").
 3. Red = act on it, green = normal; traffic changes stay grey; bars grey.
+5. Log errors (round 2): top 5 by count, each with a 7-day strip and a status column (still happening red or grey, stopped green); stopped = no error in the last 24 h; red = still happening and new, up more than 50% or constant; only red can become a needs-you item (John: "C. Top 5 + status", rules "As proposed").
 4. Send time stays Tuesday 20:00 CET; image updates are one line in the footer.
 
 ## Rounds
+
+- 2026-12-08 round 2: John: "the most important thing for me to know is if an issue is ongoing or if its resolved". Three options for the log-errors section from real Loki counts (6-hour blocks): A grouped by status with a week strip (recommended), B grouped, words only, C top 5 with a status column. John chose C and the proposed rules.
 
 - 2026-12-08: two options published; A chosen.

@@ -11,10 +11,12 @@ import asyncio
 import dataclasses
 import json
 import logging
+import math
+import re
 import ssl
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, NamedTuple, NotRequired, TypedDict, cast
 
@@ -30,15 +32,20 @@ from src.report.render import (
     MIN_APP_COST_USD,
     NEEDS_YOU_AVAILABILITY,
     REPORT_SENT_BY,
+    TOP_ERROR_SERVICES,
+    LogStatus,
     NeedsYouItem,
     NeedsYouSource,
     TrafficData,
     build_view,
     finite,
+    has_timelines,
+    log_statuses,
     new_error_sources,
     render_html,
     render_text,
     split_alerts,
+    timeline_index,
 )
 from src.report.traffic import collect_traffic
 
@@ -70,6 +77,10 @@ _TITLE_CHARS = 160
 _ACTION_CHARS = 240
 # Longest log line quoted in a rule-based item.
 _SAMPLE_CHARS = 120
+# The timeline query (W7): hourly error counts for the table's services plus at most this many new sources outside it,
+# so a new source that has stopped is not raised. A slower answer than this leaves the table without statuses.
+_TIMELINE_MAX_NEW_SOURCES = 5
+_TIMELINE_TIMEOUT_SECONDS = 30
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +117,11 @@ class LokiErrorSummary(TypedDict):
     previous_total_errors: NotRequired[int | None]
     previous_errors_by_service: NotRequired[dict[str, int]]
     error_samples: NotRequired[dict[str, str]]
+    # Hourly error counts, oldest first (lookback_days * 24 hours), for the top services and new sources; both keys
+    # are missing when the range query failed. ``timeline_end`` is the period's end (ISO), the hours are clock hours
+    # ending at it rounded up (``render.timeline_hour_end``).
+    timelines: NotRequired[dict[str, list[int]]]
+    timeline_end: NotRequired[str]
 
 
 class BackupGroupHealth(TypedDict):
@@ -461,19 +477,93 @@ async def _collect_loki_errors(lookback_days: int) -> LokiErrorSummary | None:
     errors_by_service = _parse_loki_service_counts(current_body)
     total = sum(errors_by_service.values())
 
-    # Fetch one representative error line per top-5 service
-    error_samples = await _collect_loki_error_samples(settings.loki_url, errors_by_service, lookback_days)
-
-    result = LokiErrorSummary(
-        errors_by_service=errors_by_service,
-        total_errors=total,
-        error_samples=error_samples,
-    )
+    result = LokiErrorSummary(errors_by_service=errors_by_service, total_errors=total)
     if previous_total is not None:
         result["previous_total_errors"] = previous_total
     if previous_by_service is not None:
         result["previous_errors_by_service"] = previous_by_service
+
+    # One representative error line per top-5 service, and the hourly timeline of the services the email rates.
+    error_samples, timelines = await asyncio.gather(
+        _collect_loki_error_samples(settings.loki_url, errors_by_service, lookback_days),
+        _collect_loki_timelines(settings.loki_url, _timeline_services(result), lookback_days, end),
+    )
+    result["error_samples"] = error_samples
+    if timelines is not None:
+        result["timelines"] = timelines
+        result["timeline_end"] = end.isoformat()
     return result
+
+
+def _timeline_services(loki: LokiErrorSummary) -> list[str]:
+    """The services whose timeline the email needs: the table's top five, then new sources outside it."""
+    ranked = sorted(loki["errors_by_service"], key=lambda s: loki["errors_by_service"][s], reverse=True)
+    top = ranked[:TOP_ERROR_SERVICES]
+    new = [service for service, _ in new_error_sources(loki) if service not in top]
+    return top + new[:_TIMELINE_MAX_NEW_SOURCES]
+
+
+def _service_regex(services: Sequence[str]) -> str:
+    """A LogQL regex matching *services*, escaped for a double-quoted LogQL string.
+
+    ``-`` and ``_`` match either, as the counts merge names that differ only in them
+    (``_aggregate_by_normalized_name``); everything else is matched literally.
+    """
+    alternatives = ["[-_]".join(re.escape(piece) for piece in re.split(r"[-_]", service)) for service in services]
+    return "|".join(alternatives).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _timeline_logql(services: Sequence[str]) -> str:
+    selector = f'{{detected_level=~"error|critical", service_name=~"{_service_regex(services)}"}}'
+    return f"sum by (service_name) (count_over_time({selector}[1h]))"
+
+
+def _parse_loki_timelines(
+    body: Mapping[str, Any], services: Sequence[str], end: datetime, hours: int
+) -> dict[str, list[int]]:
+    """Hourly counts per service from a Loki matrix response, ``hours`` long, oldest first.
+
+    Each point counts in the hour that ends at its stamp (``render.timeline_index``); points outside the period are
+    dropped. Series whose names differ only in ``-``/``_`` add up under the counts' name; a service Loki returned
+    nothing for gets an all-zero timeline.
+    """
+    canonical = {_normalize_service_name(service): service for service in services}
+    timelines = {service: [0] * hours for service in services}
+    for series in body["data"]["result"]:
+        name = canonical.get(_normalize_service_name(str(series["metric"].get("service_name", ""))))
+        if name is None:
+            continue
+        for stamp, value in series["values"]:
+            index = timeline_index(float(stamp), end, hours)
+            if index is not None:
+                timelines[name][index] += int(float(value))
+    return timelines
+
+
+async def _collect_loki_timelines(
+    loki_url: str, services: Sequence[str], lookback_days: int, end: datetime
+) -> dict[str, list[int]] | None:
+    """One hourly range query over the period for *services* only. None when there are none or the query fails:
+    the table then shows counts without status (logged, never raised)."""
+    if not services:
+        return None
+    # Ask on whole hours, ending at *end* rounded up: every point then sits on a clock hour and covers exactly one hour
+    # of the timeline (the running hour included), whether or not this Loki aligns its steps.
+    end_s = math.ceil(end.timestamp() / 3600) * 3600
+    end_ns = end_s * 10**9
+    start_ns = end_ns - lookback_days * 86400 * 10**9
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                f"{loki_url}/loki/api/v1/query_range",
+                params={"query": _timeline_logql(services), "start": str(start_ns), "end": str(end_ns), "step": "1h"},
+                timeout=_TIMELINE_TIMEOUT_SECONDS,
+            )
+            _ = resp.raise_for_status()
+            return _parse_loki_timelines(resp.json(), services, end, lookback_days * 24)
+    except Exception as exc:
+        logger.warning("Loki timeline query failed (%s); the log-errors table shows no status", exc)
+        return None
 
 
 async def _collect_loki_error_samples(
@@ -669,6 +759,7 @@ def _needs_you_input(data: Mapping[str, Any]) -> dict[str, object]:
     if loki is not None:
         previous = loki.get("previous_errors_by_service")
         samples = loki.get("error_samples", {})
+        statuses = log_statuses(loki)
         top: list[dict[str, object]] = []
         for service, count in sorted(loki["errors_by_service"].items(), key=lambda i: i[1], reverse=True)[
             :_LLM_TOP_SERVICES
@@ -678,13 +769,20 @@ def _needs_you_input(data: Mapping[str, Any]) -> dict[str, object]:
                 "errors": count,
                 "last_week": previous.get(service, 0) if previous is not None else None,
             }
+            if service in statuses:
+                entry["status"] = _llm_status(statuses[service])
             if service in samples:
                 entry["latest_error"] = samples[service]
             top.append(entry)
         log_errors = {
             "total": loki["total_errors"],
             "last_week_total": loki.get("previous_total_errors"),
-            "new_sources": [service for service, _ in new_error_sources(loki)],
+            # A new source that has stopped is not offered; one without a timeline is (no status to say otherwise).
+            "new_sources": [
+                service
+                for service, _ in new_error_sources(loki)
+                if service not in statuses or statuses[service].state == "red"
+            ],
             "top_services": top,
         }
 
@@ -710,11 +808,20 @@ def _needs_you_input(data: Mapping[str, Any]) -> dict[str, object]:
     }
 
 
+def _llm_status(status: LogStatus) -> str:
+    """A service's status for the LLM: ``red: still happening (new)``, ``grey: ...``, ``green: stopped``."""
+    if status.state == "stopped":
+        return "green: stopped"
+    reason = f" ({status.reason})" if status.reason else ""
+    return f"{status.state}: still happening{reason}"
+
+
 _NEEDS_YOU_PROMPT = """\
 You write the "Needs you" list at the top of John's weekly homelab report. From the data below, pick at most \
 3 things John must act on, most important first. Leave out container image updates (another email covers them) \
-and anything normal or improving. A service that logged errors for the first time this week, a failing login or \
-token, a stale backup and a firing alert are typical items.
+and anything normal or improving. A log-error service with a status counts only when its status starts with "red" \
+(still happening: new, rising or constant); never raise one that has stopped or is at its usual level. A failing \
+login or token, a stale backup, a firing alert and a red log-error service are typical items.
 
 Reply with only a JSON array, no other text:
 [{"title": "<what is wrong, one short sentence naming the service>", \
@@ -836,8 +943,8 @@ def parse_needs_you(text: str) -> list[NeedsYouItem] | None:
 
 def rule_based_needs_you(data: Mapping[str, Any]) -> list[NeedsYouItem]:
     """The "Needs you" list from fixed rules, for when the LLM fails: at most ``MAX_NEEDS_YOU`` items, in order of
-    stale backups, a full datastore, firing alerts other than image updates, new error sources and components below
-    the 99.5% availability SLO."""
+    stale backups, a full datastore, firing alerts other than image updates, log-error services still happening and
+    red (without timelines: new error sources) and components below the 99.5% availability SLO."""
     items: list[NeedsYouItem] = []
 
     backup = cast("BackupHealthData | None", data.get("backup_health"))
@@ -870,12 +977,12 @@ def rule_based_needs_you(data: Mapping[str, Any]) -> list[NeedsYouItem]:
 
     loki = cast("LokiErrorSummary | None", data.get("loki_errors"))
     samples = loki.get("error_samples", {}) if loki is not None else {}
-    for service, count in new_error_sources(loki):
+    for service, title in _log_error_candidates(loki):
         sample = samples.get(service)
         action = "Check its logs in Loki."
         if sample:
             action = f"Latest: {_clip(sample, _SAMPLE_CHARS)} {action}"
-        items.append(NeedsYouItem(title=f"{service}: {count:,} errors, new this week.", action=action))
+        items.append(NeedsYouItem(title=title, action=action))
 
     slo = cast("SLOStatusData | None", data.get("slo_status"))
     if slo is not None:
@@ -897,6 +1004,22 @@ def rule_based_needs_you(data: Mapping[str, Any]) -> list[NeedsYouItem]:
         ]
 
     return items[:MAX_NEEDS_YOU]
+
+
+def _log_error_candidates(loki: LokiErrorSummary | None) -> list[tuple[str, str]]:
+    """(service, item title) for the log-error services that may need John, largest first: those still happening and
+    red; without timelines (the range query failed), W2's new error sources."""
+    if loki is None:
+        return []
+    if not has_timelines(loki):
+        return [(service, f"{service}: {count:,} errors, new this week.") for service, count in new_error_sources(loki)]
+    counts = loki["errors_by_service"]
+    red = [(service, status) for service, status in log_statuses(loki).items() if status.state == "red"]
+    red.sort(key=lambda item: counts.get(item[0], 0), reverse=True)
+    return [
+        (service, f"{service}: {counts.get(service, 0):,} errors, still happening ({status.reason}).")
+        for service, status in red
+    ]
 
 
 async def _generate_needs_you(

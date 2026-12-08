@@ -491,7 +491,8 @@ POST /report {lookback_days: 7}
                  _collect_alert_summary(),   # Grafana API
                  _collect_slo_status(),      # Prometheus (per-component availability; NaN read as None)
                  _collect_claude_cost(),     # Prometheus: gateway cost by app + the agent's own
-                 _collect_loki_errors(),     # Loki (current + previous period + samples)
+                 _collect_loki_errors(),     # Loki: current + previous period, then samples and one hourly
+                                             #   range query (timelines of the top 5 + new sources; render rates them)
                  _collect_backup_health(),   # PBS API (if configured)
                  traffic.collect_traffic(),  # Loki: six instant queries in turn (this week, last week, referrers)
                )                             #   → TrafficData, or None on Loki failure

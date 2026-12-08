@@ -6,7 +6,7 @@ Pure functions, no I/O, except the respx-mocked SLI query test and the scheduler
 import html
 import json
 import re
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -35,16 +35,21 @@ from src.report.generator import (
 )
 from src.report.render import (
     IMAGE_UPDATE_RULES,
+    STRIP_KEY,
     NeedsYouItem,
+    Part,
     Referrer,
     ReportView,
     TrafficData,
     TrafficSite,
     build_view,
     finite,
+    log_status,
+    log_statuses,
     render_html,
     render_text,
     split_alerts,
+    strip_levels,
 )
 
 TZ = "Europe/Amsterdam"
@@ -298,14 +303,9 @@ class TestViewFromFixture:
         ]
         assert [r.count for r in errors.rows] == ["1,115", "814", "761", "384", "182"]
         assert [r.bar for r in errors.rows] == [100, 73, 68, 34, 16]
-        changes = [(r.change.text, r.change.tone, r.change.bold) for r in errors.rows if r.change]
-        assert changes == [
-            ("+266", "bad", False),
-            ("−49", "good", False),
-            ("new", "bad", True),
-            ("−1,143", "good", False),
-            ("new", "bad", True),
-        ]
+        # This fixture has no timelines (as when the range query fails): no strip, status "—", no strip key.
+        assert all(r.strip is None and r.status is None and r.status_text is None for r in errors.rows)
+        assert errors.key is None
         assert errors.footnote == "+ 25 more services, 743 errors. Biggest drop: immich-server, 3,440 → 98."
 
     def test_backups(self) -> None:
@@ -995,3 +995,408 @@ class TestNeedsYouTitleEndsItsSentence:
     def test_existing_punctuation_is_kept(self) -> None:
         item = {"title": "Is the proxy down?", "action": "Look."}
         assert "1. **Is the proxy down?** Look." in render_text(view_of(empty_data(needs_you=[item])))
+
+
+# ---------------------------------------------------------------------------
+# W7: is each log-error source still happening? Statuses, strips, board row, needs you
+# ---------------------------------------------------------------------------
+
+END = datetime.fromisoformat(GENERATED_AT)  # Tue 8 Dec 19:00 UTC, on the hour
+HOURS = 168
+
+
+def _hour_index(start: datetime) -> int:
+    """Index, in a 7-day hourly timeline ending at END, of the hour that starts at *start*."""
+    return HOURS - int((END - start).total_seconds() // 3600)
+
+
+def _hours(blocks: dict[str, int], *, one_hour: bool = False) -> list[int]:
+    """An hourly timeline from 6-hour counts keyed by the block's UTC start ("MM-DD HH"), spread evenly over its six
+    hours or, with *one_hour*, all in its first hour. Hours outside the window are dropped."""
+    out = [0] * HOURS
+    for label, count in blocks.items():
+        month_day, hour = label.split()
+        month, day = month_day.split("-")
+        start = datetime(2026, int(month), int(day), int(hour), tzinfo=UTC)
+        shares = [count] if one_hour else [count // 6 + (1 if i < count % 6 else 0) for i in range(6)]
+        for offset, share in enumerate(shares):
+            index = _hour_index(start + timedelta(hours=offset))
+            if 0 <= index < HOURS:
+                out[index] += share
+    return out
+
+
+def _at(*hours_before_end: int, count: int = 1) -> list[int]:
+    """A timeline with *count* errors in each hour that ends the given number of hours before END (0 = last hour)."""
+    out = [0] * HOURS
+    for before in hours_before_end:
+        out[HOURS - 1 - before] = count
+    return out
+
+
+# Real 6-hour counts from Loki, 1-8 Dec 2026 (the mockup's generator), keyed by UTC block start.
+MIKROTIK = {
+    "12-03 12": 158, "12-05 00": 672, "12-05 06": 720, "12-05 12": 720, "12-05 18": 237, "12-06 18": 256,
+    "12-07 00": 720, "12-07 06": 720, "12-07 12": 720, "12-07 18": 720, "12-08 00": 720, "12-08 06": 720,
+    "12-08 12": 427,
+}  # fmt: skip
+SRE_DEMO_LOKI = {
+    "12-04 00": 1, "12-05 00": 44, "12-05 06": 444, "12-05 12": 1429, "12-05 18": 545, "12-07 00": 489,
+    "12-08 00": 487,
+}  # fmt: skip
+ONECLI = {
+    "12-01 18": 18, "12-02 00": 166, "12-02 06": 6, "12-02 12": 80, "12-02 18": 218, "12-03 00": 84, "12-03 06": 10,
+    "12-03 12": 675, "12-03 18": 22, "12-04 00": 39, "12-04 06": 12, "12-04 12": 433, "12-04 18": 24, "12-05 00": 18,
+    "12-05 06": 10, "12-05 12": 212, "12-05 18": 56, "12-06 00": 4, "12-06 12": 18, "12-06 18": 12, "12-07 00": 43,
+    "12-07 06": 6, "12-07 12": 270, "12-07 18": 26, "12-08 00": 24, "12-08 12": 12,
+}  # fmt: skip
+ALLOY = {
+    "12-01 18": 4, "12-02 00": 180, "12-02 06": 43, "12-02 12": 74, "12-02 18": 77, "12-03 00": 111, "12-03 06": 29,
+    "12-03 12": 42, "12-03 18": 201, "12-04 00": 191, "12-04 06": 45, "12-04 12": 212, "12-04 18": 30, "12-05 00": 80,
+    "12-05 06": 33, "12-05 12": 160, "12-05 18": 70, "12-06 00": 38, "12-06 12": 54, "12-06 18": 124, "12-07 00": 205,
+    "12-07 06": 69, "12-07 12": 177, "12-07 18": 24, "12-08 00": 70, "12-08 06": 6, "12-08 12": 82,
+}  # fmt: skip
+# Last seen Thu 3 Dec 06:00 UTC = 07:00 CET.
+JOURNAL_SERVER = {"12-02 00": 44, "12-02 12": 68, "12-02 18": 2, "12-03 06": 16}
+
+
+def _slskd() -> list[int]:
+    """382 errors in 21 hours, one hour in eight, the last 4 hours before the end: its usual week."""
+    out = [0] * HOURS
+    for n, index in enumerate(range(3, HOURS, 8)):
+        out[index] = 19 if n < 4 else 18
+    return out
+
+
+def fixture_20261208_logs() -> LokiErrorSummary:
+    """The log errors of 1-8 Dec 2026: four red sources, slskd at its usual level, journal-server new but stopped."""
+    timelines = {
+        "mikrotik_exporter": _hours(MIKROTIK),
+        "sre-demo-loki": _hours(SRE_DEMO_LOKI, one_hour=True),
+        "onecli": _hours(ONECLI),
+        "alloy": _hours(ALLOY),
+        "slskd": _slskd(),
+        "journal-server": _hours(JOURNAL_SERVER, one_hour=True),
+    }
+    counts = {service: sum(hourly) for service, hourly in timelines.items()}
+    current = {**counts, "library-worker": 72, "immich-server": 16, **_rest(current=True)}
+    previous = {
+        "onecli": round(counts["onecli"] / 2.31),
+        "alloy": round(counts["alloy"] / 3.34),
+        "slskd": 371,
+        "library-worker": 80,
+        "immich-server": 16,
+        **_rest(current=False),
+    }
+    return LokiErrorSummary(
+        errors_by_service=current,
+        total_errors=sum(current.values()),
+        previous_total_errors=sum(previous.values()),
+        previous_errors_by_service=previous,
+        error_samples={"mikrotik_exporter": "failed to query wifi: interface 3"},
+        timelines=timelines,
+        timeline_end=GENERATED_AT,
+    )
+
+
+def _statuses() -> dict[str, tuple[str, str | None]]:
+    return {s: (st.state, st.reason) for s, st in log_statuses(fixture_20261208_logs()).items()}
+
+
+class TestLogStatusRules:
+    def test_the_1_to_8_december_data(self) -> None:
+        """Acceptance (W7): four red, slskd grey, journal-server stopped."""
+        statuses = _statuses()
+        assert statuses["mikrotik_exporter"] == ("red", "new")
+        assert statuses["sre-demo-loki"] == ("red", "new")
+        assert statuses["onecli"] == ("red", "up 131%")
+        assert statuses["alloy"] == ("red", "up 234%")
+        assert statuses["slskd"] == ("grey", "usual level")
+        assert statuses["journal-server"] == ("stopped", None)
+
+    def test_stopped_service_last_seen(self) -> None:
+        status = log_statuses(fixture_20261208_logs())["journal-server"]
+        assert status.last_seen == datetime(2026, 12, 3, 6, tzinfo=UTC)
+        assert status.first_seen == datetime(2026, 12, 2, 0, tzinfo=UTC)
+
+    def test_an_error_exactly_24_hours_ago_is_stopped(self) -> None:
+        """The hour that ended exactly 24 h before the end is outside the last 24 h."""
+        status = log_status(10, 10, _at(24), END)
+        assert status is not None
+        assert status.state == "stopped"
+        assert status.last_seen == END - timedelta(hours=25)
+
+    def test_an_error_in_the_last_24_hours_is_still_happening(self) -> None:
+        status = log_status(10, 10, _at(23), END)
+        assert status is not None
+        assert status.state != "stopped"
+
+    def test_end_between_hours_counts_the_hour_that_overlaps_the_last_24(self) -> None:
+        """Loki stamps each hour at its end, on the clock hour: with the end at 19:20, the hour 19:00-20:00 is the last
+        one, and the hour ending at 20:00 the day before still overlaps the last 24 h."""
+        end = END + timedelta(minutes=20)
+        hourly = [0] * HOURS
+        hourly[HOURS - 25] = 5  # ends at 20:00 the day before: 23 h 20 min before the end
+        status = log_status(5, 5, hourly, end)
+        assert status is not None
+        assert status.state == "grey"
+        assert status.last_seen == datetime(2026, 12, 7, 19, tzinfo=UTC)
+        hourly = [0] * HOURS
+        hourly[HOURS - 26] = 5  # ends at 19:00 the day before: 24 h 20 min before the end
+        stopped = log_status(5, 5, hourly, end)
+        assert stopped is not None
+        assert stopped.state == "stopped"
+
+    def test_new_is_red(self) -> None:
+        status = log_status(10, 0, _at(1, 2, count=5), END)
+        assert status is not None
+        assert (status.state, status.reason) == ("red", "new")
+
+    def test_new_below_ten_errors_is_not_new(self) -> None:
+        status = log_status(9, 0, _at(1, 2, 3), END)
+        assert status is not None
+        assert (status.state, status.reason) == ("grey", None)
+
+    def test_up_more_than_half_is_red(self) -> None:
+        status = log_status(151, 100, _at(1, count=151), END)
+        assert status is not None
+        assert (status.state, status.reason) == ("red", "up 51%")
+
+    def test_up_exactly_half_is_the_usual_level(self) -> None:
+        status = log_status(150, 100, _at(1, count=150), END)
+        assert status is not None
+        assert (status.state, status.reason) == ("grey", "usual level")
+
+    def test_constant_is_red(self) -> None:
+        """Errors in 75% of the hours since first seen: 3 hours in 4, from 40 hours before the end."""
+        hourly = [0] * HOURS
+        for index in range(HOURS - 40, HOURS):
+            hourly[index] = 0 if index % 4 == 0 else 2
+        status = log_status(sum(hourly), sum(hourly), hourly, END)
+        assert status is not None
+        assert (status.state, status.reason) == ("red", "constant")
+
+    def test_just_under_constant_is_the_usual_level(self) -> None:
+        hourly = [0] * HOURS
+        for index in range(HOURS - 40, HOURS):
+            hourly[index] = 0 if index % 4 == 0 or index == HOURS - 2 else 2
+        status = log_status(sum(hourly), sum(hourly), hourly, END)
+        assert status is not None
+        assert (status.state, status.reason) == ("grey", "usual level")
+
+    def test_constant_needs_six_hours(self) -> None:
+        """Every hour for the last 5 hours is too short to call constant."""
+        status = log_status(5, 5, _at(0, 1, 2, 3, 4), END)
+        assert status is not None
+        assert status.state == "grey"
+        six = log_status(6, 6, _at(0, 1, 2, 3, 4, 5), END)
+        assert six is not None
+        assert (six.state, six.reason) == ("red", "constant")
+
+    def test_last_week_unknown_leaves_only_constant(self) -> None:
+        status = log_status(500, None, _at(1, count=500), END)
+        assert status is not None
+        assert (status.state, status.reason) == ("grey", None)
+
+    def test_an_empty_timeline_has_no_status(self) -> None:
+        assert log_status(10, 0, [0] * HOURS, END) is None
+
+    def test_no_timelines_means_no_statuses(self) -> None:
+        assert log_statuses(fixture_20261201()["loki_errors"]) == {}
+        assert log_statuses(None) == {}
+
+
+class TestStrip:
+    def test_a_week_is_28_blocks_of_6_hours(self) -> None:
+        hourly = [0] * HOURS
+        hourly[0] = 1  # first block, small
+        hourly[HOURS - 1] = 40  # last block, the peak
+        hourly[HOURS - 7] = 20  # second-to-last block, half the peak
+        levels = strip_levels(hourly)
+        assert len(levels) == 28
+        assert levels[0] == 1
+        assert levels[-1] == 5
+        assert levels[-2] == 3
+        assert levels[1:-2] == (0,) * 25
+
+    def test_scaled_to_the_services_own_peak(self) -> None:
+        assert strip_levels(_at(0, count=4)) == strip_levels(_at(0, count=4000))
+
+    def test_all_zero(self) -> None:
+        assert strip_levels([0] * HOURS) == (0,) * 28
+
+    def test_html_cells_ramp_and_divider(self) -> None:
+        view = view_of(empty_data(loki_errors=fixture_20261208_logs()))
+        page = render_html(view)
+        errors = section(page, "Log errors <span", "Backups</div>")
+        strip_table = '<table role="presentation" style="border-collapse:collapse;border:1px solid #d0d5dd;'
+        strips = re.findall(re.escape(strip_table) + r'[^"]*"><tr>(.*?)</tr></table>', errors)
+        assert len(strips) == 5
+        for strip in strips:
+            cells = re.findall(r"<td style=\"([^\"]*)\"></td>", strip)
+            assert len(cells) == 28
+            assert all("width:7px;height:14px;" in c for c in cells)
+            dividers = [i for i, c in enumerate(cells) if "border-left:1px solid #98a2b3;" in c]
+            assert dividers == [24]
+            colours = {re.search(r"background:(#[0-9a-f]{6})", c).group(1) for c in cells}  # type: ignore[union-attr]
+            assert colours <= {"#ffffff", "#e4e7ec", "#c0c5ce", "#8a93a3", "#475467", "#1d2939"}
+            assert "#1d2939" in colours  # every strip reaches its own peak
+        assert html.escape(STRIP_KEY) in errors
+
+    def test_all_zero_strip_is_white(self) -> None:
+        loki = _loki(5, 5, {"a": 5}, {"a": 5})
+        loki["timelines"] = {"a": [0] * HOURS}
+        loki["timeline_end"] = GENERATED_AT
+        page = render_html(view_of(empty_data(loki_errors=loki)))
+        cells = re.findall(r"<td style=\"width:7px;height:14px;padding:0;background:(#[0-9a-f]{6});", page)
+        assert cells == ["#ffffff"] * 28
+
+
+class TestLogErrorsWithStatus:
+    def test_rows_count_and_status(self) -> None:
+        errors = view_of(empty_data(loki_errors=fixture_20261208_logs())).errors
+        assert errors is not None
+        rows = [(r.service, r.count, r.status.text if r.status else None) for r in errors.rows]
+        assert rows == [
+            ("mikrotik_exporter", "7,510", "Still happening · new"),
+            ("sre-demo-loki", "3,439", "Still happening · new"),
+            ("onecli", "2,495", "Still happening · up 131%"),
+            ("alloy", "2,430", "Still happening · up 234%"),
+            ("slskd", "382", "Still happening · usual level"),
+        ]
+        tones = [(r.status.tone, r.status.bold) for r in errors.rows if r.status]
+        assert tones == [("bad", True)] * 4 + [("muted", False)]
+        assert all(r.strip is not None and len(r.strip) == 28 for r in errors.rows)
+        assert errors.key == STRIP_KEY
+        assert errors.footnote is not None
+        assert errors.footnote.startswith("+ 23 more services, 390 errors.")
+
+    def test_stopped_row_is_green(self) -> None:
+        loki = _loki(40, 20, {"journal-server": 30, "b": 10}, {"journal-server": 20, "b": 10})
+        loki["timelines"] = {"journal-server": _hours(JOURNAL_SERVER, one_hour=True), "b": _at(2, count=10)}
+        loki["timeline_end"] = GENERATED_AT
+        view = view_of(empty_data(loki_errors=loki))
+        assert view.errors is not None
+        status = view.errors.rows[0].status
+        assert status == Part("Stopped · last seen Thu 07:00", "good")
+        text = render_text(view)
+        assert "- journal-server: 30 · stopped, last seen Thu 07:00" in text
+        assert "- b: 10 · still happening (usual level)" in text
+        assert "Stopped · last seen Thu 07:00" in render_html(view)
+
+    def test_text_rows(self) -> None:
+        text = render_text(view_of(empty_data(loki_errors=fixture_20261208_logs())))
+        assert "- mikrotik_exporter: 7,510 · still happening (new)" in text
+        assert "- onecli: 2,495 · still happening (up 131%)" in text
+        assert "- slskd: 382 · still happening (usual level)" in text
+        assert "6-hour blocks" not in text  # no strip, so no key, in plain text
+
+    def test_fallback_without_timelines(self) -> None:
+        """Range query failed: counts and W2's bars, status "—", no strip, no key; the text has no status."""
+        view = view_of(fixture_20261201())
+        text, page = render_text(view), render_html(view)
+        assert "- onecli: 1,115\n" in text
+        errors = section(page, "Log errors <span", "Backups</div>")
+        assert errors.count(">—</td>") == 5
+        assert "#d0d5dd" not in errors
+        assert html.escape(STRIP_KEY) not in errors
+
+    def test_board_counts_red_services(self) -> None:
+        loki = fixture_20261208_logs()
+        total = f"{loki['total_errors']:,}"
+        assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == ("act", f"{total} · 4 still happening")
+        row = view_of(empty_data(loki_errors=loki)).board[1]
+        assert row.parts[1] == Part("4 still happening", "bad", bold=True)
+
+    def test_board_green_when_nothing_is_red(self) -> None:
+        loki = _loki(15, 30, {"a": 10, "b": 5}, {"a": 20, "b": 10})
+        loki["timelines"] = {"a": _at(1, count=10), "b": _at(100, count=5)}
+        loki["timeline_end"] = GENERATED_AT
+        assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == ("ok", "15 · none new or rising")
+
+    def test_board_counts_a_red_new_source_outside_the_top_five(self) -> None:
+        """The board and the needs-you list agree: a new source ranked 6th that is still happening turns the row red."""
+        current = {"a": 100, "b": 90, "c": 80, "d": 70, "e": 60, "f": 12}
+        previous = {"a": 100, "b": 90, "c": 80, "d": 70, "e": 60}
+        loki = _loki(sum(current.values()), sum(previous.values()), current, previous)
+        loki["timelines"] = {name: _at(1, count=count) for name, count in current.items()}
+        loki["timeline_end"] = GENERATED_AT
+        view = view_of(empty_data(loki_errors=loki))
+        assert board(view)["Log errors"] == ("act", "412 · 1 still happening")
+        assert [item.title for item in rule_based_needs_you(empty_data(loki_errors=loki))][:1] == [
+            "f: 12 errors, still happening (new)."
+        ]
+
+    def test_board_falls_back_to_w2_without_timelines(self) -> None:
+        assert board(view_of(fixture_20261201()))["Log errors"] == ("act", "3,999 · down 53% · 2 new sources")
+
+
+class TestNeedsYouOnlyRed:
+    def test_rules_take_red_services_only(self) -> None:
+        items = rule_based_needs_you(empty_data(loki_errors=fixture_20261208_logs()))
+        assert [i.title for i in items] == [
+            "mikrotik_exporter: 7,510 errors, still happening (new).",
+            "sre-demo-loki: 3,439 errors, still happening (new).",
+            "onecli: 2,495 errors, still happening (up 131%).",
+        ]
+        assert "failed to query wifi" in items[0].action
+
+    def test_a_new_source_that_stopped_is_not_an_item(self) -> None:
+        loki = _loki(130, 0, {"journal-server": 130}, {})
+        loki["timelines"] = {"journal-server": _hours(JOURNAL_SERVER, one_hour=True)}
+        loki["timeline_end"] = GENERATED_AT
+        assert rule_based_needs_you(empty_data(loki_errors=loki)) == []
+
+    def test_without_timelines_new_sources_stay_candidates(self) -> None:
+        loki = _loki(130, 0, {"journal-server": 130}, {})
+        items = rule_based_needs_you(empty_data(loki_errors=loki))
+        assert [i.title for i in items] == ["journal-server: 130 errors, new this week."]
+
+    def test_llm_input_marks_each_status(self) -> None:
+        log = _needs_you_input(empty_data(loki_errors=fixture_20261208_logs()))["log_errors"]
+        assert isinstance(log, dict)
+        top = {entry["service"]: entry.get("status") for entry in log["top_services"]}
+        assert top["mikrotik_exporter"] == "red: still happening (new)"
+        assert top["onecli"] == "red: still happening (up 131%)"
+        assert top["slskd"] == "grey: still happening (usual level)"
+        assert top["journal-server"] == "green: stopped"
+        assert "status" not in next(e for e in log["top_services"] if e["service"] == "library-worker")
+        # A new source that has stopped is not offered as new.
+        assert log["new_sources"] == ["mikrotik_exporter", "sre-demo-loki"]
+
+    def test_prompt_says_only_red_services(self) -> None:
+        from src.report.generator import _NEEDS_YOU_PROMPT
+
+        assert 'status starts with "red"' in _NEEDS_YOU_PROMPT
+        assert "stopped" in _NEEDS_YOU_PROMPT
+
+
+class TestEmailSize:
+    def test_full_report_with_five_strips_stays_far_below_gmails_clip(self) -> None:
+        """Gmail clips messages above 102 KB; the full report with five strips stays below 60 KB."""
+        data = fixture_20261201()
+        data["loki_errors"] = fixture_20261208_logs()
+        page = render_html(view_of(data, traffic=_traffic()))
+        assert page.count("border-left:1px solid #98a2b3;") == 5
+        assert len(page.encode()) < 60_000
+
+
+class TestErrorsFitAPhone:
+    """With strips, each service takes two lines (name and count; strip and status), so it fits a phone."""
+
+    def test_strip_rows_have_no_fixed_columns_wider_than_a_phone(self) -> None:
+        page = render_html(view_of(empty_data(loki_errors=fixture_20261208_logs())))
+        errors = section(page, "Log errors <span", "Backups</div>")
+        widths = [int(w) for w in re.findall(r"(?<![-\w])width:(\d+)px", errors)]
+        # 28 strip cells of 7 px plus the count column must fit in about 330 px of content.
+        assert max(w for w in widths if w != 7) <= 80
+        assert 28 * 7 + 80 <= 330
+        assert errors.count("display:inline-table") == 5
+
+    def test_status_sits_beside_the_strip(self) -> None:
+        page = render_html(view_of(empty_data(loki_errors=fixture_20261208_logs())))
+        errors = section(page, "Log errors <span", "Backups</div>")
+        # The status follows the strip in one unbreakable span, so on a phone it drops under the strip whole.
+        assert re.search(
+            r'</tr></table><span style="display:inline-block;white-space:nowrap;">(<span[^>]*>)?Still happening', errors
+        )

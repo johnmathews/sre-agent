@@ -643,8 +643,8 @@ for that section, which then reads "No data" — the report is always generated,
 
 ### Report Sections
 
-1. **Title and meta line** — `2 things need you` (or `1 thing needs you`, `Nothing needs you`); the report date and
-   the period it covers in `USER_TIMEZONE`, e.g. "Tue 8 Dec · covers Tue 1 – Tue 8 Dec".
+1. **Title and meta line** — `3 things` (or `1 thing`, `Nothing needs you`), also the subject
+   (`[SRE] Week 50: 3 things`; "need you" was cut on 2026-12-08); the report date and the period it covers in `USER_TIMEZONE`, e.g. "Tue 8 Dec · covers Tue 1 – Tue 8 Dec".
 2. **Status board** — one row per section with a coloured dot: red = act on it, green = normal, grey = neutral or
    no data. Ordered green first, grey next, red last (John, 2026-12-08); within a colour, in section order. There is
    no "Needs you" row: the title already counts those items.
@@ -679,19 +679,29 @@ for that section, which then reads "No data" — the report is always generated,
    is (a bar on a light track, the percent, used of total): the NAS pools (largest first), the Proxmox guest storage,
    the PBS datastores. Percentages are the ones each product's UI shows: TrueNAS's pool allocated over size, Proxmox's
    storage used over total. A source that did not answer is named in a muted line.
-7. **Claude cost** — per app, largest first, grey bars, the total in the heading. The LLM gateway's
+7. **Disk spindowns** — per NAS hard disk, spindowns a day on average over the period, in a cell coloured as
+   Grafana's Home Server "Total Spindowns" table colours them (continuous green-yellow-red, 0 to 20 a day:
+   `render.SPINDOWN_SCALE_PER_DAY`), and the total. The count is that panel's query (minutes in which
+   `disk_power_state{type="hdd"}` went from spinning to standby) over the period. The exporter labels every disk
+   `pool="none"`, so TrueNAS `disk.query` names it "pool · serial" by its WWN (`lunid`); without TrueNAS the row reads
+   the WWN. `src/report/hardware.py`.
+8. **Power** — the average of the Home Assistant power sensor `REPORT_POWER_ENTITY` (default
+   `sensor.tech_shelf_power`) over the period, and the energy that average means. The figure is coloured by the
+   "Tech Shelf Power" panel's thresholds (`render.POWER_STEPS`): dark green below 73 W, light green to 76 W, yellow to
+   80 W, and no colour from 80 W, as Grafana's "transparent". Empty `REPORT_POWER_ENTITY` leaves it "no data".
+9. **Claude cost** — per app, largest first, grey bars, the total in the heading. The LLM gateway's
    `sum by (app) (increase(llm_gateway_cost_usd_total[7d]))` plus the agent's own
    `sre_assistant_llm_estimated_cost_dollars_total` as `sre-agent` (the agent does not call through the gateway). Apps
    under half a cent are left out; token counts are not shown. If one of the two queries fails, the other is kept and
    the missing source is named.
-8. **Site traffic** — per site, most visitors first: grey bars, visitors and page loads; the heading has the total
+10. **Site traffic** — per site, most visitors first: grey bars, visitors and page loads; the heading has the total
    and last week's. Then the Cloudflare rows, marked `CF`, in `REPORT_CLOUDFLARE_HOSTS` order: visits instead of
    visitors. A grey note says where the counts come from; one muted line more when Cloudflare is not configured or
    could not be read. The change column, the home count, the outside visitors by country and "Came from" were cut on
    2026-12-08 (they did not lead to a decision); the collectors still read them and the archive keeps them.
    See "Site traffic" and "Cloudflare Web Analytics" below. `render.TrafficData` is the contract between the
    collectors and the renderer (module docstring of `src/report/render.py`).
-9. **Footer** — the sent-by line.
+11. **Footer** — the sent-by line.
 
 The SLO and tool-usage tables are no longer in the email: the agent's SLIs feed the "Needs you" input instead, where a
 component counts as degraded below 99.95% (`render.DEGRADED_AVAILABILITY`). NaN and infinite values from Prometheus

@@ -83,3 +83,24 @@ checked against Cloudflare.
 
 The preview was rendered from live data inside the running container with this branch's code in `/tmp/preview`,
 reusing tonight's needs-you items: nothing sent, archived or deployed, no Claude call.
+
+## Late evening: a shorter title, spindowns and power
+
+The second email went out at 22:10 CET with the six changes. John's next three:
+
+- The title and subject say just "3 things" (`[SRE] Week 50: 3 things`); "need you" was dropped. Zero still reads
+  "Nothing needs you", because "Nothing" alone does not say what is counted.
+- **Disk spindowns**, per NAS hard disk, a day on average, coloured like Grafana's "Total Spindowns" table. That table
+  colours its 1-day column on 0-20 and its 7-day column on 0-140, the same 20 a day, so the email uses one 0-20 scale
+  for the daily average. The exporter labels every disk `pool="none"`, so the names come from TrueNAS `disk.query`
+  (pool and serial, joined on the WWN). First week: backup 2.4 a day per disk, tank 4.3, all green.
+- **Power**, the tech shelf's average over the week, coloured by the "Tech Shelf Power" panel's thresholds. That panel
+  has no colour from 80 W ("transparent"), so neither does the email: a week above 80 W gets no warning colour. First
+  week: 77.4 W (yellow), 13.0 kWh.
+
+Neither has a board row: John asked for sections, and neither has an obvious "act on it" line.
+
+The push security review of the six changes found two real bugs, fixed in c841705: the report read only the advisor's
+first 50 verdicts (through the `upgrade_status` tool's helper), and read a Proxmox `active`/`shared` flag sent as a
+JSON boolean as 0. Its third finding, an unknown verdict shown as "held", cannot happen: `VerdictRecord.verdict` is a
+pydantic `Literal`.

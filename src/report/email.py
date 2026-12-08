@@ -3,7 +3,7 @@
 Uses stdlib smtplib with STARTTLS for Gmail SMTP.  Sends multipart/alternative
 emails with both plain-text and HTML bodies so email clients can pick their
 preferred rendering.  The caller passes the subject (the weekly report's is
-``Week <n>: N things need you``); ``[SRE]`` is added once, here.  All functions are designed to never raise —
+``Week <n>: N things``); ``[SRE]`` is added once, here.  All functions are designed to never raise —
 they return success/failure booleans and log errors.
 """
 

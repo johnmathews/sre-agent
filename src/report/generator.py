@@ -27,6 +27,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from src.agent.llm import _is_oauth_token, _is_retryable_llm_error, create_llm
 from src.config import get_settings
 from src.report.cloudflare import CloudflareTraffic, collect_cloudflare, merge_traffic
+from src.report.hardware import PowerData, SpindownData, collect_power, collect_spindowns
 from src.report.render import (
     DATASTORE_FULL_PERCENT,
     DEGRADED_AVAILABILITY,
@@ -169,6 +170,8 @@ class ReportData(TypedDict):
     backup_health: NotRequired[BackupHealthData | None]
     storage: NotRequired[StorageData | None]
     image_updates: NotRequired[ImageUpdatesData | None]
+    spindowns: NotRequired[SpindownData | None]
+    power: NotRequired[PowerData | None]
     traffic: NotRequired[TrafficData | None]
     needs_you: list[NeedsYouData]
     needs_you_source: NeedsYouSource
@@ -740,6 +743,8 @@ async def collect_report_data(lookback_days: int) -> dict[str, object]:
         "backup_health": _collect_backup_health(lookback_days),
         "storage": collect_storage(),
         "image_updates": collect_image_updates(),
+        "spindowns": collect_spindowns(lookback_days),
+        "power": collect_power(lookback_days),
         "traffic": _collect_site_traffic(lookback_days),
     }
 
@@ -1149,6 +1154,8 @@ async def generate_report(
         backup_health=cast("BackupHealthData | None", collected.get("backup_health")),
         storage=cast("StorageData | None", collected.get("storage")),
         image_updates=cast("ImageUpdatesData | None", collected.get("image_updates")),
+        spindowns=cast("SpindownData | None", collected.get("spindowns")),
+        power=cast("PowerData | None", collected.get("power")),
         traffic=cast("TrafficData | None", collected.get("traffic")),
         needs_you=[],
         needs_you_source="claude",

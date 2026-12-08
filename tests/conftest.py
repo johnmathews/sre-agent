@@ -157,6 +157,7 @@ def mock_settings() -> Generator[Any]:
             "cloudflare_analytics_token": "",
             "cloudflare_account_id": "",
             "report_cloudflare_hosts": "",
+            "report_power_entity": "sensor.tech_shelf_power",
             # Conversation history
             "conversation_history_dir": "",
             # Accounts and login (off: tests sign in through the signed_in fixture or the real_auth marker)
@@ -244,6 +245,7 @@ def mock_settings() -> Generator[Any]:
         "src.report.cloudflare.get_settings",
         "src.report.cloudflare_export.get_settings",
         "src.report.storage.get_settings",
+        "src.report.hardware.get_settings",
         "src.report.updates.get_settings",
         "src.report.email.get_settings",
         "src.report.scheduler.get_settings",

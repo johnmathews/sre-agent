@@ -50,6 +50,7 @@ from src.provenance import sent_by
 
 if TYPE_CHECKING:  # generator imports this module; its types are only needed for annotations
     from src.report.generator import AlertSummaryData, BackupHealthData, CostData, LokiErrorSummary, ReportData
+    from src.report.hardware import PowerData, SpindownData
     from src.report.storage import StorageData
     from src.report.updates import ImageUpdate, ImageUpdatesData
 
@@ -124,7 +125,22 @@ _NO_DATA = {
     "updates": "No data: Prometheus did not answer.",
     "cost": "No data: Prometheus did not answer.",
     "traffic": "No data: Loki did not answer or is not configured.",
+    "spindowns": "No data: Prometheus did not answer.",
+    "power": "No data: Prometheus has no reading for the power sensor.",
 }
+
+# Disk spindowns are coloured as Grafana's "Total Spindowns" table colours them: continuous green-yellow-red from 0
+# to 20 a day (its 1-day column runs 0-20, its 7-day column 0-140).
+SPINDOWN_SCALE_PER_DAY = 20.0
+_GR_YL_RD = ((0x73, 0xBF, 0x69), (0xFA, 0xDE, 0x2A), (0xF2, 0x49, 0x5C))  # Grafana green, yellow, red
+# Power is coloured as Grafana's "Tech Shelf Power" thresholds: dark green below 73 W, light green to 76 W, yellow to
+# 80 W, and no colour from 80 W (Grafana's "transparent"). (from watts, background, text colour)
+POWER_STEPS: tuple[tuple[float, str, str], ...] = (
+    (0.0, "#37872d", "#ffffff"),
+    (73.0, "#96d98d", "#101828"),
+    (76.0, "#fade2a", "#101828"),
+    (80.0, "", ""),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +265,29 @@ class UpdatesView:
 
 
 @dataclass(frozen=True)
+class SpindownRow:
+    name: str  # "tank · K3S04BKQ"
+    per_day: str  # "4.3"
+    week: int  # spindowns over the whole period
+    colour: str  # the cell's background, Grafana's green-yellow-red
+
+
+@dataclass(frozen=True)
+class SpindownView:
+    rows: tuple[SpindownRow, ...]
+    days: int
+
+
+@dataclass(frozen=True)
+class PowerView:
+    source: str  # "tech shelf", from the sensor's name
+    average: str  # "77.4 W"
+    energy: str  # "13.0 kWh over 7 days"
+    background: str  # Grafana's threshold colour; "" above the top step
+    ink: str
+
+
+@dataclass(frozen=True)
 class CostRow:
     app: str
     usd: str
@@ -290,6 +329,8 @@ class ReportView:
     updates: UpdatesView | None
     errors: ErrorsView | None
     storage: StorageView | None
+    spindowns: SpindownView | None
+    power: PowerView | None
     cost: CostView | None
     traffic: TrafficView | None
     footer: tuple[str, ...]
@@ -431,10 +472,10 @@ def strip_levels(hourly: Sequence[int], block_hours: int = STRIP_BLOCK_HOURS) ->
 
 
 def needs_you_count_text(count: int) -> str:
-    """``Nothing needs you``, ``1 thing needs you``, ``2 things need you``."""
+    """``Nothing needs you``, ``1 thing``, ``2 things``: the title and the subject (John, 2026-12-08)."""
     if count == 0:
         return "Nothing needs you"
-    return "1 thing needs you" if count == 1 else f"{count} things need you"
+    return "1 thing" if count == 1 else f"{count} things"
 
 
 def _plural(count: int, one: str, many: str) -> str:
@@ -533,6 +574,8 @@ def build_view(
         updates=_updates_view(updates),
         errors=_errors_view(loki, statuses, ZoneInfo(timezone)),
         storage=_storage_view(backup, storage, generated),
+        spindowns=_spindown_view(data.get("spindowns")),
+        power=_power_view(data.get("power")),
         cost=_cost_view(cost),
         traffic=_traffic_view(traffic),
         footer=(REPORT_SENT_BY,),
@@ -821,6 +864,50 @@ def _updates_view(updates: "ImageUpdatesData | None") -> UpdatesView | None:
     )
 
 
+def spindown_colour(per_day: float) -> str:
+    """Grafana's continuous-GrYlRd colour for spindowns a day, on 0-``SPINDOWN_SCALE_PER_DAY``."""
+    share = min(max(per_day / SPINDOWN_SCALE_PER_DAY, 0.0), 1.0) * 2
+    low, high = (_GR_YL_RD[0], _GR_YL_RD[1]) if share <= 1 else (_GR_YL_RD[1], _GR_YL_RD[2])
+    mix = share if share <= 1 else share - 1
+    return "#" + "".join(f"{round(a + (b - a) * mix):02x}" for a, b in zip(low, high, strict=True))
+
+
+def power_colours(watts: float) -> tuple[str, str]:
+    """(background, text colour) for an average power, by Grafana's thresholds; ("", "") from the top step."""
+    background, ink = POWER_STEPS[0][1], POWER_STEPS[0][2]
+    for floor, step_background, step_ink in POWER_STEPS:
+        if watts >= floor:
+            background, ink = step_background, step_ink
+    return background, ink
+
+
+def _spindown_view(spindowns: "SpindownData | None") -> SpindownView | None:
+    if spindowns is None:
+        return None
+    rows = tuple(
+        SpindownRow(
+            name=d["name"], per_day=f"{d['per_day']:.1f}", week=d["spindowns"], colour=spindown_colour(d["per_day"])
+        )
+        for d in spindowns["disks"]
+    )
+    return SpindownView(rows=rows, days=spindowns["days"])
+
+
+def _power_view(power: "PowerData | None") -> PowerView | None:
+    if power is None:
+        return None
+    background, ink = power_colours(power["average_w"])
+    days = _plural(power["days"], "day", "days")
+    source = power["entity"].removeprefix("sensor.").removesuffix("_power").replace("_", " ")
+    return PowerView(
+        source=source,
+        average=f"{power['average_w']:.1f} W",
+        energy=f"{power['kwh']:.1f} kWh over {days}",
+        background=background,
+        ink=ink,
+    )
+
+
 def _cost_view(cost: "CostData | None") -> CostView | None:
     if cost is None:
         return None
@@ -945,6 +1032,22 @@ def render_text(view: ReportView) -> str:
         out += [f"- {d.name} ({d.where}): {d.percent}% full, {d.size}" for d in view.storage.disks]
         if view.storage.note:
             out.append(view.storage.note)
+
+    spindowns = view.spindowns
+    if spindowns is None:
+        out += ["", "## Disk spindowns", "", _NO_DATA["spindowns"]]
+    else:
+        out += ["", "## Disk spindowns (a day, on average)", ""]
+        if not spindowns.rows:
+            out.append("No spinning disks reported.")
+        period = _plural(spindowns.days, "day", "days")
+        out += [f"- {r.name}: {r.per_day} a day ({r.week} in {period})" for r in spindowns.rows]
+
+    out += ["", "## Power", ""]
+    if view.power is None:
+        out.append(_NO_DATA["power"])
+    else:
+        out.append(f"{view.power.source}: {view.power.average} on average, {view.power.energy}.")
 
     cost = view.cost
     if cost is None:
@@ -1143,6 +1246,41 @@ def _storage_html(storage: StorageView | None) -> str:
     return "".join(out)
 
 
+_PILL = "display:inline-block;padding:1px 8px;border-radius:3px;font-weight:600;"
+
+
+def _spindowns_html(spindowns: SpindownView | None) -> str:
+    if spindowns is None:
+        return _heading("Disk spindowns") + f'<p style="{_SMALL}">{_esc(_NO_DATA["spindowns"])}</p>'
+    out = [_heading("Disk spindowns", "a day, on average")]
+    if not spindowns.rows:
+        out.append(f'<p style="{_SMALL}">No spinning disks reported.</p>')
+        return "".join(out)
+    period = _plural(spindowns.days, "day", "days")
+    out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 20px;">')
+    for index, row in enumerate(spindowns.rows):
+        widths = (" width:170px;", " width:60px;") if index == 0 else ("", "")
+        out.append(
+            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.name)}</td>'
+            f'<td style="padding:3px 8px;{widths[1]}"><span style="{_PILL}background:{row.colour};color:#101828;">'
+            f"{_esc(row.per_day)}</span></td>"
+            f'<td style="padding:3px 0;font-size:13px;color:#475467;">{row.week} in {_esc(period)}</td></tr>'
+        )
+    out.append("</table>")
+    return "".join(out)
+
+
+def _power_html(power: PowerView | None) -> str:
+    if power is None:
+        return _heading("Power") + f'<p style="{_SMALL}">{_esc(_NO_DATA["power"])}</p>'
+    pill = f"{_PILL}background:{power.background};color:{power.ink};" if power.background else "font-weight:600;"
+    return (
+        _heading("Power", power.source)
+        + f'<p style="margin:0 0 20px;"><span style="{pill}">{_esc(power.average)}</span> on average'
+        + f' <span style="color:#475467;">· {_esc(power.energy)}</span></p>'
+    )
+
+
 def _updates_html(updates: UpdatesView | None) -> str:
     if updates is None:
         return _heading("Image updates") + f'<p style="{_SMALL}">{_esc(_NO_DATA["updates"])}</p>'
@@ -1223,6 +1361,8 @@ def render_html(view: ReportView) -> str:
         f"{_updates_html(view.updates)}"
         f"{_errors_html(view.errors)}"
         f"{_storage_html(view.storage)}"
+        f"{_spindowns_html(view.spindowns)}"
+        f"{_power_html(view.power)}"
         f"{_cost_html(view.cost)}"
         f"{_traffic_html(view.traffic)}"
         f'<div style="{_FOOTER}">{footer}</div>'

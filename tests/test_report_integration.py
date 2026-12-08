@@ -554,7 +554,8 @@ class TestCollectReportData:
 
         # All should be None due to failures, not crash
         assert set(data) == {
-            "alerts", "slo_status", "cost", "loki_errors", "backup_health", "storage", "image_updates", "traffic"
+            "alerts", "slo_status", "cost", "loki_errors", "backup_health", "storage", "image_updates", "spindowns",
+            "power", "traffic",
         }  # fmt: skip
         assert data["alerts"] is None
         assert data["slo_status"] is None
@@ -564,6 +565,8 @@ class TestCollectReportData:
         assert data["traffic"] is None
         assert data["storage"] is None
         assert data["image_updates"] is None
+        assert data["spindowns"] is None
+        assert data["power"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -627,9 +630,9 @@ class TestGenerateReport:
             result = await generate_report(7)
 
         assert isinstance(result, GeneratedReport)
-        assert result.subject.endswith(": 1 thing needs you")
+        assert result.subject.endswith(": 1 thing")
         assert result.subject.startswith("Week ")
-        assert result.markdown.startswith("# 1 thing needs you")
+        assert result.markdown.startswith("# 1 thing")
         assert "HighCPU is firing on the media VM." in result.markdown
         # The Grafana image alert is not shown: the Image updates section reads the exporter instead.
         assert "image update pending" not in result.markdown
@@ -650,7 +653,7 @@ class TestGenerateReport:
 
         assert "Grafana alert firing: HighCPU." in result.markdown
         assert "Claude could not write this list; it comes from fixed rules." in result.markdown
-        assert result.subject.endswith(": 1 thing needs you")
+        assert result.subject.endswith(": 1 thing")
 
     @respx.mock
     async def test_llm_failure_falls_back_to_rules(self, mock_settings: Any) -> None:

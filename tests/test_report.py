@@ -268,8 +268,8 @@ class TestSplitAlerts:
 class TestViewFromFixture:
     def test_title_subject_and_meta(self) -> None:
         view = view_of(fixture_20261201())
-        assert view.title == "2 things need you"
-        assert view.subject == "Week 50: 2 things need you"
+        assert view.title == "2 things"
+        assert view.subject == "Week 50: 2 things"
         assert view.meta == "Weekly SRE report · Tue 8 Dec · covers Tue 1 – Tue 8 Dec"
 
     def test_status_board(self) -> None:
@@ -341,21 +341,25 @@ class TestViewFromFixture:
         text = render_text(view)
         headings = [line for line in text.splitlines() if line.startswith("#")]
         assert [h.split(" (")[0] for h in headings] == [
-            "# 2 things need you",
+            "# 2 things",
             "## Needs you",
             "## Image updates",
             "## Log errors",
             "## Data storage",
+            "## Disk spindowns",
+            "## Power",
             "## Claude cost",
             "## Site traffic",
         ]
         page = render_html(view)
         anchors = (
-            "2 things need you</div>",
+            "2 things</div>",
             "Needs you</div>",
             "Image updates</div>",
             "Log errors <span",
             "Data storage</div>",
+            "Disk spindowns</div>",
+            "Power</div>",
             "Claude cost <span",
             "Site traffic</div>",
         )
@@ -504,8 +508,8 @@ class TestSubject:
         ("count", "title", "subject"),
         [
             (0, "Nothing needs you", "Week 50: nothing needs you"),
-            (1, "1 thing needs you", "Week 50: 1 thing needs you"),
-            (2, "2 things need you", "Week 50: 2 things need you"),
+            (1, "1 thing", "Week 50: 1 thing"),
+            (2, "2 things", "Week 50: 2 things"),
         ],
     )
     def test_counts(self, count: int, title: str, subject: str) -> None:
@@ -714,7 +718,7 @@ class TestHtmlSafety:
 
     def test_subject_is_escaped_in_the_title_element(self) -> None:
         page = render_html(view_of(fixture_20261201()))
-        assert "<title>Week 50: 2 things need you</title>" in page
+        assert "<title>Week 50: 2 things</title>" in page
 
 
 # ---------------------------------------------------------------------------

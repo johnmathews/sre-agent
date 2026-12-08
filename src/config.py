@@ -146,6 +146,9 @@ class Settings(BaseSettings):
     cloudflare_analytics_token: str = ""
     cloudflare_account_id: str = ""
     report_cloudflare_hosts: str = ""
+    # The Home Assistant power sensor whose weekly average the report shows (src/report/hardware.py), as Prometheus
+    # labels it (homeassistant_sensor_power_w{entity=...}). Empty leaves the Power section out.
+    report_power_entity: str = "sensor.tech_shelf_power"
     # The same counts into Loki every 3 hours for the Site visitors dashboard (src/report/cloudflare_export.py), in UTC
     # because its windows end on UTC 3-hour boundaries. Runs only with the three settings above and LOKI_URL set.
     cloudflare_export_cron: str = "20 */3 * * *"

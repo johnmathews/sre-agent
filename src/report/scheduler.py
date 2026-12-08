@@ -39,7 +39,7 @@ async def _scheduled_report_job() -> None:
             max_narrative_retry_seconds=_MAX_NARRATIVE_RETRY_SECONDS,
         )
         if is_email_configured():
-            emailed = await asyncio.to_thread(send_report_email, result.markdown, result.html)
+            emailed = await asyncio.to_thread(send_report_email, result.markdown, result.html, result.subject)
             if emailed:
                 logger.info("Scheduled report emailed successfully")
             else:

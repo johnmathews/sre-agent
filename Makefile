@@ -1,4 +1,4 @@
-.PHONY: install dev lint format typecheck test test-e2e check serve ingest chat hooks eval report advisor image-digest smoke docker-build docker-up docker-down web-install web-dev web-lint web-check web-image
+.PHONY: install dev lint format typecheck test test-e2e check serve ingest chat hooks eval report report-preview advisor image-digest smoke docker-build docker-up docker-down web-install web-dev web-lint web-check web-image
 
 install:
 	uv sync
@@ -40,6 +40,10 @@ eval:
 
 report:
 	uv run python -m scripts.run_report
+
+# Render the weekly email from live data into report-preview.html and .txt here; sends nothing.
+report-preview:
+	uv run python -m scripts.run_report --preview .
 
 advisor:
 	uv run python -m src.upgrades --dry-run

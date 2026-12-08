@@ -70,6 +70,7 @@ make serve         # FastAPI dev server on :8000
 make ingest        # Rebuild Chroma vector store from runbooks/ and EXTRA_DOCS_DIRS
 make chat          # Interactive CLI REPL for the agent
 make report        # Generate weekly reliability report to stdout
+make report-preview # Write it to report-preview.html/.txt; sends nothing
 make eval          # Run the eval cases (real LLM calls, costs money)
 make advisor       # Upgrade Advisor dry run (no email, no batch, no deploy)
 make image-digest  # Image digest dry run: prints the Pushover digest it would send, records nothing

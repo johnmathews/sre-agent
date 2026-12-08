@@ -1,8 +1,9 @@
 """Email delivery for weekly reliability reports.
 
 Uses stdlib smtplib with STARTTLS for Gmail SMTP.  Sends multipart/alternative
-emails with both plain-text (markdown) and HTML bodies so email clients can
-pick their preferred rendering.  All functions are designed to never raise —
+emails with both plain-text and HTML bodies so email clients can pick their
+preferred rendering.  The caller passes the subject (the weekly report's is
+``Week <n>: N things need you``); ``[SRE]`` is added once, here.  All functions are designed to never raise —
 they return success/failure booleans and log errors.
 """
 
@@ -38,9 +39,9 @@ def send_report_email(
     *markdown_report* is given, a plain-text email is sent (backward compat).
 
     Args:
-        markdown_report: The report body as markdown/plain text.
+        markdown_report: The report body as plain text.
         html_report: Optional HTML rendering of the report.
-        subject: Optional email subject override.
+        subject: The subject, without the ``[SRE]`` prefix (added here once). Defaults to a generic one.
 
     Returns:
         True if the email was sent successfully, False otherwise.

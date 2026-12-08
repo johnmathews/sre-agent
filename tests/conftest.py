@@ -151,6 +151,7 @@ def mock_settings() -> Generator[Any]:
             # Report schedule
             "report_schedule_cron": "",
             "report_lookback_days": 7,
+            "report_cost_warn_usd": 50.0,
             # Conversation history
             "conversation_history_dir": "",
             # Accounts and login (off: tests sign in through the signed_in fixture or the real_auth marker)

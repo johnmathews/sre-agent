@@ -1,35 +1,51 @@
-"""Weekly reliability report generator.
+"""Weekly reliability report: collectors and orchestration.
 
-Queries Prometheus, Grafana, and Loki APIs directly (not through the LangChain
-agent) to collect structured data, then makes a single LLM call for a narrative
-summary.  Each collector is independent and wrapped in try/except so a partial
-report is always produced.
+Queries Prometheus, Grafana, Loki and PBS directly (not through the LangChain agent), then makes one LLM call that
+writes the "Needs you" list: at most three items, as JSON. Every number in the email comes from the collected data;
+when the LLM fails or answers garbage, fixed rules write the list instead. ``src/report/render.py`` builds the view
+model and both email bodies. Each collector is independent and wrapped so a partial report is always produced.
 """
 
 import asyncio
-import html as html_mod
 import json
 import logging
 import ssl
 import time
+from collections import Counter
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import NamedTuple, NotRequired, TypedDict
+from typing import Any, NamedTuple, NotRequired, TypedDict, cast
 
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from src.agent.llm import _is_oauth_token, _is_retryable_llm_error, create_llm
 from src.config import get_settings
-from src.provenance import sent_by
+from src.report.render import (
+    DATASTORE_FULL_PERCENT,
+    DEGRADED_AVAILABILITY,
+    MAX_NEEDS_YOU,
+    MIN_APP_COST_USD,
+    NEEDS_YOU_AVAILABILITY,
+    REPORT_SENT_BY,
+    NeedsYouItem,
+    NeedsYouSource,
+    build_view,
+    finite,
+    new_error_sources,
+    render_html,
+    render_text,
+    split_alerts,
+)
 
 logger = logging.getLogger(__name__)
 
-REPORT_SENT_BY = sent_by("weekly reliability report")
+__all__ = ["REPORT_SENT_BY", "GeneratedReport", "ReportData", "generate_report"]
 
 DEFAULT_TIMEOUT_SECONDS = 15
 
 # ---------------------------------------------------------------------------
-# Retry helpers for LLM narrative generation
+# Retry helpers for the LLM call
 # ---------------------------------------------------------------------------
 
 # Initial delay before the first retry (seconds).
@@ -38,6 +54,18 @@ _RETRY_INITIAL_DELAY = 30.0
 _RETRY_BACKOFF_FACTOR = 2.0
 # Cap individual retry delays at 30 minutes.
 _RETRY_MAX_DELAY = 1800.0
+# What _generate_narrative returns when the LLM call failed for good.
+NARRATIVE_UNAVAILABLE = "Narrative unavailable — LLM call failed"
+
+# The previous report's text given to the LLM, cut to this many characters.
+_PREVIOUS_REPORT_CHARS = 3000
+# Services listed in the LLM's input, largest first.
+_LLM_TOP_SERVICES = 10
+# Longest "needs you" title and action kept from the LLM.
+_TITLE_CHARS = 160
+_ACTION_CHARS = 240
+# Longest log line quoted in a rule-based item.
+_SAMPLE_CHARS = 120
 
 
 # ---------------------------------------------------------------------------
@@ -60,16 +88,12 @@ class SLOStatusData(TypedDict):
     component_availability: NotRequired[dict[str, float]]
 
 
-class ToolUsageData(TypedDict):
-    tool_calls: dict[str, int]
-    tool_errors: dict[str, int]
-
-
 class CostData(TypedDict):
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-    estimated_cost_usd: float
+    """Claude spend over the window, per app: the LLM gateway's apps plus the agent's own as ``sre-agent``."""
+
+    by_app: dict[str, float]
+    estimated_cost_usd: float  # the total; the memory store's baselines read this key
+    missing: NotRequired[list[str]]  # sources that did not answer, e.g. "LLM gateway"
 
 
 class LokiErrorSummary(TypedDict):
@@ -102,23 +126,32 @@ class BackupHealthData(TypedDict):
     total_count: int
 
 
+class NeedsYouData(TypedDict):
+    title: str
+    action: str
+
+
 class ReportData(TypedDict):
+    """Everything the email shows, archived as JSON. ``src/memory/store.py`` reads alerts, slo_status, loki_errors
+    and cost from it for next week's baselines."""
+
     generated_at: str
     lookback_days: int
     alerts: AlertSummaryData | None
     slo_status: SLOStatusData | None
-    tool_usage: ToolUsageData | None
     cost: CostData | None
     loki_errors: LokiErrorSummary | None
     backup_health: NotRequired[BackupHealthData | None]
-    narrative: str
+    needs_you: list[NeedsYouData]
+    needs_you_source: NeedsYouSource
 
 
 class GeneratedReport(NamedTuple):
-    """Both markdown and HTML renderings of a report."""
+    """The report's subject and both bodies. ``markdown`` is the plain-text body (markdown-like headings)."""
 
     markdown: str
     html: str
+    subject: str
 
 
 # ---------------------------------------------------------------------------
@@ -148,52 +181,17 @@ async def _prom_query(
 
 
 def _scalar_value(results: list[dict[str, object]]) -> float | None:
-    """Extract a single scalar float from a Prometheus instant query result."""
+    """Extract a single scalar float from a Prometheus instant query result; NaN and infinities are None (F3)."""
     if not results:
         return None
     first = results[0]
     value = first.get("value")
     if isinstance(value, list) and len(value) >= 2:
         try:
-            return float(str(value[1]))
+            return finite(float(str(value[1])))
         except (ValueError, TypeError):
             return None
     return None
-
-
-def _format_plain_table(
-    headers: list[str],
-    rows: list[list[str]],
-    right_align: set[int] | None = None,
-) -> str:
-    """Format a plain-text table with aligned columns (no pipe characters).
-
-    Args:
-        headers: Column header strings.
-        rows: List of rows, each a list of cell strings.
-        right_align: Set of column indices (0-based) to right-align.
-
-    Returns:
-        Multi-line string with padded columns separated by two spaces.
-    """
-    right_align = right_align or set()
-    if not rows:
-        return ""
-    all_data = [headers, *rows]
-    col_widths = [max(len(row[i]) for row in all_data) for i in range(len(headers))]
-
-    def fmt_row(cells: list[str]) -> str:
-        parts: list[str] = []
-        for i, cell in enumerate(cells):
-            width = col_widths[i]
-            parts.append(cell.rjust(width) if i in right_align else cell.ljust(width))
-        return "  ".join(parts)
-
-    lines = [fmt_row(headers)]
-    lines.append("  ".join("-" * w for w in col_widths))
-    for row in rows:
-        lines.append(fmt_row(row))
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -320,71 +318,53 @@ async def _collect_slo_status(lookback_days: int) -> SLOStatusData:
     )
 
 
-async def _collect_tool_usage(lookback_days: int) -> ToolUsageData:
-    """Collect per-tool call counts and error counts from Prometheus."""
+async def _collect_claude_cost(lookback_days: int) -> CostData:
+    """Claude spend per app over the window: the LLM gateway's ``app`` label plus the agent's own estimate.
+
+    The agent does not call through the gateway, so its counter is added as ``sre-agent``. Apps under half a cent are
+    left out. When one of the two queries fails the other is kept and the failed source is listed in ``missing``;
+    when both fail the error propagates and the section shows "no data".
+    """
     settings = get_settings()
     window = f"{lookback_days}d"
+    gateway_query = f"sum by (app) (increase(llm_gateway_cost_usd_total[{window}]))"
+    agent_query = f"sum(increase(sre_assistant_llm_estimated_cost_dollars_total[{window}]))"
 
     async with httpx.AsyncClient() as client:
-        url = settings.prometheus_url
-
-        total_results = await _prom_query(
-            client, url, f"sum by (tool_name) (increase(sre_assistant_tool_calls_total[{window}]))"
-        )
-        failures = f'sre_assistant_tool_calls_total{{status!~"{_NOT_FAILURE_STATUSES}"}}'
-        error_results = await _prom_query(client, url, f"sum by (tool_name) (increase({failures}[{window}]))")
-
-    tool_calls: dict[str, int] = {}
-    for r in total_results:
-        if isinstance(r, dict):
-            metric = r.get("metric", {})
-            if isinstance(metric, dict):
-                name = str(metric.get("tool_name", "unknown"))
-                val = _scalar_value([r])
-                if val is not None:
-                    tool_calls[name] = int(val)
-
-    tool_errors: dict[str, int] = {}
-    for r in error_results:
-        if isinstance(r, dict):
-            metric = r.get("metric", {})
-            if isinstance(metric, dict):
-                name = str(metric.get("tool_name", "unknown"))
-                val = _scalar_value([r])
-                if val is not None and val > 0:
-                    tool_errors[name] = int(val)
-
-    return ToolUsageData(tool_calls=tool_calls, tool_errors=tool_errors)
-
-
-async def _collect_cost_data(lookback_days: int) -> CostData:
-    """Collect token usage and cost from Prometheus."""
-    settings = get_settings()
-    window = f"{lookback_days}d"
-
-    async with httpx.AsyncClient() as client:
-        url = settings.prometheus_url
-
-        prompt_results = await _prom_query(
-            client, url, f'increase(sre_assistant_llm_token_usage_total{{type="prompt"}}[{window}])'
-        )
-        completion_results = await _prom_query(
-            client, url, f'increase(sre_assistant_llm_token_usage_total{{type="completion"}}[{window}])'
-        )
-        cost_results = await _prom_query(
-            client, url, f"increase(sre_assistant_llm_estimated_cost_dollars_total[{window}])"
+        gateway, agent = await asyncio.gather(
+            _prom_query(client, settings.prometheus_url, gateway_query),
+            _prom_query(client, settings.prometheus_url, agent_query),
+            return_exceptions=True,
         )
 
-    prompt_tokens = int(_scalar_value(prompt_results) or 0)
-    completion_tokens = int(_scalar_value(completion_results) or 0)
-    cost = _scalar_value(cost_results) or 0.0
+    if isinstance(gateway, BaseException) and isinstance(agent, BaseException):
+        raise gateway
 
-    return CostData(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=prompt_tokens + completion_tokens,
-        estimated_cost_usd=round(cost, 4),
-    )
+    by_app: dict[str, float] = {}
+    missing: list[str] = []
+    if isinstance(gateway, BaseException):
+        logger.warning("Claude cost: the LLM gateway query failed: %s", gateway)
+        missing.append("LLM gateway")
+    else:
+        for series in gateway:
+            metric = series.get("metric", {})
+            app = str(metric.get("app", "unknown")) if isinstance(metric, dict) else "unknown"
+            value = _scalar_value([series])
+            if value is not None:
+                by_app[app] = by_app.get(app, 0.0) + value
+    if isinstance(agent, BaseException):
+        logger.warning("Claude cost: the agent's cost query failed: %s", agent)
+        missing.append("sre-agent")
+    else:
+        own = _scalar_value(agent)
+        if own is not None:
+            by_app["sre-agent"] = by_app.get("sre-agent", 0.0) + own
+
+    kept = {app: round(usd, 4) for app, usd in by_app.items() if usd >= MIN_APP_COST_USD}
+    result = CostData(by_app=kept, estimated_cost_usd=round(sum(kept.values()), 4))
+    if missing:
+        result["missing"] = missing
+    return result
 
 
 def _normalize_service_name(name: str) -> str:
@@ -636,8 +616,7 @@ async def collect_report_data(lookback_days: int) -> dict[str, object]:
     collectors = {
         "alerts": _collect_alert_summary(lookback_days),
         "slo_status": _collect_slo_status(lookback_days),
-        "tool_usage": _collect_tool_usage(lookback_days),
-        "cost": _collect_cost_data(lookback_days),
+        "cost": _collect_claude_cost(lookback_days),
         "loki_errors": _collect_loki_errors(lookback_days),
         "backup_health": _collect_backup_health(lookback_days),
     }
@@ -656,16 +635,103 @@ async def collect_report_data(lookback_days: int) -> dict[str, object]:
 
 
 # ---------------------------------------------------------------------------
-# LLM narrative
+# "Needs you": the LLM's input, its call, its answer and the rule-based fallback
 # ---------------------------------------------------------------------------
 
 
+def _needs_you_input(data: Mapping[str, Any]) -> dict[str, object]:
+    """The compact, relevant slice of the collected data the LLM reads: no image-update alerts, no NaN."""
+    alerts = cast("AlertSummaryData | None", data.get("alerts"))
+    image_updates, others = split_alerts(alerts)
+
+    slo = cast("SLOStatusData | None", data.get("slo_status"))
+    agent_slo: dict[str, float | None] | None = None
+    degraded: dict[str, float] = {}
+    if slo is not None:
+        agent_slo = {
+            "availability": finite(slo.get("availability")),
+            "tool_success_rate": finite(slo.get("tool_success_rate")),
+            "llm_error_rate": finite(slo.get("llm_error_rate")),
+        }
+        for component, value in slo.get("component_availability", {}).items():
+            clean = finite(value)
+            if clean is not None and clean < DEGRADED_AVAILABILITY:
+                degraded[component] = round(clean, 5)
+
+    loki = cast("LokiErrorSummary | None", data.get("loki_errors"))
+    log_errors: dict[str, object] | None = None
+    if loki is not None:
+        previous = loki.get("previous_errors_by_service")
+        samples = loki.get("error_samples", {})
+        top: list[dict[str, object]] = []
+        for service, count in sorted(loki["errors_by_service"].items(), key=lambda i: i[1], reverse=True)[
+            :_LLM_TOP_SERVICES
+        ]:
+            entry: dict[str, object] = {
+                "service": service,
+                "errors": count,
+                "last_week": previous.get(service, 0) if previous is not None else None,
+            }
+            if service in samples:
+                entry["latest_error"] = samples[service]
+            top.append(entry)
+        log_errors = {
+            "total": loki["total_errors"],
+            "last_week_total": loki.get("previous_total_errors"),
+            "new_sources": [service for service, _ in new_error_sources(loki)],
+            "top_services": top,
+        }
+
+    backup = cast("BackupHealthData | None", data.get("backup_health"))
+    backups: dict[str, object] | None = None
+    if backup is not None:
+        backups = {
+            "groups": len(backup["backups"]),
+            "stale": [f"{g['backup_type']}/{g['backup_id']}" for g in backup["backups"] if g["stale"]],
+            "datastores_percent_used": {d["store"]: finite(d["usage_percent"]) for d in backup["datastores"]},
+        }
+
+    cost = cast("CostData | None", data.get("cost"))
+    return {
+        "period_days": data.get("lookback_days", 7),
+        "firing_alerts": dict(Counter(others)),
+        "image_update_alerts_left_out": image_updates,
+        "agent_slo": agent_slo,
+        "components_below_99_95_percent": degraded,
+        "log_errors": log_errors,
+        "backups": backups,
+        "claude_cost_usd": None if cost is None else {"total": cost["estimated_cost_usd"], "by_app": cost["by_app"]},
+    }
+
+
+_NEEDS_YOU_PROMPT = """\
+You write the "Needs you" list at the top of John's weekly homelab report. From the data below, pick at most \
+3 things John must act on, most important first. Leave out container image updates (another email covers them) \
+and anything normal or improving. A service that logged errors for the first time this week, a failing login or \
+token, a stale backup and a firing alert are typical items.
+
+Reply with only a JSON array, no other text:
+[{"title": "<what is wrong, one short sentence naming the service>", \
+"action": "<what John should do, one short sentence>"}]
+Reply [] when nothing needs John.
+
+Do not write counts, percentages, costs or dates: the report shows the numbers beside your list.
+
+Data:
+```json
+{data}
+```"""
+
+
 async def _generate_narrative(
-    collected_data: dict[str, object],
+    collected_data: Mapping[str, Any],
     previous_report: str | None = None,
     max_retry_seconds: float = 0,
 ) -> str:
-    """Generate a 2-3 paragraph executive summary via a single LLM call.
+    """Ask the LLM for the "Needs you" items (a JSON array) and return its raw answer.
+
+    One call, with the compact data from ``_needs_you_input`` and the previous report's text for context. On failure
+    returns a string starting with ``NARRATIVE_UNAVAILABLE``; ``_generate_needs_you`` then uses the rules.
 
     Args:
         collected_data: Structured report data from collectors.
@@ -674,25 +740,20 @@ async def _generate_narrative(
             retrying on transient errors (429, 5xx, network).  ``0`` means
             no retries — fail immediately (backwards-compatible default).
             The scheduled weekly report passes a large budget (e.g. 21 600 s
-            = 6 hours) so the report is delayed rather than sent incomplete.
+            = 6 hours) so the report is delayed rather than sent without Claude's list.
     """
     settings = get_settings()
 
-    user_prompt = (
-        "Given the following infrastructure data as JSON, write 3-5 concise bullet "
-        "points (one line each, starting with '- '). Cover: alert status, any SLO "
-        "violations (mention which components if per-component data is available), "
-        "notable error trends (mention if counts are up/down vs previous period), "
-        "backup health (any stale backups or storage concerns), and one actionable "
-        "recommendation. Be specific with numbers. Do not use markdown bold/italic "
-        "formatting. If data is missing (null), note the data source was unavailable.\n\n"
-        f"Data:\n```json\n{json.dumps(collected_data, indent=2, default=str)}\n```"
-    )
+    payload = json.dumps(_needs_you_input(collected_data), indent=2, default=str)
+    user_prompt = _NEEDS_YOU_PROMPT.replace("{data}", payload)
     if previous_report:
-        truncated = previous_report[:3000]
-        user_prompt += f"\n\nPrevious report for context (compare and note changes/trends):\n```\n{truncated}\n```"
+        truncated = previous_report[:_PREVIOUS_REPORT_CHARS]
+        user_prompt += (
+            "\n\nLast week's report, for context (say a problem is still there when it continues):\n"
+            f"```\n{truncated}\n```"
+        )
 
-    system_text = "You are an SRE assistant writing a weekly reliability report summary."
+    system_text = "You are an SRE assistant writing the action list of a weekly reliability report."
     if settings.llm_provider == "anthropic" and _is_oauth_token(settings.anthropic_api_key):
         system_text = "You are Claude Code, Anthropic's official CLI for Claude.\n\n" + system_text
 
@@ -724,265 +785,133 @@ async def _generate_narrative(
                 continue
 
             logger.exception("Failed to generate narrative (attempt %d)", attempt)
-            return f"Narrative unavailable — LLM call failed: {exc}"
+            return f"{NARRATIVE_UNAVAILABLE}: {exc}"
 
 
-# ---------------------------------------------------------------------------
-# Markdown formatter
-# ---------------------------------------------------------------------------
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def _format_slo_row(
-    name: str,
-    target: str,
-    actual: float | None,
-    higher_is_better: bool = True,
-    actual_unit: str | None = None,
-) -> list[str]:
-    """Build a list of cell values for one SLO row: [name, target, actual, status].
+def parse_needs_you(text: str) -> list[NeedsYouItem] | None:
+    """The LLM's JSON array as at most ``MAX_NEEDS_YOU`` items, or None when it is not a usable answer.
 
-    When *actual_unit* is supplied (e.g. ``"s"``) it drives the formatting of the
-    actual value. Otherwise the unit is inferred from the target string. Pass an
-    explicit unit when the target has no fixed threshold (e.g. ``"—"``).
+    Tolerates a code fence and prose around the array. Items without a string title are skipped; an answer whose
+    items are all unusable is None, so the rules take over. ``[]`` is a valid answer: nothing needs John.
     """
-    if actual is None:
-        return [name, target, "N/A", "-"]
-    unit = actual_unit if actual_unit is not None else ("%" if "%" in target else "s" if "s" in target else "")
-    if unit == "%":
-        actual_str = f"{actual * 100:.2f}%"
-    elif unit == "s":
-        actual_str = f"{actual:.2f}s"
-    else:
-        actual_str = f"{actual:.4f}" if actual < 1 else f"{actual:.2f}"
+    if text.startswith(NARRATIVE_UNAVAILABLE):
+        return None
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end < start:
+        return None
     try:
-        target_val = float(target.rstrip("%s").replace(">", "").replace("<", "").strip())
-        # Normalize: if target is percentage like "99%", compare actual*100
-        compare_actual = actual * 100 if "%" in target else actual
-        passed = compare_actual >= target_val if higher_is_better else compare_actual <= target_val
-        status = "PASS" if passed else "FAIL"
-    except (ValueError, TypeError):
-        status = "-"
-    return [name, target, actual_str, status]
-
-
-def format_report_markdown(data: ReportData) -> str:
-    """Convert structured ReportData into a readable markdown report."""
-    lines: list[str] = []
-    lines.append("# Weekly Reliability Report")
-    lines.append("")
-    lines.append(f"**Generated:** {data['generated_at']}")
-    lines.append(f"**Lookback:** {data['lookback_days']} days")
-    lines.append("")
-
-    # 1. Executive Summary
-    lines.append("## Executive Summary")
-    lines.append("")
-    lines.append(data["narrative"])
-    lines.append("")
-
-    # 2. Alert Summary
-    lines.append("## Alert Summary")
-    lines.append("")
-    alerts = data.get("alerts")
-    if alerts is None:
-        lines.append("*Alert data unavailable.*")
-    else:
-        lines.append(f"- **Total alert rules:** {alerts['total_rules']}")
-        lines.append(f"- **Currently active:** {alerts['active_alerts']}")
-        if alerts["alerts_by_severity"]:
-            severity_parts = [f"{sev}: {count}" for sev, count in sorted(alerts["alerts_by_severity"].items())]
-            lines.append(f"- **By severity:** {', '.join(severity_parts)}")
-        if alerts["active_alert_names"]:
-            lines.append(f"- **Active alerts:** {', '.join(alerts['active_alert_names'])}")
-    lines.append("")
-
-    # 3. SLO Status
-    lines.append("## SLO Status")
-    lines.append("")
-    slo = data.get("slo_status")
-    if slo is None:
-        lines.append("*SLO data unavailable.*")
-    else:
-        slo_rows = [
-            _format_slo_row("P95 Latency", "—", slo["p95_latency_seconds"], actual_unit="s"),
-            _format_slo_row("Tool Success Rate", "> 99%", slo["tool_success_rate"]),
-            _format_slo_row("LLM Error Rate", "< 1%", slo["llm_error_rate"], higher_is_better=False),
-            _format_slo_row("Availability", "> 99.5%", slo["availability"]),
-        ]
-        lines.append(
-            _format_plain_table(
-                ["Metric", "Target", "Actual", "Status"],
-                slo_rows,
-                right_align={2},
+        raw = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, list):
+        return None
+    items: list[NeedsYouItem] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        title, action = entry.get("title"), entry.get("action")
+        if not isinstance(title, str) or not title.strip():
+            continue
+        items.append(
+            NeedsYouItem(
+                title=_clip(title, _TITLE_CHARS),
+                action=_clip(action, _ACTION_CHARS) if isinstance(action, str) else "",
             )
         )
-        # Per-component availability breakdown
-        comp_avail = slo.get("component_availability", {})
-        if comp_avail:
-            lines.append("")
-            degraded = {k: v for k, v in comp_avail.items() if v < 1.0}
-            if degraded:
-                lines.append("Components with degraded availability:")
-                for comp, val in sorted(degraded.items(), key=lambda x: x[1]):
-                    lines.append(f"  - {comp}: {val * 100:.2f}%")
-            else:
-                lines.append("All components at 100% availability.")
-    lines.append("")
+    if raw and not items:
+        return None
+    return items[:MAX_NEEDS_YOU]
 
-    # 4. Tool Usage
-    lines.append("## Tool Usage")
-    lines.append("")
-    usage = data.get("tool_usage")
-    if usage is None:
-        lines.append("*Tool usage data unavailable.*")
-    else:
-        if usage["tool_calls"]:
-            active = {k: v for k, v in usage["tool_calls"].items() if v > 0}
-            inactive_count = len(usage["tool_calls"]) - len(active)
-            if active:
-                tool_rows: list[list[str]] = []
-                for tool_name, calls in sorted(active.items(), key=lambda x: x[1], reverse=True):
-                    errors = usage["tool_errors"].get(tool_name, 0)
-                    err_rate = f"{errors / calls * 100:.1f}%" if calls > 0 else "0.0%"
-                    tool_rows.append([tool_name, str(calls), str(errors), err_rate])
-                lines.append(
-                    _format_plain_table(
-                        ["Tool", "Calls", "Errors", "Error Rate"],
-                        tool_rows,
-                        right_align={1, 2, 3},
-                    )
-                )
-                if inactive_count > 0:
-                    lines.append("")
-                    lines.append(f"{inactive_count} registered tools had no calls this period.")
-            else:
-                lines.append("*No tool calls recorded in this period.*")
-        else:
-            lines.append("*No tool calls recorded in this period.*")
-    lines.append("")
 
-    # 5. Cost & Token Usage
-    lines.append("## Cost & Token Usage")
-    lines.append("")
-    cost = data.get("cost")
-    if cost is None:
-        lines.append("*Cost data unavailable.*")
-    else:
-        lines.append(f"- **Prompt tokens:** {cost['prompt_tokens']:,}")
-        lines.append(f"- **Completion tokens:** {cost['completion_tokens']:,}")
-        lines.append(f"- **Total tokens:** {cost['total_tokens']:,}")
-        lines.append(f"- **Estimated cost:** ${cost['estimated_cost_usd']:.4f}")
-    lines.append("")
+def rule_based_needs_you(data: Mapping[str, Any]) -> list[NeedsYouItem]:
+    """The "Needs you" list from fixed rules, for when the LLM fails: at most ``MAX_NEEDS_YOU`` items, in order of
+    stale backups, a full datastore, firing alerts other than image updates, new error sources and components below
+    the 99.5% availability SLO."""
+    items: list[NeedsYouItem] = []
 
-    # 6. Log Error Summary (if Loki configured)
-    loki = data.get("loki_errors")
-    if loki is not None:
-        lines.append("## Log Error Summary")
-        lines.append("")
-        if loki["errors_by_service"]:
-            # Total with week-over-week delta
-            total_str = f"**Total errors/critical logs:** {loki['total_errors']}"
-            prev_total = loki.get("previous_total_errors")
-            if prev_total is not None:
-                delta = loki["total_errors"] - prev_total
-                if delta > 0:
-                    pct = (delta / prev_total * 100) if prev_total > 0 else 0
-                    total_str += f" (up {delta:,} / {pct:.0f}% from previous period)"
-                elif delta < 0:
-                    pct = (abs(delta) / prev_total * 100) if prev_total > 0 else 0
-                    total_str += f" (down {abs(delta):,} / {pct:.0f}% from previous period)"
-                else:
-                    total_str += " (unchanged from previous period)"
-            lines.append(total_str)
-            lines.append("")
-
-            # Per-service table with delta column if previous data available
-            max_loki_rows = 10
-            sorted_services = sorted(loki["errors_by_service"].items(), key=lambda x: x[1], reverse=True)
-            shown = sorted_services[:max_loki_rows]
-            remaining = sorted_services[max_loki_rows:]
-
-            prev_by_service = loki.get("previous_errors_by_service")
-            if prev_by_service is not None:
-                loki_rows = []
-                for service, count in shown:
-                    prev_count = prev_by_service.get(service, 0)
-                    delta = count - prev_count
-                    delta_str = f"+{delta}" if delta > 0 else str(delta)
-                    if prev_count == 0 and count > 0:
-                        delta_str = "new"
-                    loki_rows.append([service, str(count), delta_str])
-                lines.append(
-                    _format_plain_table(
-                        ["Service", "Errors", "vs Prev"],
-                        loki_rows,
-                        right_align={1, 2},
-                    )
-                )
-            else:
-                loki_rows_simple = [[service, str(count)] for service, count in shown]
-                lines.append(
-                    _format_plain_table(
-                        ["Service", "Errors"],
-                        loki_rows_simple,
-                        right_align={1},
-                    )
-                )
-            if remaining:
-                remaining_total = sum(c for _, c in remaining)
-                lines.append(f"+ {len(remaining)} more services ({remaining_total} errors)")
-
-            # Error samples — one representative line per top service
-            samples = loki.get("error_samples", {})
-            if samples:
-                lines.append("")
-                lines.append("Top error samples:")
-                for service, sample in samples.items():
-                    lines.append(f"  {service}: {sample}")
-        else:
-            lines.append("*No error/critical logs recorded in this period.*")
-        lines.append("")
-
-    # 7. Backup Health (if PBS configured)
-    backup = data.get("backup_health")
+    backup = cast("BackupHealthData | None", data.get("backup_health"))
     if backup is not None:
-        lines.append("## Backup Health")
-        lines.append("")
-        # Datastore usage
-        if backup["datastores"]:
-            for ds in backup["datastores"]:
-                total_tib = ds["total_bytes"] / (1024**4)
-                used_tib = ds["used_bytes"] / (1024**4)
-                lines.append(
-                    f"- **{ds['store']}:** {used_tib:.1f} / {total_tib:.1f} TiB ({ds['usage_percent']:.1f}% used)"
+        stale = [f"{g['backup_type']}/{g['backup_id']}" for g in backup["backups"] if g["stale"]]
+        if stale:
+            noun = "1 backup is" if len(stale) == 1 else f"{len(stale)} backups are"
+            items.append(
+                NeedsYouItem(
+                    title=f"{noun} stale: {', '.join(stale)}.",
+                    action="Check the PBS backup job and the guests it missed.",
                 )
-        # Backup freshness
-        if backup["backups"]:
-            lines.append(f"- **Backup groups:** {backup['total_count']} total, {backup['stale_count']} stale (>24h)")
-            stale = [b for b in backup["backups"] if b["stale"]]
-            if stale:
-                lines.append("")
-                lines.append("Stale backups (last backup >24h ago):")
-                type_labels = {"vm": "VM", "ct": "CT", "host": "Host"}
-                for b in sorted(stale, key=lambda x: x["last_backup_ts"]):
-                    label = type_labels.get(b["backup_type"], b["backup_type"])
-                    age_h = (int(datetime.now(UTC).timestamp()) - b["last_backup_ts"]) / 3600
-                    lines.append(f"  - {label}/{b['backup_id']}: {age_h:.0f}h ago ({b['backup_count']} snapshots)")
-            else:
-                lines.append("- All backups are fresh (<24h).")
-        else:
-            lines.append("*No backup groups found.*")
-        lines.append("")
+            )
+        for store in backup["datastores"]:
+            percent = finite(store["usage_percent"])
+            if percent is not None and percent > DATASTORE_FULL_PERCENT:
+                items.append(
+                    NeedsYouItem(
+                        title=f"PBS datastore {store['store']} is {percent:.0f}% full.",
+                        action="Prune old snapshots or add space.",
+                    )
+                )
 
-    lines += ["---", "", REPORT_SENT_BY]
-    return "\n".join(lines)
+    _, others = split_alerts(cast("AlertSummaryData | None", data.get("alerts")))
+    if others:
+        counts = Counter(others)
+        names = ", ".join(name if n == 1 else f"{name} ({n})" for name, n in counts.items())
+        label = "Grafana alert firing" if len(counts) == 1 else "Grafana alerts firing"
+        items.append(NeedsYouItem(title=f"{label}: {names}.", action="Open Grafana's alert list and check it."))
+
+    loki = cast("LokiErrorSummary | None", data.get("loki_errors"))
+    samples = loki.get("error_samples", {}) if loki is not None else {}
+    for service, count in new_error_sources(loki):
+        sample = samples.get(service)
+        action = "Check its logs in Loki."
+        if sample:
+            action = f"Latest: {_clip(sample, _SAMPLE_CHARS)} {action}"
+        items.append(NeedsYouItem(title=f"{service}: {count:,} errors, new this week.", action=action))
+
+    slo = cast("SLOStatusData | None", data.get("slo_status"))
+    if slo is not None:
+        components = {name: finite(value) for name, value in slo.get("component_availability", {}).items()}
+        low = sorted(
+            (
+                (name, value)
+                for name, value in components.items()
+                if value is not None and value < NEEDS_YOU_AVAILABILITY
+            ),
+            key=lambda item: item[1],
+        )
+        items += [
+            NeedsYouItem(
+                title=f"SRE agent component {name} was up {value * 100:.2f}% of the week.",
+                action="Check the agent's /health and its logs.",
+            )
+            for name, value in low
+        ]
+
+    return items[:MAX_NEEDS_YOU]
+
+
+async def _generate_needs_you(
+    data: ReportData,
+    previous_report: str | None,
+    max_retry_seconds: float,
+) -> tuple[list[NeedsYouItem], NeedsYouSource]:
+    """Claude's "Needs you" items, or the rules' when its call fails or its answer is unusable."""
+    answer = await _generate_narrative(data, previous_report=previous_report, max_retry_seconds=max_retry_seconds)
+    items = parse_needs_you(answer)
+    if items is None:
+        logger.warning("The LLM gave no usable 'needs you' list; using the rule-based one")
+        return rule_based_needs_you(data), "rules"
+    return items, "claude"
 
 
 # ---------------------------------------------------------------------------
-# HTML formatter
+# Inline styles the Upgrade Advisor's emails share (src/upgrades/email.py). The weekly report's own styles are in
+# src/report/render.py.
 # ---------------------------------------------------------------------------
 
-# Inline styles for email-safe HTML (email clients ignore <style> blocks)
 _BODY_STYLE = (
     "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; "
     "color: #1a1a2e; background-color: #f8f9fa; margin: 0; padding: 0;"
@@ -992,362 +921,12 @@ _HEADER_STYLE = (
     "font-size: 22px; font-weight: 700; color: #1a1a2e; "
     "border-bottom: 3px solid #4361ee; padding-bottom: 12px; margin-bottom: 4px;"
 )
-_META_STYLE = "font-size: 13px; color: #6c757d; margin-bottom: 24px;"
 _SECTION_STYLE = (
     "background: #ffffff; border: 1px solid #dee2e6; border-radius: 8px; padding: 20px; margin-bottom: 16px;"
 )
 _H2_STYLE = "font-size: 16px; font-weight: 600; color: #1a1a2e; margin: 0 0 12px 0;"
-_TABLE_STYLE = (
-    "width: 100%; border-collapse: collapse; font-size: 13px; font-family: "
-    "'SF Mono', 'Fira Code', 'Consolas', monospace;"
-)
-_TH_STYLE = (
-    "text-align: left; padding: 8px 12px; border-bottom: 2px solid #dee2e6; "
-    "color: #495057; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px;"
-)
-_TD_STYLE = "padding: 7px 12px; border-bottom: 1px solid #f0f0f0;"
-_TD_RIGHT_STYLE = _TD_STYLE + " text-align: right;"
-_PASS_STYLE = (
-    "display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; "
-    "font-weight: 600; background-color: #d4edda; color: #155724;"
-)
-_FAIL_STYLE = (
-    "display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; "
-    "font-weight: 600; background-color: #f8d7da; color: #721c24;"
-)
-_WARN_STYLE = (
-    "display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; "
-    "font-weight: 600; background-color: #fff3cd; color: #856404;"
-)
 _BULLET_STYLE = "margin: 4px 0; padding: 0; line-height: 1.6;"
-_CODE_STYLE = (
-    "font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace; font-size: 12px; "
-    "background: #f6f8fa; padding: 8px 12px; border-radius: 4px; display: block; "
-    "overflow-x: auto; white-space: pre-wrap; word-break: break-all; color: #d63384; "
-    "border: 1px solid #e9ecef; margin: 4px 0;"
-)
-_STALE_STYLE = "color: #dc3545; font-weight: 600;"
-_DELTA_UP_STYLE = "color: #dc3545;"
-_DELTA_DOWN_STYLE = "color: #28a745;"
-_DELTA_NEW_STYLE = "color: #dc3545; font-weight: 600;"
 _FOOTER_STYLE = "font-size: 11px; color: #adb5bd; text-align: center; margin-top: 24px;"
-
-
-def _esc(text: str) -> str:
-    """HTML-escape a string."""
-    return html_mod.escape(str(text))
-
-
-def _html_table(
-    headers: list[str],
-    rows: list[list[str]],
-    right_align: set[int] | None = None,
-    raw_html_cols: set[int] | None = None,
-) -> str:
-    """Build an HTML table with inline styles.
-
-    Args:
-        headers: Column header strings.
-        rows: List of rows, each a list of cell strings.
-        right_align: Set of column indices to right-align.
-        raw_html_cols: Column indices whose cell content is already HTML (not escaped).
-    """
-    right_align = right_align or set()
-    raw_html_cols = raw_html_cols or set()
-    parts = [f'<table style="{_TABLE_STYLE}"><thead><tr>']
-    for i, h in enumerate(headers):
-        align = " text-align: right;" if i in right_align else ""
-        parts.append(f'<th style="{_TH_STYLE}{align}">{_esc(h)}</th>')
-    parts.append("</tr></thead><tbody>")
-    for ri, row in enumerate(rows):
-        bg = " background-color: #f8f9fa;" if ri % 2 == 1 else ""
-        parts.append(f'<tr style="{bg}">')
-        for i, cell in enumerate(row):
-            style = _TD_RIGHT_STYLE if i in right_align else _TD_STYLE
-            content = cell if i in raw_html_cols else _esc(cell)
-            parts.append(f'<td style="{style}">{content}</td>')
-        parts.append("</tr>")
-    parts.append("</tbody></table>")
-    return "".join(parts)
-
-
-def _status_badge(status: str) -> str:
-    """Return an inline HTML badge for PASS/FAIL/WARN."""
-    styles = {"PASS": _PASS_STYLE, "FAIL": _FAIL_STYLE, "WARN": _WARN_STYLE}
-    style = styles.get(status)
-    if style:
-        return f'<span style="{style}">{_esc(status)}</span>'
-    return _esc(status)
-
-
-def _delta_html(delta_str: str) -> str:
-    """Wrap a delta string in colored HTML."""
-    if delta_str == "new":
-        return f'<span style="{_DELTA_NEW_STYLE}">new</span>'
-    if delta_str.startswith("+"):
-        return f'<span style="{_DELTA_UP_STYLE}">{_esc(delta_str)}</span>'
-    if delta_str.startswith("-"):
-        return f'<span style="{_DELTA_DOWN_STYLE}">{_esc(delta_str)}</span>'
-    return _esc(delta_str)
-
-
-def format_report_html(data: ReportData) -> str:
-    """Convert structured ReportData into an email-safe HTML document."""
-    sections: list[str] = []
-
-    # --- Executive Summary ---
-    narrative = data["narrative"]
-    narrative_html_lines: list[str] = []
-    for line in narrative.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            narrative_html_lines.append(f'<p style="{_BULLET_STYLE}">&bull; {_esc(stripped[2:])}</p>')
-        elif stripped:
-            narrative_html_lines.append(f'<p style="{_BULLET_STYLE}">{_esc(stripped)}</p>')
-    sections.append(
-        f'<div style="{_SECTION_STYLE}">'
-        f'<h2 style="{_H2_STYLE}">Executive Summary</h2>'
-        f"{''.join(narrative_html_lines)}"
-        f"</div>"
-    )
-
-    # --- Alert Summary ---
-    alerts = data.get("alerts")
-    alert_body = ""
-    if alerts is None:
-        alert_body = '<p style="color: #6c757d; font-style: italic;">Alert data unavailable.</p>'
-    else:
-        parts = [
-            f'<p style="{_BULLET_STYLE}">Total alert rules: <strong>{alerts["total_rules"]}</strong></p>',
-            f'<p style="{_BULLET_STYLE}">Currently active: <strong>{alerts["active_alerts"]}</strong></p>',
-        ]
-        if alerts["alerts_by_severity"]:
-            sev = ", ".join(f"{s}: {c}" for s, c in sorted(alerts["alerts_by_severity"].items()))
-            parts.append(f'<p style="{_BULLET_STYLE}">By severity: {_esc(sev)}</p>')
-        if alerts["active_alert_names"]:
-            names = ", ".join(alerts["active_alert_names"])
-            parts.append(f'<p style="{_BULLET_STYLE}">Active alerts: {_esc(names)}</p>')
-        alert_body = "".join(parts)
-    sections.append(f'<div style="{_SECTION_STYLE}"><h2 style="{_H2_STYLE}">Alert Summary</h2>{alert_body}</div>')
-
-    # --- SLO Status ---
-    slo = data.get("slo_status")
-    if slo is None:
-        slo_body = '<p style="color: #6c757d; font-style: italic;">SLO data unavailable.</p>'
-    else:
-        slo_rows_raw = [
-            _format_slo_row("P95 Latency", "—", slo["p95_latency_seconds"], actual_unit="s"),
-            _format_slo_row("Tool Success Rate", "> 99%", slo["tool_success_rate"]),
-            _format_slo_row("LLM Error Rate", "< 1%", slo["llm_error_rate"], higher_is_better=False),
-            _format_slo_row("Availability", "> 99.5%", slo["availability"]),
-        ]
-        # Replace status text with badges
-        slo_rows_html = [[r[0], r[1], r[2], _status_badge(r[3])] for r in slo_rows_raw]
-        slo_body = _html_table(
-            ["Metric", "Target", "Actual", "Status"],
-            slo_rows_html,
-            right_align={2},
-            raw_html_cols={3},
-        )
-        # Component availability
-        comp_avail = slo.get("component_availability", {})
-        if comp_avail:
-            degraded = {k: v for k, v in comp_avail.items() if v < 1.0}
-            if degraded:
-                comp_lines = [
-                    '<p style="margin-top: 12px; font-size: 13px; color: #495057;">'
-                    "Components with degraded availability:</p>"
-                ]
-                for comp, val in sorted(degraded.items(), key=lambda x: x[1]):
-                    pct_str = f"{val * 100:.2f}%"
-                    style = _WARN_STYLE if val >= 0.995 else _FAIL_STYLE
-                    comp_lines.append(
-                        f'<p style="{_BULLET_STYLE} font-size: 13px;">'
-                        f'&bull; {_esc(comp)}: <span style="{style}">{pct_str}</span></p>'
-                    )
-                slo_body += "".join(comp_lines)
-    sections.append(f'<div style="{_SECTION_STYLE}"><h2 style="{_H2_STYLE}">SLO Status</h2>{slo_body}</div>')
-
-    # --- Tool Usage ---
-    usage = data.get("tool_usage")
-    if usage is None:
-        tool_body = '<p style="color: #6c757d; font-style: italic;">Tool usage data unavailable.</p>'
-    elif not usage["tool_calls"] or not any(v > 0 for v in usage["tool_calls"].values()):
-        tool_body = '<p style="color: #6c757d; font-style: italic;">No tool calls recorded in this period.</p>'
-    else:
-        active = {k: v for k, v in usage["tool_calls"].items() if v > 0}
-        inactive_count = len(usage["tool_calls"]) - len(active)
-        tool_rows: list[list[str]] = []
-        for tool_name, calls in sorted(active.items(), key=lambda x: x[1], reverse=True):
-            errors = usage["tool_errors"].get(tool_name, 0)
-            err_rate = f"{errors / calls * 100:.1f}%" if calls > 0 else "0.0%"
-            tool_rows.append([tool_name, str(calls), str(errors), err_rate])
-        tool_body = _html_table(
-            ["Tool", "Calls", "Errors", "Error Rate"],
-            tool_rows,
-            right_align={1, 2, 3},
-        )
-        if inactive_count > 0:
-            tool_body += (
-                f'<p style="font-size: 12px; color: #6c757d; margin-top: 8px;">'
-                f"{inactive_count} registered tools had no calls this period.</p>"
-            )
-    sections.append(f'<div style="{_SECTION_STYLE}"><h2 style="{_H2_STYLE}">Tool Usage</h2>{tool_body}</div>')
-
-    # --- Cost & Token Usage ---
-    cost = data.get("cost")
-    if cost is None:
-        cost_body = '<p style="color: #6c757d; font-style: italic;">Cost data unavailable.</p>'
-    else:
-        cost_body = (
-            f'<p style="{_BULLET_STYLE}">Prompt tokens: <strong>{cost["prompt_tokens"]:,}</strong></p>'
-            f'<p style="{_BULLET_STYLE}">Completion tokens: <strong>{cost["completion_tokens"]:,}</strong></p>'
-            f'<p style="{_BULLET_STYLE}">Total tokens: <strong>{cost["total_tokens"]:,}</strong></p>'
-            f'<p style="{_BULLET_STYLE}">Estimated cost: '
-            f"<strong>${cost['estimated_cost_usd']:.4f}</strong></p>"
-        )
-    sections.append(
-        f'<div style="{_SECTION_STYLE}"><h2 style="{_H2_STYLE}">Cost &amp; Token Usage</h2>{cost_body}</div>'
-    )
-
-    # --- Log Error Summary ---
-    loki = data.get("loki_errors")
-    if loki is not None:
-        if loki["errors_by_service"]:
-            # Total with delta
-            total_str = f"Total errors/critical logs: <strong>{loki['total_errors']:,}</strong>"
-            prev_total = loki.get("previous_total_errors")
-            if prev_total is not None:
-                delta = loki["total_errors"] - prev_total
-                if delta > 0:
-                    pct = (delta / prev_total * 100) if prev_total > 0 else 0.0
-                    total_str += (
-                        f' <span style="{_DELTA_UP_STYLE}">(up {delta:,} / {pct:.0f}% from previous period)</span>'
-                    )
-                elif delta < 0:
-                    pct = (abs(delta) / prev_total * 100) if prev_total > 0 else 0.0
-                    total_str += (
-                        f' <span style="{_DELTA_DOWN_STYLE}">'
-                        f"(down {abs(delta):,} / {pct:.0f}% from previous period)</span>"
-                    )
-                else:
-                    total_str += " (unchanged from previous period)"
-
-            # Per-service table
-            max_loki_rows = 10
-            sorted_services = sorted(loki["errors_by_service"].items(), key=lambda x: x[1], reverse=True)
-            shown = sorted_services[:max_loki_rows]
-            remaining = sorted_services[max_loki_rows:]
-
-            prev_by_service = loki.get("previous_errors_by_service")
-            if prev_by_service is not None:
-                loki_rows: list[list[str]] = []
-                for service, count in shown:
-                    prev_count = prev_by_service.get(service, 0)
-                    d = count - prev_count
-                    delta_str = f"+{d}" if d > 0 else str(d)
-                    if prev_count == 0 and count > 0:
-                        delta_str = "new"
-                    loki_rows.append([service, str(count), _delta_html(delta_str)])
-                loki_table = _html_table(
-                    ["Service", "Errors", "vs Prev"],
-                    loki_rows,
-                    right_align={1, 2},
-                    raw_html_cols={2},
-                )
-            else:
-                loki_rows_simple = [[service, str(count)] for service, count in shown]
-                loki_table = _html_table(["Service", "Errors"], loki_rows_simple, right_align={1})
-
-            remaining_html = ""
-            if remaining:
-                remaining_total = sum(c for _, c in remaining)
-                remaining_html = (
-                    f'<p style="font-size: 12px; color: #6c757d; margin-top: 4px;">'
-                    f"+ {len(remaining)} more services ({remaining_total:,} errors)</p>"
-                )
-
-            # Error samples
-            samples = loki.get("error_samples", {})
-            samples_html = ""
-            if samples:
-                sample_parts = ['<p style="margin-top: 12px; font-size: 13px; color: #495057;">Top error samples:</p>']
-                for service, sample in samples.items():
-                    sample_parts.append(
-                        f'<p style="margin: 2px 0; font-size: 12px;">'
-                        f"<strong>{_esc(service)}:</strong></p>"
-                        f'<code style="{_CODE_STYLE}">{_esc(sample)}</code>'
-                    )
-                samples_html = "".join(sample_parts)
-
-            loki_body = f'<p style="{_BULLET_STYLE}">{total_str}</p>{loki_table}{remaining_html}{samples_html}'
-        else:
-            loki_body = (
-                '<p style="color: #6c757d; font-style: italic;">No error/critical logs recorded in this period.</p>'
-            )
-        sections.append(
-            f'<div style="{_SECTION_STYLE}"><h2 style="{_H2_STYLE}">Log Error Summary</h2>{loki_body}</div>'
-        )
-
-    # --- Backup Health ---
-    backup = data.get("backup_health")
-    if backup is not None:
-        backup_parts: list[str] = []
-        if backup["datastores"]:
-            for ds in backup["datastores"]:
-                total_tib = ds["total_bytes"] / (1024**4)
-                used_tib = ds["used_bytes"] / (1024**4)
-                backup_parts.append(
-                    f'<p style="{_BULLET_STYLE}">'
-                    f"<strong>{_esc(ds['store'])}:</strong> "
-                    f"{used_tib:.1f} / {total_tib:.1f} TiB ({ds['usage_percent']:.1f}% used)</p>"
-                )
-        if backup["backups"]:
-            backup_parts.append(
-                f'<p style="{_BULLET_STYLE}">Backup groups: '
-                f"<strong>{backup['total_count']}</strong> total, "
-                f"<strong>{backup['stale_count']}</strong> stale (&gt;24h)</p>"
-            )
-            stale = [b for b in backup["backups"] if b["stale"]]
-            if stale:
-                backup_parts.append(
-                    '<p style="margin-top: 8px; font-size: 13px; color: #495057;">'
-                    "Stale backups (last backup &gt;24h ago):</p>"
-                )
-                type_labels = {"vm": "VM", "ct": "CT", "host": "Host"}
-                for b in sorted(stale, key=lambda x: x["last_backup_ts"]):
-                    label = type_labels.get(b["backup_type"], b["backup_type"])
-                    age_h = (int(datetime.now(UTC).timestamp()) - b["last_backup_ts"]) / 3600
-                    backup_parts.append(
-                        f'<p style="{_BULLET_STYLE} font-size: 13px;">'
-                        f'&bull; <span style="{_STALE_STYLE}">'
-                        f"{_esc(label)}/{_esc(b['backup_id'])}</span>: "
-                        f"{age_h:.0f}h ago ({b['backup_count']} snapshots)</p>"
-                    )
-            else:
-                backup_parts.append(f'<p style="{_BULLET_STYLE}">All backups are fresh (&lt;24h).</p>')
-        else:
-            backup_parts.append('<p style="color: #6c757d; font-style: italic;">No backup groups found.</p>')
-        sections.append(
-            f'<div style="{_SECTION_STYLE}"><h2 style="{_H2_STYLE}">Backup Health</h2>{"".join(backup_parts)}</div>'
-        )
-
-    # --- Assemble full HTML document ---
-    return (
-        "<!DOCTYPE html>"
-        '<html lang="en"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
-        "<title>Weekly Reliability Report</title></head>"
-        f'<body style="{_BODY_STYLE}">'
-        f'<div style="{_CONTAINER_STYLE}">'
-        f'<h1 style="{_HEADER_STYLE}">Weekly Reliability Report</h1>'
-        f'<p style="{_META_STYLE}">'
-        f"Generated: {_esc(data['generated_at'])} &middot; "
-        f"Lookback: {data['lookback_days']} days</p>"
-        f"{''.join(sections)}"
-        f'<p style="{_FOOTER_STYLE}">{_esc(REPORT_SENT_BY)}</p>'
-        f"</div></body></html>"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1359,54 +938,48 @@ async def generate_report(
     lookback_days: int | None = None,
     max_narrative_retry_seconds: float = 0,
 ) -> GeneratedReport:
-    """Generate a full weekly reliability report in both markdown and HTML.
+    """Generate the weekly reliability report: subject, plain text and HTML.
 
-    After generation, archives the report to the memory store (if configured)
-    and triggers baseline computation. Loads the previous report to provide
-    context for the LLM narrative.
+    Collects the data, asks the LLM for the "Needs you" list (rules if it fails), renders layout A from one view
+    model, then archives the plain text and the data to the memory store (if configured) and computes baselines.
+    The previous archived report gives the LLM last week's context.
 
     Args:
         lookback_days: Number of days to look back. Defaults to settings value.
         max_narrative_retry_seconds: Wall-clock budget for retrying the LLM
-            narrative call on transient errors.  ``0`` = no retries.
-
-    Returns:
-        A GeneratedReport with .markdown and .html fields.
+            call on transient errors.  ``0`` = no retries.
     """
     settings = get_settings()
     days = lookback_days if lookback_days is not None else settings.report_lookback_days
 
     collected = await collect_report_data(days)
 
-    # Load previous report for narrative context (if memory configured)
-    previous_report = _load_previous_report()
-
-    narrative = await _generate_narrative(
-        collected,
-        previous_report=previous_report,
-        max_retry_seconds=max_narrative_retry_seconds,
-    )
-
     report_data = ReportData(
         generated_at=datetime.now(UTC).isoformat(),
         lookback_days=days,
-        alerts=collected.get("alerts"),  # type: ignore[typeddict-item]
-        slo_status=collected.get("slo_status"),  # type: ignore[typeddict-item]
-        tool_usage=collected.get("tool_usage"),  # type: ignore[typeddict-item]
-        cost=collected.get("cost"),  # type: ignore[typeddict-item]
-        loki_errors=collected.get("loki_errors"),  # type: ignore[typeddict-item]
-        backup_health=collected.get("backup_health"),  # type: ignore[typeddict-item]
-        narrative=narrative,
+        alerts=cast("AlertSummaryData | None", collected.get("alerts")),
+        slo_status=cast("SLOStatusData | None", collected.get("slo_status")),
+        cost=cast("CostData | None", collected.get("cost")),
+        loki_errors=cast("LokiErrorSummary | None", collected.get("loki_errors")),
+        backup_health=cast("BackupHealthData | None", collected.get("backup_health")),
+        needs_you=[],
+        needs_you_source="claude",
     )
 
-    markdown = format_report_markdown(report_data)
-    html = format_report_html(report_data)
+    previous_report = _load_previous_report()
+    items, source = await _generate_needs_you(report_data, previous_report, max_narrative_retry_seconds)
+    report_data["needs_you"] = [NeedsYouData(title=i.title, action=i.action) for i in items]
+    report_data["needs_you_source"] = source
+
+    view = build_view(report_data, timezone=settings.user_timezone, cost_warn_usd=settings.report_cost_warn_usd)
+    text = render_text(view)
+    html = render_html(view)
 
     # Archive report and compute baselines (non-blocking, best-effort)
-    _archive_report(report_data, markdown)
+    _archive_report(report_data, text)
     await _compute_post_report_baselines(days)
 
-    return GeneratedReport(markdown=markdown, html=html)
+    return GeneratedReport(markdown=text, html=html, subject=view.subject)
 
 
 def _load_previous_report() -> str | None:
@@ -1432,8 +1005,8 @@ def _load_previous_report() -> str | None:
         return None
 
 
-def _archive_report(report_data: ReportData, markdown: str) -> None:
-    """Save the report to the memory store (best-effort, never raises)."""
+def _archive_report(report_data: ReportData, text: str) -> None:
+    """Save the report's plain-text body and its data to the memory store (best-effort, never raises)."""
     try:
         from src.memory.store import (
             _extract_report_metrics,
@@ -1452,7 +1025,7 @@ def _archive_report(report_data: ReportData, markdown: str) -> None:
                 conn,
                 generated_at=report_data["generated_at"],
                 lookback_days=report_data["lookback_days"],
-                report_markdown=markdown,
+                report_markdown=text,
                 report_data=data_json,
                 active_alerts=int(metrics.get("active_alerts", 0)),
                 slo_failures=int(metrics.get("slo_failures", 0)),

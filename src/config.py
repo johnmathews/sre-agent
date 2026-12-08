@@ -88,8 +88,11 @@ class Settings(BaseSettings):
     report_recipient_email: str = ""
 
     # Report schedule (optional — empty = scheduler disabled)
-    report_schedule_cron: str = ""  # e.g. "0 8 * * 1" (Monday 8am)
+    # APScheduler 3 numbers cron weekdays from Monday = 0, so "1" is Tuesday; a day name ("tue") is unambiguous.
+    report_schedule_cron: str = ""  # e.g. "0 20 * * tue" (Tuesday 20:00)
     report_lookback_days: int = 7
+    # The weekly email's Claude cost row turns red when the week's spend across all apps is above this (USD).
+    report_cost_warn_usd: float = 50.0
 
     # Extra document directories for RAG ingestion (comma-separated absolute paths)
     extra_docs_dirs: str = ""

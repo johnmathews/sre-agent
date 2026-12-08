@@ -479,6 +479,7 @@ value between health checks remains at the last-known state.
 ## Report Generation Flow
 
 The weekly report is generated via direct API queries (not the LangChain agent) for determinism and cost efficiency.
+One LLM call writes the "Needs you" list; everything else is rendered from the data.
 
 ### On-demand (`POST /report`)
 
@@ -488,19 +489,23 @@ POST /report {lookback_days: 7}
        -> collect_report_data(lookback_days)
             -> asyncio.gather(
                  _collect_alert_summary(),   # Grafana API
-                 _collect_slo_status(),      # Prometheus (per-component availability)
-                 _collect_tool_usage(),      # Prometheus queries
-                 _collect_cost_data(),       # Prometheus queries
+                 _collect_slo_status(),      # Prometheus (per-component availability; NaN read as None)
+                 _collect_claude_cost(),     # Prometheus: gateway cost by app + the agent's own
                  _collect_loki_errors(),     # Loki (current + previous period + samples)
                  _collect_backup_health(),   # PBS API (if configured)
                )
-       -> _load_previous_report()              # Memory store (if configured)
-       -> _generate_narrative(collected, prev)  # Single LLM call (no retry for on-demand)
-       -> format_report_markdown(report_data)   # Pure function → markdown
-       -> format_report_html(report_data)       # Pure function → HTML email
-       -> _archive_report(report_data, md)      # Memory store (if configured)
+       -> ReportData(...)                       # collected data, needs_you empty
+       -> _load_previous_report()               # Memory store (if configured)
+       -> _generate_needs_you(report_data, prev)
+            -> _generate_narrative()            # One LLM call on _needs_you_input() (no retry for on-demand)
+            -> parse_needs_you(answer)          # JSON array → ≤ 3 NeedsYouItem, or None
+            -> rule_based_needs_you()           # when None: fixed rules, source "rules"
+       -> render.build_view(report_data, timezone, cost_warn_usd)   # one ReportView
+       -> render.render_text(view)              # plain text
+       -> render.render_html(view)              # HTML email, inline styles
+       -> _archive_report(report_data, text)    # Memory store (if configured)
        -> _compute_post_report_baselines(days)  # Prometheus → Memory (if configured)
-       -> return GeneratedReport(markdown, html)
+       -> return GeneratedReport(markdown=text, html, subject)
   -> send_report_email(result.markdown, result.html)  (if SMTP configured)
        # Sends multipart/alternative: HTML + plain-text fallback
   -> REPORTS_TOTAL.labels(trigger="manual", status="success").inc()
@@ -508,19 +513,31 @@ POST /report {lookback_days: 7}
   -> return ReportResponse(report=result.markdown, emailed=bool, timestamp=iso)
 ```
 
+`POST /report` does not pass `result.subject` yet, so an email it sends carries the generic subject.
+
 ### Scheduled (APScheduler)
 
 ```
 start_scheduler()  (called in FastAPI lifespan)
   -> CronTrigger.from_crontab(settings.report_schedule_cron, timezone=settings.user_timezone)
+       # weekday numbers count from Monday = 0: "0 20 * * 1" fires on Tuesday
   -> AsyncIOScheduler.add_job(_scheduled_report_job)
   -> _scheduled_report_job()  (fires on cron schedule)
        -> generate_report(max_narrative_retry_seconds=21600)
             -> _generate_narrative(..., max_retry_seconds=21600)
                  # Retries LLM call with exponential backoff (30s → 60s → ... → 1800s cap)
                  # on transient errors (429, 5xx, network) for up to 6 hours
-       -> send_report_email(result.markdown, result.html)  (if configured)
+       -> send_report_email(result.markdown, result.html, result.subject)  (if configured)
        -> REPORTS_TOTAL.labels(trigger="scheduled", status=...).inc()
+```
+
+### Preview (`make report-preview`)
+
+```
+scripts/run_report.py --preview DIR
+  -> generate_report()                       # live data, needs .env; no retry
+  -> write DIR/report-preview.html and DIR/report-preview.txt
+  -> print the subject                       # nothing is emailed
 ```
 
 ### Narrative Retry (Exponential Backoff)
@@ -531,16 +548,19 @@ rate limit, 5xx server error, or network failure, including the SDKs' own connec
 - **Initial delay:** 30 seconds
 - **Backoff factor:** 2x per retry (30s → 60s → 120s → 240s → ...)
 - **Max per-retry delay:** 1800 seconds (30 minutes)
-- **Scheduled reports:** 6-hour budget — the report is delayed rather than sent with "Narrative unavailable"
+- **Scheduled reports:** 6-hour budget — the report is delayed rather than sent with the rule-based list
 - **On-demand (`POST /report`):** No retry (budget = 0) — fails immediately to avoid blocking the HTTP request
 
-Non-retryable errors (401 auth, 400 bad request, etc.) fail immediately regardless of the budget.
+Non-retryable errors (401 auth, 400 bad request, etc.) fail immediately regardless of the budget. When the call fails
+for good, `_generate_narrative()` returns a string starting `Narrative unavailable`, `parse_needs_you()` reads it as no
+answer, and the rules write the list; the email says so.
 
 ### Collector Error Handling
 
 Each collector runs independently. If a collector raises (e.g., Prometheus is down),
-`asyncio.gather(return_exceptions=True)` catches it and stores `None` for that section. The report is always produced,
-with "data unavailable" placeholders for failed sections.
+`asyncio.gather(return_exceptions=True)` catches it and stores `None` for that section. The report is always produced:
+the section reads "No data" and its status-board row is grey. `_collect_claude_cost()` runs its two queries
+separately: if only one fails, the other's apps are kept and the failed source is named in the email.
 
 ## Upgrade Advisor Flows
 

@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weekly SRE email: mockup</title>
+<meta name="claude:search" content="A mockup comparing two layouts for a weekly infrastructure report email. Option A opens with a five-line colour-coded status board, option B with a red box of action items; both list log errors, backups, Claude cost and website traffic with small grey bar charts. Reads like an inbox preview of an ops digest.">
+<style>
+  /* Page chrome only. Everything inside .email uses inline styles, as the real email must (Gmail drops <style>). */
+  body { margin: 0; background: #e4e7ec; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #101828; }
+  .page { max-width: 1320px; margin: 0 auto; padding: 24px 16px 48px; }
+  .page > h1 { font-size: 22px; margin: 0 0 4px; }
+  .page > p { margin: 4px 0; font-size: 14px; color: #344054; max-width: 880px; line-height: 1.5; }
+  .opts { display: flex; gap: 24px; flex-wrap: wrap; margin-top: 20px; align-items: flex-start; }
+  .opt { flex: 1 1 600px; max-width: 640px; }
+  .opt > h2 { font-size: 15px; margin: 0 0 4px; }
+  .opt > p { font-size: 13px; color: #475467; margin: 0 0 10px; line-height: 1.45; }
+  .inbox { background: #fff; border: 1px solid #d0d5dd; border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 8px; }
+  .inbox b { font-weight: 600; }
+  .inbox span { color: #667085; }
+  .tag { display: inline-block; font-size: 11px; font-weight: 600; background: #101828; color: #fff; border-radius: 4px; padding: 1px 6px; margin-left: 6px; vertical-align: 1px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>Weekly SRE email: two layouts</h1>
+  <p>Content is the same in both: what needs you first, then errors, backups, Claude cost and site traffic. Only the layout differs. Errors, backups and cost are last week's real numbers (email of Tue 1 Dec), plus this week's real gateway cost. <b>Traffic numbers are samples</b>: counting started on 7 Dec.</p>
+  <p>Red means act on it, green means normal; nothing else is coloured. Traffic changes stay grey: fewer visitors is not something to fix. Bars are grey: they show size. No emoji.</p>
+
+  <div class="opts">
+
+  <!-- ===================== OPTION A ===================== -->
+  <div class="opt">
+    <h2>A. Status board, then detail <span class="tag">Recommended</span></h2>
+    <p>Five coloured lines at the top answer "is anything wrong?" without scrolling. Detail follows in short lists.</p>
+    <div class="inbox"><b>[SRE] Week 49: 2 things need you</b> <span>· Tue 8 Dec</span></div>
+
+    <div class="email" style="background:#ffffff;border:1px solid #d0d5dd;border-radius:8px;padding:24px 24px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#101828;font-size:15px;line-height:1.5;">
+      <div style="font-size:13px;color:#475467;margin:0 0 2px;">Weekly SRE report · Tue 8 Dec · covers Tue 1 – Tue 8 Dec</div>
+      <div style="font-size:22px;font-weight:700;margin:0 0 16px;">2 things need you</div>
+
+      <!-- Status board -->
+      <table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 20px;">
+        <tr><td style="width:14px;padding:6px 0;vertical-align:top;"><span style="display:inline-block;width:10px;height:10px;border-radius:5px;background:#d92d20;margin-top:5px;"></span></td>
+            <td style="padding:6px 8px;font-weight:600;width:110px;vertical-align:top;">Needs you</td>
+            <td style="padding:6px 0;color:#b42318;font-weight:600;">2 items, below</td></tr>
+        <tr style="border-top:1px solid #eaecf0;"><td style="padding:6px 0;vertical-align:top;"><span style="display:inline-block;width:10px;height:10px;border-radius:5px;background:#d92d20;margin-top:5px;"></span></td>
+            <td style="padding:6px 8px;font-weight:600;vertical-align:top;">Log errors</td>
+            <td style="padding:6px 0;">3,999 · <span style="color:#067647;font-weight:600;">down 53%</span> · <span style="color:#b42318;font-weight:600;">2 new sources</span></td></tr>
+        <tr style="border-top:1px solid #eaecf0;"><td style="padding:6px 0;vertical-align:top;"><span style="display:inline-block;width:10px;height:10px;border-radius:5px;background:#17b26a;margin-top:5px;"></span></td>
+            <td style="padding:6px 8px;font-weight:600;vertical-align:top;">Backups</td>
+            <td style="padding:6px 0;color:#067647;">18 of 18 fresh · PBS 50% full</td></tr>
+        <tr style="border-top:1px solid #eaecf0;"><td style="padding:6px 0;vertical-align:top;"><span style="display:inline-block;width:10px;height:10px;border-radius:5px;background:#17b26a;margin-top:5px;"></span></td>
+            <td style="padding:6px 8px;font-weight:600;vertical-align:top;">Claude cost</td>
+            <td style="padding:6px 0;">$37.34 this week · <span style="color:#067647;">well inside the $200 monthly limit</span></td></tr>
+        <tr style="border-top:1px solid #eaecf0;"><td style="padding:6px 0;vertical-align:top;"><span style="display:inline-block;width:10px;height:10px;border-radius:5px;background:#98a2b3;margin-top:5px;"></span></td>
+            <td style="padding:6px 8px;font-weight:600;vertical-align:top;">Site traffic</td>
+            <td style="padding:6px 0;">214 visitors · up 12% · busiest: blog</td></tr>
+      </table>
+
+      <!-- Needs you -->
+      <div style="font-size:17px;font-weight:700;margin:0 0 6px;">Needs you</div>
+      <ol style="margin:0 0 20px;padding-left:20px;">
+        <li style="margin:0 0 6px;"><b>Library can't reach Claude.</b> Its login was rejected on Fri 27 Nov, and Ask has failed since. Log in again on the documents host (library <code style="font-size:13px;background:#f2f4f7;padding:0 4px;border-radius:3px;">docs/llm-backends.md</code> §5.1).</li>
+        <li style="margin:0;"><b>Immich frame proxy can't reach Immich.</b> 761 "connection refused" errors, new this week. Check that immich-server answers on its port.</li>
+      </ol>
+
+      <!-- Errors -->
+      <div style="font-size:17px;font-weight:700;margin:0 0 6px;">Log errors <span style="font-size:14px;font-weight:400;color:#475467;">3,999, last week 8,471</span></div>
+      <table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 4px;">
+        <tr><td style="padding:3px 0;width:150px;">onecli</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:100%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;width:52px;">1,115</td><td style="padding:3px 0 3px 10px;text-align:right;width:58px;color:#b42318;">+266</td></tr>
+        <tr><td style="padding:3px 0;">alloy</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:73%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;">814</td><td style="padding:3px 0 3px 10px;text-align:right;color:#067647;">−49</td></tr>
+        <tr><td style="padding:3px 0;">immichframe-proxy</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:68%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;">761</td><td style="padding:3px 0 3px 10px;text-align:right;color:#b42318;font-weight:600;">new</td></tr>
+        <tr><td style="padding:3px 0;">slskd</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:34%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;">384</td><td style="padding:3px 0 3px 10px;text-align:right;color:#067647;">−1,143</td></tr>
+        <tr><td style="padding:3px 0;">library-webserver</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:16%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;">182</td><td style="padding:3px 0 3px 10px;text-align:right;color:#b42318;font-weight:600;">new</td></tr>
+      </table>
+      <div style="font-size:13px;color:#475467;margin:0 0 20px;">+ 25 more services, 743 errors. Biggest drop: immich-server, 3,440 → 98.</div>
+
+      <!-- Backups -->
+      <div style="font-size:17px;font-weight:700;margin:0 0 6px;">Backups</div>
+      <ul style="margin:0 0 20px;padding-left:20px;">
+        <li><span style="color:#067647;font-weight:600;">All 18 fresh</span> (14 containers, 4 VMs), newest under 24 hours old.</li>
+        <li>PBS datastore 489 of 983 GB (50%).</li>
+      </ul>
+
+      <!-- Cost -->
+      <div style="font-size:17px;font-weight:700;margin:0 0 6px;">Claude cost <span style="font-size:14px;font-weight:400;color:#475467;">$37.34 this week</span></div>
+      <table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 4px;">
+        <tr><td style="padding:3px 0;width:150px;">journal</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:100%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;width:70px;">$35.54</td></tr>
+        <tr><td style="padding:3px 0;">sre-agent</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:5%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;">$1.74</td></tr>
+        <tr><td style="padding:3px 0;">library</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:1%;border-radius:2px;"></div></td><td style="padding:3px 0;text-align:right;">$0.06</td></tr>
+      </table>
+      <div style="font-size:13px;color:#475467;margin:0 0 20px;">API list prices. December so far: $35.89 through the gateway.</div>
+
+      <!-- Traffic -->
+      <div style="font-size:17px;font-weight:700;margin:0 0 6px;">Site traffic <span style="font-size:14px;font-weight:400;color:#475467;">sample numbers</span></div>
+      <table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 6px;">
+        <tr style="color:#475467;font-size:12px;"><td style="padding:2px 0;">Site</td><td></td><td style="text-align:right;padding:2px 0;">Visitors</td><td style="text-align:right;padding:2px 0 2px 10px;">Pages</td><td style="text-align:right;padding:2px 0 2px 10px;">vs last</td></tr>
+        <tr><td style="padding:3px 0;width:110px;">blog</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:100%;border-radius:2px;"></div></td><td style="text-align:right;width:56px;">96</td><td style="text-align:right;padding-left:10px;width:46px;">171</td><td style="text-align:right;padding-left:10px;width:52px;color:#475467;">+18%</td></tr>
+        <tr><td style="padding:3px 0;">apps</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:44%;border-radius:2px;"></div></td><td style="text-align:right;">42</td><td style="text-align:right;padding-left:10px;">58</td><td style="text-align:right;padding-left:10px;color:#475467;">+31%</td></tr>
+        <tr><td style="padding:3px 0;">parkahead</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:30%;border-radius:2px;"></div></td><td style="text-align:right;">29</td><td style="text-align:right;padding-left:10px;">40</td><td style="text-align:right;padding-left:10px;color:#475467;">new</td></tr>
+        <tr><td style="padding:3px 0;">timer</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:19%;border-radius:2px;"></div></td><td style="text-align:right;">18</td><td style="text-align:right;padding-left:10px;">33</td><td style="text-align:right;padding-left:10px;color:#475467;">−10%</td></tr>
+        <tr><td style="padding:3px 0;">tracker</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:12%;border-radius:2px;"></div></td><td style="text-align:right;">11</td><td style="text-align:right;padding-left:10px;">19</td><td style="text-align:right;padding-left:10px;color:#475467;">±0</td></tr>
+        <tr><td style="padding:3px 0;">sre</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:8%;border-radius:2px;"></div></td><td style="text-align:right;">8</td><td style="text-align:right;padding-left:10px;">12</td><td style="text-align:right;padding-left:10px;color:#475467;">+3</td></tr>
+        <tr><td style="padding:3px 0;">finances, journal, library</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:10%;border-radius:2px;"></div></td><td style="text-align:right;">10</td><td style="text-align:right;padding-left:10px;">22</td><td style="text-align:right;padding-left:10px;color:#475467;">±0</td></tr>
+      </table>
+      <ul style="margin:0 0 6px;padding-left:20px;font-size:14px;">
+        <li><b>Came from:</b> google.com 38, apps page 21, github.com 9, linkedin.com 6.</li>
+      </ul>
+      <div style="font-size:12px;color:#475467;margin:0 0 20px;line-height:1.45;">The sites behind Traefik are counted from its access log; the blog and Parkahead from Cloudflare Web Analytics, which misses visitors with ad blockers. Your home connection is left out of both.</div>
+
+      <div style="border-top:1px solid #eaecf0;padding-top:10px;font-size:12px;color:#667085;">
+        Also: 14 image updates pending, in Monday's advisor digest. ·
+        <a href="#" style="color:#344054;">Grafana</a> · <a href="#" style="color:#344054;">Site visitors</a><br>
+        Sent by the SRE agent's weekly report (sre-agent on the infra VM).
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== OPTION B ===================== -->
+  <div class="opt">
+    <h2>B. Sections only, shorter</h2>
+    <p>No status board: "Needs you", then one heading per area with a coloured one-line verdict and at most three bullets. No bars except traffic.</p>
+    <div class="inbox"><b>[SRE] Week 49: 2 things need you</b> <span>· Tue 8 Dec</span></div>
+
+    <div class="email" style="background:#ffffff;border:1px solid #d0d5dd;border-radius:8px;padding:24px 24px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#101828;font-size:15px;line-height:1.5;">
+      <div style="font-size:13px;color:#475467;margin:0 0 2px;">Weekly SRE report · Tue 8 Dec · covers Tue 1 – Tue 8 Dec</div>
+
+      <div style="border-left:4px solid #d92d20;background:#fef3f2;padding:10px 14px;margin:8px 0 20px;border-radius:0 6px 6px 0;">
+        <div style="font-size:17px;font-weight:700;color:#b42318;margin:0 0 4px;">2 things need you</div>
+        <ol style="margin:0;padding-left:20px;">
+          <li style="margin:0 0 4px;"><b>Library can't reach Claude</b> since Fri 27 Nov: log in again on the documents host.</li>
+          <li><b>Immich frame proxy can't reach Immich</b>: 761 errors, new this week.</li>
+        </ol>
+      </div>
+
+      <div style="font-size:17px;font-weight:700;margin:0 0 2px;">Log errors</div>
+      <div style="margin:0 0 4px;"><span style="color:#067647;font-weight:600;">3,999, down 53%</span> on last week's 8,471.</div>
+      <ul style="margin:0 0 18px;padding-left:20px;">
+        <li><b>New:</b> immichframe-proxy 761, library-webserver 182.</li>
+        <li><b>Up:</b> onecli 1,115 (<span style="color:#b42318;">+266</span>), radarr 143 (<span style="color:#b42318;">+102</span>).</li>
+        <li><b>Down:</b> immich-server 98 (<span style="color:#067647;">−3,342</span>), slskd 384 (<span style="color:#067647;">−1,143</span>).</li>
+      </ul>
+
+      <div style="font-size:17px;font-weight:700;margin:0 0 2px;">Backups</div>
+      <div style="margin:0 0 18px;"><span style="color:#067647;font-weight:600;">All 18 fresh.</span> PBS 50% full.</div>
+
+      <div style="font-size:17px;font-weight:700;margin:0 0 2px;">Claude cost</div>
+      <div style="margin:0 0 18px;"><span style="color:#067647;font-weight:600;">$37.34 this week</span>, $35.89 so far in December. Journal $35.54, sre-agent $1.74, library $0.06.</div>
+
+      <div style="font-size:17px;font-weight:700;margin:0 0 2px;">Site traffic <span style="font-size:14px;font-weight:400;color:#475467;">sample numbers</span></div>
+      <div style="margin:0 0 6px;"><b>214 visitors</b>, up 12%. Most from google.com (38) and the apps page (21).</div>
+      <table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;margin:0 0 6px;">
+        <tr><td style="padding:3px 0;width:110px;">blog</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:100%;border-radius:2px;"></div></td><td style="text-align:right;width:40px;">96</td></tr>
+        <tr><td style="padding:3px 0;">apps</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:44%;border-radius:2px;"></div></td><td style="text-align:right;">42</td></tr>
+        <tr><td style="padding:3px 0;">parkahead</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:30%;border-radius:2px;"></div></td><td style="text-align:right;">29</td></tr>
+        <tr><td style="padding:3px 0;">timer</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:19%;border-radius:2px;"></div></td><td style="text-align:right;">18</td></tr>
+        <tr><td style="padding:3px 0;">other 6 apps</td><td style="padding:3px 8px;"><div style="background:#98a2b3;height:10px;width:30%;border-radius:2px;"></div></td><td style="text-align:right;">29</td></tr>
+      </table>
+      <div style="font-size:12px;color:#475467;margin:0 0 18px;">Visitors = different IP addresses. Blog and Parkahead from Cloudflare; the rest from the Traefik log. Home left out.</div>
+
+      <div style="border-top:1px solid #eaecf0;padding-top:10px;font-size:12px;color:#667085;">
+        Also: 14 image updates pending (advisor digest).<br>
+        Sent by the SRE agent's weekly report (sre-agent on the infra VM).
+      </div>
+    </div>
+  </div>
+
+  </div>
+</div>
+</body>
+</html>

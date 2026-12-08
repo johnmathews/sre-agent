@@ -578,63 +578,105 @@ cross-tool (1), diagnostic (1), elapsed time (1). Cases are YAML files in `src/e
 
 ## Weekly Reliability Report
 
-Phase 6 adds a scheduled weekly report that summarizes alerts, SLO status, tool usage, costs, and log errors.
+A weekly email to John, short enough to read on a phone: what needs him first, then log errors, backups, every app's
+Claude cost and site traffic. Layout A of `docs/mockups/261208-weekly-email/`, chosen by John on
+2026-12-08.
 
-### Design: Direct Query + LLM Summarization
+### Design: Direct Query + a Narrow LLM Call
 
 The report module queries APIs **directly** (not through the LangChain agent) because:
 
-- **Deterministic** — every section is always populated (partial data on failure, never empty)
-- **Cheaper** — one LLM call for the narrative summary vs many agent tool calls
-- **Faster and testable** — structured data collection with a single narrative generation step
+- **Deterministic** — every section is always rendered (partial data on failure, never empty)
+- **Cheaper** — one LLM call vs many agent tool calls
+- **Faster and testable** — structured data collection, pure rendering
+
+The LLM's only job is the "Needs you" list: at most three items, each a title (what is wrong) and an action (what
+John should do), returned as a JSON array. It is told not to write counts, percentages, costs or dates. **Every number
+in the email comes from the collected data.** When the call fails for good or the answer is not a usable array, fixed
+rules write the list instead (stale backups, a datastore above 85%, firing alerts other than image updates, services
+logging errors for the first time with at least 10 of them, agent components below 99.5% availability) and the email
+says so in one grey line.
 
 ### Data Flow
 
 ```
 collect_report_data(lookback_days)
   |
-  +-- _collect_alert_summary()      → Grafana API (rules + active alerts)
+  +-- _collect_alert_summary()      → Grafana API (rule count + firing alerts by name)
   +-- _collect_slo_status()         → Prometheus (p95, tool success, LLM errors, per-component availability)
-  +-- _collect_tool_usage()         → Prometheus (tool calls by name, errors)
-  +-- _collect_cost_data()          → Prometheus (tokens, estimated cost)
+  +-- _collect_claude_cost()        → Prometheus (llm_gateway_cost_usd_total by app + the agent's own counter)
   +-- _collect_loki_errors()        → Loki (errors by service + week-over-week delta + error samples)
   +-- _collect_backup_health()      → PBS (datastore usage + backup freshness)
   |
   v
-_load_previous_report()             → Memory store (previous report for context, if configured)
+_load_previous_report()             → Memory store (last week's text, for the LLM's context)
   |
   v
-_generate_narrative(collected_data)  → Single LLM call for executive summary
-  |                                    (exponential backoff on 429/5xx/network errors;
-  |                                     scheduled: up to 6h retry budget, on-demand: no retry)
+_generate_needs_you(report_data)    → _generate_narrative(): one LLM call on _needs_you_input(), a compact slice
+  |                                   (no image-update alerts, NaN removed); parse_needs_you() reads the JSON;
+  |                                   rule_based_needs_you() when it fails. Exponential backoff on 429/5xx/network;
+  |                                   scheduled: up to 6h retry budget, on-demand: no retry
   v
-format_report_markdown(report_data)  → Markdown with 7 sections
-format_report_html(report_data)      → HTML email with inline CSS
+render.build_view(report_data)      → one ReportView (pure: no I/O, no settings)
+render.render_text(view)            → plain text (multipart fallback, archive, make report)
+render.render_html(view)            → HTML email, inline styles only
   |
   v
-_archive_report()                    → Memory store (auto-save, if configured)
+_archive_report(report_data, text)   → Memory store (plain text + data JSON, if configured)
 _compute_post_report_baselines()     → Memory store (metric baselines, if configured)
 ```
 
 All collectors run concurrently via `asyncio.gather()`, each wrapped in try/except. A collector failure produces `None`
-for that section — the report is always generated, even with partial data.
+for that section, which then reads "No data" — the report is always generated, even with partial data.
 
 ### Report Sections
 
-1. **Executive Summary** — LLM-generated bullet points (references previous report if available)
-2. **Alert Summary** — total rules, active alerts, severity breakdown
-3. **SLO Status** — table with target/actual/pass-fail for each SLI + per-component availability
-4. **Tool Usage** — table with per-tool call counts and error rates (active tools only)
-5. **Cost & Token Usage** — prompt/completion tokens and estimated USD
-6. **Log Error Summary** — error counts by service with week-over-week delta and error samples (if Loki configured)
-7. **Backup Health** — datastore usage and backup freshness with stale backup alerts (if PBS configured)
+1. **Title and meta line** — `2 things need you` (or `1 thing needs you`, `Nothing needs you`); the report date and
+   the period it covers in `USER_TIMEZONE`, e.g. "Tue 8 Dec · covers Tue 1 – Tue 8 Dec".
+2. **Status board** — five rows with a coloured dot: red = act on it, green = normal, grey = neutral or no data.
+   - Needs you: red with the item count, green "nothing".
+   - Log errors: red when a new source appeared (no errors last week, at least 10 this week) or the total rose more
+     than 25% on last week; green otherwise.
+   - Backups: red when any group is stale (older than 24 h) or a PBS datastore is above 85% full; green otherwise.
+   - Claude cost: red when the week's total across all apps is above `REPORT_COST_WARN_USD` (default $50).
+   - Site traffic: always grey (fewer visitors is nothing to fix); "not yet available" until a traffic collector
+     fills it.
+3. **Needs you** — the numbered list (LLM or rules).
+4. **Log errors** — the top 5 services with grey bars scaled to the largest, the count and the change on last week
+   (red when up, green when down, bold red "new"), then "+ N more services, M errors" and the biggest drop outside
+   the top 5.
+5. **Backups** — all fresh (by type) or the stale groups in red; each PBS datastore's use.
+6. **Claude cost** — per app, largest first, grey bars, the total in the heading. The LLM gateway's
+   `sum by (app) (increase(llm_gateway_cost_usd_total[7d]))` plus the agent's own
+   `sre_assistant_llm_estimated_cost_dollars_total` as `sre-agent` (the agent does not call through the gateway). Apps
+   under half a cent are left out; token counts are not shown. If one of the two queries fails, the other is kept and
+   the missing source is named.
+7. **Site traffic** — one grey line, "not yet available", until a collector fills it. `render.TrafficData` is the slot a traffic collector fills (per-site
+   visitors, page loads, last week, source; totals; referrers); the module docstring of `src/report/render.py` is the
+   contract.
+8. **Footer** — "N image updates pending, in Monday's advisor digest." when Grafana's image-update rules (`Container
+   image stale`, `App update available`; `render.IMAGE_UPDATE_RULES`) are firing, then the sent-by line. Those alerts
+   are never listed as faults or given to the LLM.
+
+The SLO and tool-usage tables are no longer in the email: the agent's SLIs feed the "Needs you" input instead, where a
+component counts as degraded below 99.95% (`render.DEGRADED_AVAILABILITY`). NaN and infinite values from Prometheus
+(for example a p95 over a week with no `/ask` requests) are read as missing.
 
 ### Delivery
 
-- **On-demand** — `POST /report` endpoint returns markdown + optional email delivery
-- **Scheduled** — APScheduler `AsyncIOScheduler` with configurable cron expression (`REPORT_SCHEDULE_CRON`, evaluated in `USER_TIMEZONE`)
-- **CLI** — `make report` prints markdown to stdout
-- **Email** — multipart/alternative (HTML + plain-text fallback) via Gmail SMTP with STARTTLS (if `SMTP_*` configured). HTML uses inline CSS for email-client compatibility with styled tables, colored PASS/FAIL badges, and delta indicators.
+- **Subject** — `Week <ISO week>: N things need you` or `Week <n>: nothing needs you`, from `GeneratedReport.subject`;
+  `send_report_email` adds the `[SRE]` prefix once.
+- **On-demand** — `POST /report` returns the plain text and, when SMTP is set, emails the report with the same
+  subject as the scheduled one
+- **Scheduled** — APScheduler `AsyncIOScheduler` with a cron expression (`REPORT_SCHEDULE_CRON`, evaluated in
+  `USER_TIMEZONE`). Production's `0 20 * * 1` fires on **Tuesday** 20:00: APScheduler 3's `from_crontab` numbers
+  weekdays from Monday = 0, unlike cron. A day name (`0 20 * * tue`) means the same in both and avoids the ambiguity.
+  John keeps the Tuesday send (2026-12-08).
+- **CLI** — `make report` prints the plain text to stdout; `make report-preview` writes `report-preview.html` and
+  `report-preview.txt` into the checkout from live data (needs `.env`) and prints the subject. Neither sends email.
+- **Email** — multipart/alternative (HTML + plain-text fallback) via Gmail SMTP with STARTTLS (if `SMTP_*`
+  configured). The HTML uses inline styles only: Gmail drops `<style>` blocks and CSS variables, and a test checks
+  that neither appears.
 
 ### Metrics
 

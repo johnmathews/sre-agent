@@ -1,7 +1,9 @@
 """Integration tests for the report module — mocked HTTP via respx."""
 
+import json
+from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -9,12 +11,12 @@ import respx
 
 from src.report.email import send_report_email
 from src.report.generator import (
+    GeneratedReport,
     _collect_alert_summary,
     _collect_backup_health,
-    _collect_cost_data,
+    _collect_claude_cost,
     _collect_loki_errors,
     _collect_slo_status,
-    _collect_tool_usage,
     collect_report_data,
     generate_report,
 )
@@ -111,6 +113,19 @@ class TestCollectSloStatus:
         assert result["availability"] == pytest.approx(0.995)
 
     @respx.mock
+    async def test_nan_p95_is_none(self, mock_settings: Any) -> None:
+        """No /ask requests in the window: histogram_quantile answers NaN, which must not reach the email (F3)."""
+        respx.get("http://prometheus.test:9090/api/v1/query").mock(
+            return_value=httpx.Response(200, json=_prom_response([{"metric": {}, "value": [1708300000, "NaN"]}]))
+        )
+
+        result = await _collect_slo_status(7)
+
+        assert result["p95_latency_seconds"] is None
+        assert result["availability"] is None
+        assert result.get("component_availability") == {}
+
+    @respx.mock
     async def test_prometheus_down_raises(self, mock_settings: Any) -> None:
         respx.get("http://prometheus.test:9090/api/v1/query").mock(return_value=httpx.Response(503))
 
@@ -118,44 +133,75 @@ class TestCollectSloStatus:
             await _collect_slo_status(7)
 
 
-class TestCollectToolUsage:
+GATEWAY_QUERY = "sum by (app) (increase(llm_gateway_cost_usd_total[7d]))"
+AGENT_QUERY = "sum(increase(sre_assistant_llm_estimated_cost_dollars_total[7d]))"
+
+
+def _cost_prometheus(gateway: httpx.Response, agent: httpx.Response) -> Any:
+    """Answer the two cost queries by their PromQL; anything else is a test failure."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        query = request.url.params["query"]
+        if query == GATEWAY_QUERY:
+            return gateway
+        if query == AGENT_QUERY:
+            return agent
+        raise AssertionError(f"unexpected query {query}")
+
+    return answer
+
+
+class TestCollectClaudeCost:
     @respx.mock
-    async def test_success(self, mock_settings: Any) -> None:
+    async def test_per_app_plus_the_agent(self, mock_settings: Any) -> None:
         respx.get("http://prometheus.test:9090/api/v1/query").mock(
-            side_effect=[
+            side_effect=_cost_prometheus(
                 httpx.Response(
                     200,
-                    json=_prom_response(
-                        _prom_by_label("tool_name", {"prometheus_query": 100.0, "grafana_alerts": 50.0})
-                    ),
+                    json=_prom_response(_prom_by_label("app", {"journal": 35.5401, "library": 0.06, "timer": 0.004})),
                 ),
-                httpx.Response(200, json=_prom_response(_prom_by_label("tool_name", {"prometheus_query": 3.0}))),
-            ]
+                httpx.Response(200, json=_prom_response(_prom_scalar(1.74))),
+            )
         )
 
-        result = await _collect_tool_usage(7)
+        result = await _collect_claude_cost(7)
 
-        assert result["tool_calls"] == {"prometheus_query": 100, "grafana_alerts": 50}
-        assert result["tool_errors"] == {"prometheus_query": 3}
+        assert result["by_app"] == {"journal": pytest.approx(35.5401), "library": 0.06, "sre-agent": 1.74}
+        assert result["estimated_cost_usd"] == pytest.approx(37.3401)
+        assert "missing" not in result
 
-
-class TestCollectCostData:
     @respx.mock
-    async def test_success(self, mock_settings: Any) -> None:
-        respx.get("http://prometheus.test:9090/api/v1/query").mock(
-            side_effect=[
-                httpx.Response(200, json=_prom_response(_prom_scalar(40000.0))),  # prompt
-                httpx.Response(200, json=_prom_response(_prom_scalar(10000.0))),  # completion
-                httpx.Response(200, json=_prom_response(_prom_scalar(0.085))),  # cost
-            ]
+    async def test_window_follows_the_lookback(self, mock_settings: Any) -> None:
+        route = respx.get("http://prometheus.test:9090/api/v1/query").mock(
+            return_value=httpx.Response(200, json=_prom_response([]))
         )
 
-        result = await _collect_cost_data(7)
+        result = await _collect_claude_cost(14)
 
-        assert result["prompt_tokens"] == 40000
-        assert result["completion_tokens"] == 10000
-        assert result["total_tokens"] == 50000
-        assert result["estimated_cost_usd"] == 0.085
+        queries = sorted(call.request.url.params["query"] for call in route.calls)
+        assert queries == [GATEWAY_QUERY.replace("7d", "14d"), AGENT_QUERY.replace("7d", "14d")]
+        assert result["by_app"] == {}
+        assert result["estimated_cost_usd"] == 0.0
+
+    @respx.mock
+    async def test_gateway_failure_keeps_the_agent(self, mock_settings: Any) -> None:
+        respx.get("http://prometheus.test:9090/api/v1/query").mock(
+            side_effect=_cost_prometheus(
+                httpx.Response(503), httpx.Response(200, json=_prom_response(_prom_scalar(1.5)))
+            )
+        )
+
+        result = await _collect_claude_cost(7)
+
+        assert result["by_app"] == {"sre-agent": 1.5}
+        assert result.get("missing") == ["LLM gateway"]
+
+    @respx.mock
+    async def test_both_fail_raises(self, mock_settings: Any) -> None:
+        respx.get("http://prometheus.test:9090/api/v1/query").mock(return_value=httpx.Response(503))
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await _collect_claude_cost(7)
 
 
 def _loki_vector(entries: dict[str, float]) -> dict[str, object]:
@@ -340,9 +386,9 @@ class TestCollectReportData:
         data = await collect_report_data(7)
 
         # All should be None due to failures, not crash
+        assert set(data) == {"alerts", "slo_status", "cost", "loki_errors", "backup_health"}
         assert data["alerts"] is None
         assert data["slo_status"] is None
-        assert data["tool_usage"] is None
         assert data["cost"] is None
         assert data["loki_errors"] is None
         assert data["backup_health"] is None
@@ -353,77 +399,181 @@ class TestCollectReportData:
 # ---------------------------------------------------------------------------
 
 
+def _mock_backends_up() -> None:
+    """Every backend answers: one firing fault alert, flat Prometheus values, no log errors, no backups."""
+    respx.get("http://grafana.test:3000/api/v1/provisioning/alert-rules").mock(
+        return_value=httpx.Response(200, json=[{"uid": "1"}, {"uid": "2"}])
+    )
+    respx.get("http://grafana.test:3000/api/alertmanager/grafana/api/v2/alerts/groups").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "alerts": [
+                        {"labels": {"alertname": "HighCPU"}, "status": {"state": "active"}},
+                        {"labels": {"alertname": "Container image stale"}, "status": {"state": "active"}},
+                    ]
+                }
+            ],
+        )
+    )
+    respx.get("http://prometheus.test:9090/api/v1/query").mock(
+        return_value=httpx.Response(200, json=_prom_response(_prom_scalar(1.0)))
+    )
+    respx.get("http://loki.test:3100/loki/api/v1/query").mock(
+        return_value=httpx.Response(200, json={"status": "success", "data": {"resultType": "vector", "result": []}})
+    )
+    respx.get("https://pbs.test:8007/api2/json/status/datastore-usage").mock(
+        return_value=httpx.Response(200, json={"data": []})
+    )
+
+
+def _mock_backends_down() -> None:
+    respx.get("http://grafana.test:3000/api/v1/provisioning/alert-rules").mock(return_value=httpx.Response(503))
+    respx.get("http://prometheus.test:9090/api/v1/query").mock(return_value=httpx.Response(503))
+    respx.get("http://loki.test:3100/loki/api/v1/query").mock(return_value=httpx.Response(503))
+    respx.get("https://pbs.test:8007/api2/json/status/datastore-usage").mock(return_value=httpx.Response(503))
+
+
+def _fake_llm(content: str) -> MagicMock:
+    """A ChatOpenAI stand-in whose ainvoke answers *content* and records the messages it was sent."""
+    response = MagicMock()
+    response.content = content
+    llm = MagicMock()
+    llm.ainvoke = AsyncMock(return_value=response)
+    return llm
+
+
 class TestGenerateReport:
     @respx.mock
     async def test_full_report_generation(self, mock_settings: Any) -> None:
-        """Full pipeline: mock all APIs + LLM, verify markdown output."""
-        # Alert rules
-        respx.get("http://grafana.test:3000/api/v1/provisioning/alert-rules").mock(
-            return_value=httpx.Response(200, json=[{"uid": "1"}])
-        )
-        respx.get("http://grafana.test:3000/api/alertmanager/grafana/api/v2/alerts/groups").mock(
-            return_value=httpx.Response(200, json=[])
-        )
-        # Prometheus (SLO + tool usage + cost = 3+2+3 = 8 calls)
-        respx.get("http://prometheus.test:9090/api/v1/query").mock(
-            return_value=httpx.Response(200, json=_prom_response(_prom_scalar(1.0)))
-        )
-        # Loki (current + previous period)
-        respx.get("http://loki.test:3100/loki/api/v1/query").mock(
-            return_value=httpx.Response(200, json={"status": "success", "data": {"resultType": "vector", "result": []}})
-        )
-        # PBS
-        respx.get("https://pbs.test:8007/api2/json/status/datastore-usage").mock(
-            return_value=httpx.Response(200, json={"data": []})
-        )
-
-        # Mock LLM
-        with patch("src.agent.llm.ChatOpenAI") as mock_llm_cls:
-            mock_llm = MagicMock()
-            mock_response = MagicMock()
-            mock_response.content = "Test narrative summary."
-            mock_llm.ainvoke = MagicMock(return_value=mock_response)
-
-            async def fake_ainvoke(*args: Any, **kwargs: Any) -> Any:
-                return mock_response
-
-            mock_llm.ainvoke = fake_ainvoke
-            mock_llm_cls.return_value = mock_llm
-
+        """Full pipeline: the LLM's JSON becomes the Needs you list; the subject and both bodies follow."""
+        _mock_backends_up()
+        items = [{"title": "HighCPU is firing on the media VM.", "action": "Check what is using the CPU."}]
+        llm = _fake_llm(json.dumps(items))
+        with patch("src.agent.llm.ChatOpenAI", return_value=llm):
             result = await generate_report(7)
 
-        assert "# Weekly Reliability Report" in result.markdown
-        assert "Test narrative summary." in result.markdown
-        assert "## Alert Summary" in result.markdown
-        assert "## SLO Status" in result.markdown
-        # HTML output also generated
-        assert "<!DOCTYPE html>" in result.html
-        assert "Test narrative summary." in result.html
+        assert isinstance(result, GeneratedReport)
+        assert result.subject.endswith(": 1 thing needs you")
+        assert result.subject.startswith("Week ")
+        assert result.markdown.startswith("# 1 thing needs you")
+        assert "HighCPU is firing on the media VM." in result.markdown
+        assert "1 image updates pending" not in result.markdown
+        assert "1 image update pending, in Monday's advisor digest." in result.markdown
+        assert result.html.startswith("<!DOCTYPE html>")
+        assert "HighCPU is firing on the media VM." in result.html
+        # The LLM gets the compact input, without the image-update alert.
+        prompt = llm.ainvoke.await_args.args[0][1].content
+        assert '"HighCPU": 1' in prompt
+        assert "Container image stale" not in prompt
+        assert "JSON" in prompt
+
+    @respx.mock
+    async def test_llm_garbage_falls_back_to_rules(self, mock_settings: Any) -> None:
+        _mock_backends_up()
+        with patch("src.agent.llm.ChatOpenAI", return_value=_fake_llm("All good this week!")):
+            result = await generate_report(7)
+
+        assert "Grafana alert firing: HighCPU." in result.markdown
+        assert "Claude could not write this list; it comes from fixed rules." in result.markdown
+        assert result.subject.endswith(": 1 thing needs you")
+
+    @respx.mock
+    async def test_llm_failure_falls_back_to_rules(self, mock_settings: Any) -> None:
+        _mock_backends_up()
+        llm = MagicMock()
+        llm.ainvoke = AsyncMock(side_effect=ValueError("bad request"))
+        with patch("src.agent.llm.ChatOpenAI", return_value=llm):
+            result = await generate_report(7)
+
+        assert "Grafana alert firing: HighCPU." in result.markdown
+        assert "fixed rules" in result.html
 
     @respx.mock
     async def test_report_with_all_services_down(self, mock_settings: Any) -> None:
-        """Even when all APIs fail, a report is still produced."""
-        respx.get("http://grafana.test:3000/api/v1/provisioning/alert-rules").mock(return_value=httpx.Response(503))
-        respx.get("http://prometheus.test:9090/api/v1/query").mock(return_value=httpx.Response(503))
-        respx.get("http://loki.test:3100/loki/api/v1/query").mock(return_value=httpx.Response(503))
-        respx.get("https://pbs.test:8007/api2/json/status/datastore-usage").mock(return_value=httpx.Response(503))
-
-        with patch("src.agent.llm.ChatOpenAI") as mock_llm_cls:
-            mock_llm = MagicMock()
-            mock_response = MagicMock()
-            mock_response.content = "All data sources were unavailable."
-
-            async def fake_ainvoke(*args: Any, **kwargs: Any) -> Any:
-                return mock_response
-
-            mock_llm.ainvoke = fake_ainvoke
-            mock_llm_cls.return_value = mock_llm
-
+        """Even when all APIs fail, a report is still produced, and says what is missing."""
+        _mock_backends_down()
+        with patch("src.agent.llm.ChatOpenAI", return_value=_fake_llm("[]")):
             result = await generate_report(7)
 
-        assert "# Weekly Reliability Report" in result.markdown
-        assert "Alert data unavailable" in result.markdown
-        assert "SLO data unavailable" in result.markdown
+        assert result.markdown.startswith("# Nothing needs you")
+        assert result.subject.endswith(": nothing needs you")
+        assert "No data: Loki did not answer or is not configured." in result.markdown
+        assert "No data: Prometheus did not answer." in result.markdown
+
+    @respx.mock
+    async def test_archives_the_text_body_and_the_data(self, mock_settings: Any) -> None:
+        _mock_backends_up()
+        with (
+            patch("src.agent.llm.ChatOpenAI", return_value=_fake_llm("[]")),
+            patch("src.report.generator._archive_report") as archive,
+        ):
+            result = await generate_report(7)
+
+        data, text = archive.call_args.args
+        assert text == result.markdown
+        assert data["needs_you"] == []
+        assert data["needs_you_source"] == "claude"
+        assert data["alerts"]["active_alerts"] == 2
+
+
+class TestScheduledJob:
+    async def test_job_sends_the_reports_subject(self, mock_settings: Any) -> None:
+        import src.report.scheduler as sched_mod
+
+        report = GeneratedReport(markdown="# x", html="<p>x</p>", subject="Week 50: nothing needs you")
+        with (
+            patch.object(sched_mod, "generate_report", AsyncMock(return_value=report)) as generate,
+            patch.object(sched_mod, "send_report_email", return_value=True) as send,
+        ):
+            await sched_mod._scheduled_report_job()
+
+        assert generate.await_args.kwargs == {"max_narrative_retry_seconds": 21_600}
+        send.assert_called_once_with("# x", "<p>x</p>", "Week 50: nothing needs you")
+
+
+class TestPreviewScript:
+    async def test_writes_both_files_and_sends_nothing(
+        self, mock_settings: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from scripts import run_report
+
+        report = GeneratedReport(markdown="# Nothing needs you", html="<!DOCTYPE html><p>x</p>", subject="Week 50: x")
+        with (
+            patch.object(run_report, "generate_report", AsyncMock(return_value=report)),
+            patch("src.report.email.smtplib.SMTP") as smtp,
+        ):
+            code = await run_report.main(["--preview", str(tmp_path)])
+
+        assert code == 0
+        smtp.assert_not_called()
+        assert (tmp_path / "report-preview.html").read_text() == report.html
+        assert (tmp_path / "report-preview.txt").read_text() == report.markdown
+        out = capsys.readouterr().out
+        assert "Week 50: x" in out
+        assert "report-preview.html" in out
+
+    async def test_without_preview_prints_the_text(
+        self, mock_settings: Any, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from scripts import run_report
+
+        report = GeneratedReport(markdown="# Nothing needs you", html="<p>x</p>", subject="Week 50: x")
+        with patch.object(run_report, "generate_report", AsyncMock(return_value=report)):
+            code = await run_report.main([])
+
+        assert code == 0
+        assert capsys.readouterr().out.strip() == "# Nothing needs you"
+
+    async def test_failure_exits_1(self, mock_settings: Any, capsys: pytest.CaptureFixture[str]) -> None:
+        from scripts import run_report
+
+        with patch.object(run_report, "generate_report", AsyncMock(side_effect=RuntimeError("boom"))):
+            code = await run_report.main([])
+
+        assert code == 1
+        assert "boom" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -546,15 +696,7 @@ class TestReportEndpoint:
             patch("src.api.main.build_agent") as mock_build,
         ):
             mock_build.return_value = MagicMock()
-            mock_llm = MagicMock()
-            mock_response = MagicMock()
-            mock_response.content = "Test narrative."
-
-            async def fake_ainvoke(*args: Any, **kwargs: Any) -> Any:
-                return mock_response
-
-            mock_llm.ainvoke = fake_ainvoke
-            mock_llm_cls.return_value = mock_llm
+            mock_llm_cls.return_value = _fake_llm("[]")
 
             # Disable email for this test
             mock_settings.smtp_host = ""
@@ -569,6 +711,17 @@ class TestReportEndpoint:
             assert resp.status_code == 200
             body = resp.json()
             assert "report" in body
-            assert "# Weekly Reliability Report" in body["report"]
+            assert body["report"].startswith("# Nothing needs you")
             assert body["emailed"] is False
             assert "timestamp" in body
+
+            # Emailed from the endpoint, the report carries its own subject, as the scheduled one does.
+            with (
+                patch("src.api.main.is_email_configured", return_value=True),
+                patch("src.api.main.send_report_email", return_value=True) as send,
+                TestClient(app) as client,
+            ):
+                resp = client.post("/report", json={"lookback_days": 7})
+
+            assert resp.json()["emailed"] is True
+            assert send.call_args.kwargs.get("subject", "").startswith("Week ")

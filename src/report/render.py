@@ -1,0 +1,857 @@
+"""The weekly report's view model and its two renderings: email-safe HTML and plain text.
+
+``build_view`` turns the collected ``ReportData`` into a ``ReportView``; ``render_html`` and ``render_text`` lay that
+one model out, so the two bodies never disagree. The layout is option A of ``docs/mockups/261208-weekly-email/``:
+
+1. Title (``N things need you`` / ``Nothing needs you``) and a meta line (report date and the period, local time).
+2. Status board: five rows, each with a dot. Red = act on it, green = normal, grey = neutral or no data.
+3. Needs you: at most three numbered items (written by Claude, or by fixed rules when Claude fails).
+4. Log errors: the top five services with grey bars and the change on last week, then one line for the rest.
+5. Backups: fresh or stale groups, PBS datastore use.
+6. Claude cost: per app, grey bars, the total in the heading.
+7. Site traffic: one grey line until a traffic collector fills ``traffic``.
+8. Footer: the pending image updates (one line) and the sent-by line.
+
+Every number shown comes from the data; the LLM only writes the Needs you sentences. The HTML uses inline styles only
+(Gmail drops ``<style>`` blocks and CSS variables) and escapes every value.
+
+Contract for site traffic (W3 adds the Traefik collector, W4 Cloudflare): pass a ``TrafficData`` to ``build_view``.
+Each ``TrafficSite`` is one row (site name, distinct visitors, page loads, last week's visitors or ``None`` when the
+site is new, and the source: ``"traefik"`` or ``"cloudflare"``); ``total_visitors`` and
+``total_visitors_last_week`` (``None`` = no comparison) feed the status board, and ``referrers`` (host, count) the
+"Came from" line. Traffic is never red or green: its dot and its changes stay grey. The source note names Cloudflare
+only when a Cloudflare row is present.
+"""
+
+import html
+import math
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Literal
+from zoneinfo import ZoneInfo
+
+from src.provenance import sent_by
+
+if TYPE_CHECKING:  # generator imports this module; its types are only needed for annotations
+    from src.report.generator import AlertSummaryData, BackupHealthData, CostData, LokiErrorSummary, ReportData
+
+REPORT_SENT_BY = sent_by("weekly reliability report")
+
+# Grafana rules that only say a newer image exists. The Upgrade Advisor's Monday digest covers them, so the report
+# counts them in one footer line and never lists them as faults (evaluation F2).
+IMAGE_UPDATE_RULES: frozenset[str] = frozenset({"Container image stale", "App update available"})
+
+MAX_NEEDS_YOU = 3
+# A component below this availability is "degraded" for the LLM; 99.996% is not (evaluation F5).
+DEGRADED_AVAILABILITY = 0.9995
+# A component below the availability SLO (99.5%) becomes a rule-based "needs you" item.
+NEEDS_YOU_AVAILABILITY = 0.995
+# Log errors turn red when the week's total rose by more than this share, or a new source appeared.
+ERRORS_RISE_ALARM = 0.25
+# A service with no errors last week counts as a new source from this many errors on; below it is noise.
+NEW_SOURCE_MIN_ERRORS = 10
+TOP_ERROR_SERVICES = 5
+# Backups turn red above this datastore use.
+DATASTORE_FULL_PERCENT = 85.0
+# Apps that spent less than half a cent are left out of the cost list.
+MIN_APP_COST_USD = 0.005
+# Below this many visitors last week, a traffic change is shown as a count, not a percentage.
+TRAFFIC_PERCENT_FROM = 10
+
+Status = Literal["act", "ok", "none"]
+Tone = Literal["plain", "bad", "good", "muted"]
+NeedsYouSource = Literal["claude", "rules"]
+
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_TYPE_NAMES = {"ct": ("container", "containers"), "vm": ("VM", "VMs"), "host": ("host", "hosts")}
+_TRAFFIC_NOTE_BOTH = (
+    "The sites behind Traefik are counted from its access log; the blog and Parkahead from Cloudflare Web "
+    "Analytics, which misses visitors with ad blockers. Your home connection is left out of both."
+)
+_TRAFFIC_NOTE_TRAEFIK = "Counted from the Traefik log. Your home connection is left out."
+_TRAFFIC_NOTE_CLOUDFLARE = (
+    "Counted by Cloudflare Web Analytics, which misses visitors with ad blockers. Your home connection is left out."
+)
+_RULES_NOTE = "Claude could not write this list; it comes from fixed rules."
+_NO_DATA = {
+    "errors": "No data: Loki did not answer or is not configured.",
+    "backups": "No data: PBS did not answer or is not configured.",
+    "cost": "No data: Prometheus did not answer.",
+}
+_TRAFFIC_PLACEHOLDER = "Site traffic: not yet available."
+
+
+# ---------------------------------------------------------------------------
+# Inputs: the "needs you" items and the traffic contract
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NeedsYouItem:
+    """One thing John should act on: what is wrong, and what to do."""
+
+    title: str
+    action: str
+
+
+@dataclass(frozen=True)
+class TrafficSite:
+    """One site's week: distinct visitors, page loads, last week's visitors (``None`` = new) and its source."""
+
+    site: str
+    visitors: int
+    page_loads: int
+    visitors_last_week: int | None
+    source: Literal["traefik", "cloudflare"]
+
+
+@dataclass(frozen=True)
+class Referrer:
+    host: str
+    count: int
+
+
+@dataclass(frozen=True)
+class TrafficData:
+    """What a traffic collector hands to ``build_view`` (see the module docstring)."""
+
+    sites: Sequence[TrafficSite]
+    total_visitors: int
+    total_visitors_last_week: int | None
+    referrers: Sequence[Referrer]
+
+
+# ---------------------------------------------------------------------------
+# The view model
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Part:
+    """A piece of text with a tone; a line is a tuple of parts joined by `` · ``."""
+
+    text: str
+    tone: Tone = "plain"
+    bold: bool = False
+
+
+Line = tuple[Part, ...]
+
+
+@dataclass(frozen=True)
+class BoardRow:
+    label: str
+    status: Status
+    parts: Line
+
+
+@dataclass(frozen=True)
+class ErrorRow:
+    service: str
+    count: str
+    bar: int  # percent of the largest row, 1-100
+    change: Part | None  # None when last week is unknown
+
+
+@dataclass(frozen=True)
+class ErrorsView:
+    total: int
+    previous_total: int | None
+    rows: tuple[ErrorRow, ...]
+    footnote: str | None
+
+
+@dataclass(frozen=True)
+class BackupsView:
+    lines: tuple[Line, ...]
+
+
+@dataclass(frozen=True)
+class CostRow:
+    app: str
+    usd: str
+    bar: int
+
+
+@dataclass(frozen=True)
+class CostView:
+    total: str
+    rows: tuple[CostRow, ...]
+    footnote: str
+
+
+@dataclass(frozen=True)
+class TrafficRow:
+    site: str
+    visitors: str
+    page_loads: str
+    bar: int
+    change: str
+
+
+@dataclass(frozen=True)
+class TrafficView:
+    heading_note: str
+    rows: tuple[TrafficRow, ...]
+    came_from: str | None
+    note: str
+
+
+@dataclass(frozen=True)
+class ReportView:
+    title: str
+    subject: str
+    meta: str
+    board: tuple[BoardRow, ...]
+    needs_you: tuple[NeedsYouItem, ...]
+    needs_you_note: str | None
+    errors: ErrorsView | None
+    backups: BackupsView | None
+    cost: CostView | None
+    traffic: TrafficView | None
+    footer: tuple[str, ...]
+
+
+# ---------------------------------------------------------------------------
+# Helpers shared with the generator
+# ---------------------------------------------------------------------------
+
+
+def finite(value: object) -> float | None:
+    """The value as a float, or None when it is missing, not a number, NaN or infinite (evaluation F3)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def split_alerts(alerts: "AlertSummaryData | None") -> tuple[int, list[str]]:
+    """(number of image-update alerts, names of the other firing alerts, in order)."""
+    if alerts is None:
+        return 0, []
+    names = alerts["active_alert_names"]
+    image = sum(1 for name in names if name in IMAGE_UPDATE_RULES)
+    return image, [name for name in names if name not in IMAGE_UPDATE_RULES]
+
+
+def new_error_sources(loki: "LokiErrorSummary | None") -> list[tuple[str, int]]:
+    """Services with no errors last week and at least ``NEW_SOURCE_MIN_ERRORS`` this week, largest first.
+
+    Empty when last week's per-service counts are unknown.
+    """
+    if loki is None:
+        return []
+    previous = loki.get("previous_errors_by_service")
+    if previous is None:
+        return []
+    found = [
+        (service, count)
+        for service, count in loki["errors_by_service"].items()
+        if previous.get(service, 0) == 0 and count >= NEW_SOURCE_MIN_ERRORS
+    ]
+    return sorted(found, key=lambda item: item[1], reverse=True)
+
+
+def needs_you_count_text(count: int) -> str:
+    """``Nothing needs you``, ``1 thing needs you``, ``2 things need you``."""
+    if count == 0:
+        return "Nothing needs you"
+    return "1 thing needs you" if count == 1 else f"{count} things need you"
+
+
+def _plural(count: int, one: str, many: str) -> str:
+    return f"{count:,} {one if count == 1 else many}"
+
+
+def _bar(value: float, largest: float) -> int:
+    if largest <= 0:
+        return 1
+    return max(1, min(100, round(value / largest * 100)))
+
+
+def _usd(value: float) -> str:
+    return f"${value:,.2f}"
+
+
+def _threshold(value: float) -> str:
+    return f"${value:,.0f}" if float(value).is_integer() else f"${value:,.2f}"
+
+
+def _signed(delta: int) -> str:
+    if delta > 0:
+        return f"+{delta:,}"
+    if delta < 0:
+        return f"−{abs(delta):,}"
+    return "±0"
+
+
+def _day(moment: datetime, with_month: bool = True) -> str:
+    text = f"{_WEEKDAYS[moment.weekday()]} {moment.day}"
+    return f"{text} {_MONTHS[moment.month - 1]}" if with_month else text
+
+
+def _size(num_bytes: int) -> tuple[str, str]:
+    """(number, unit) in decimal units, as PBS shows them: ``("489", "GB")``, ``("1.2", "TB")``."""
+    gigabytes = num_bytes / 10**9
+    if gigabytes >= 1000:
+        return f"{gigabytes / 1000:.1f}", "TB"
+    return f"{gigabytes:.0f}", "GB"
+
+
+def _used_of_total(used: int, total: int) -> str:
+    """``489 of 983 GB``, or ``983 GB of 1.2 TB`` when the units differ."""
+    (used_n, used_u), (total_n, total_u) = _size(used), _size(total)
+    used_text = used_n if used_u == total_u else f"{used_n} {used_u}"
+    return f"{used_text} of {total_n} {total_u}"
+
+
+# ---------------------------------------------------------------------------
+# build_view
+# ---------------------------------------------------------------------------
+
+
+def _end_sentence(title: str) -> str:
+    """Close a title with a full stop unless it already ends in punctuation, so the action reads as a new sentence."""
+    title = title.strip()
+    return title if not title or title[-1] in ".!?:" else f"{title}."
+
+
+def build_view(
+    data: "ReportData",
+    *,
+    timezone: str,
+    cost_warn_usd: float,
+    traffic: TrafficData | None = None,
+) -> ReportView:
+    """Build the one view model both renderers lay out. Pure: no I/O, no settings."""
+    generated = datetime.fromisoformat(data["generated_at"]).astimezone(ZoneInfo(timezone))
+    start = generated - timedelta(days=data["lookback_days"])
+    same_month = (start.year, start.month) == (generated.year, generated.month)
+    meta = f"Weekly SRE report · {_day(generated)} · covers {_day(start, not same_month)} – {_day(generated)}"
+
+    needs_you = tuple(
+        NeedsYouItem(title=_end_sentence(i["title"]), action=i["action"]) for i in data.get("needs_you", [])
+    )
+    title = needs_you_count_text(len(needs_you))
+    week = generated.isocalendar().week
+    subject = f"Week {week}: {title[0].lower()}{title[1:]}" if not needs_you else f"Week {week}: {title}"
+
+    loki = data.get("loki_errors")
+    backup = data.get("backup_health")
+    cost = data.get("cost")
+    image_updates, _ = split_alerts(data.get("alerts"))
+
+    board = (
+        _needs_you_row(len(needs_you)),
+        _errors_row(loki),
+        _backups_row(backup),
+        _cost_row(cost, cost_warn_usd),
+        _traffic_row(traffic),
+    )
+    footer: list[str] = []
+    if image_updates:
+        footer.append(
+            f"Also: {_plural(image_updates, 'image update', 'image updates')} pending, in Monday's advisor digest."
+        )
+    footer.append(REPORT_SENT_BY)
+
+    return ReportView(
+        title=title,
+        subject=subject,
+        meta=meta,
+        board=board,
+        needs_you=needs_you,
+        needs_you_note=_RULES_NOTE if data.get("needs_you_source") == "rules" else None,
+        errors=_errors_view(loki),
+        backups=_backups_view(backup, generated),
+        cost=_cost_view(cost),
+        traffic=_traffic_view(traffic),
+        footer=tuple(footer),
+    )
+
+
+def _needs_you_row(count: int) -> BoardRow:
+    if count == 0:
+        return BoardRow("Needs you", "ok", (Part("nothing", "good"),))
+    return BoardRow("Needs you", "act", (Part(f"{_plural(count, 'item', 'items')}, below", "bad", bold=True),))
+
+
+def _errors_row(loki: "LokiErrorSummary | None") -> BoardRow:
+    if loki is None:
+        return BoardRow("Log errors", "none", (Part("no data", "muted"),))
+    total = loki["total_errors"]
+    previous = loki.get("previous_total_errors")
+    parts = [Part(f"{total:,}")]
+    act = False
+    if previous is None:
+        parts.append(Part("no comparison with last week", "muted"))
+    elif previous == 0:
+        if total > 0:
+            parts.append(Part("up from 0", "bad"))
+            act = True
+        else:
+            parts.append(Part("same as last week", "muted"))
+    else:
+        change = (total - previous) / previous
+        if total > previous:
+            parts.append(Part(f"up {change:.0%}", "bad"))
+            act = change > ERRORS_RISE_ALARM
+        elif total < previous:
+            parts.append(Part(f"down {-change:.0%}", "good"))
+        else:
+            parts.append(Part("same as last week", "muted"))
+    new = new_error_sources(loki)
+    if new:
+        parts.append(Part(_plural(len(new), "new source", "new sources"), "bad", bold=True))
+        act = True
+    return BoardRow("Log errors", "act" if act else "ok", tuple(parts))
+
+
+def _backups_row(backup: "BackupHealthData | None") -> BoardRow:
+    if backup is None:
+        return BoardRow("Backups", "none", (Part("no data", "muted"),))
+    groups = backup["backups"]
+    if not groups:
+        return BoardRow("Backups", "act", (Part("no backup groups found", "bad", bold=True),))
+    stale = sum(1 for g in groups if g["stale"])
+    fullest = max((finite(d["usage_percent"]) or 0.0 for d in backup["datastores"]), default=None)
+    full = fullest is not None and fullest > DATASTORE_FULL_PERCENT
+    parts = [
+        Part(f"{stale} of {len(groups)} stale", "bad", bold=True)
+        if stale
+        else Part(f"{len(groups)} of {len(groups)} fresh", "good")
+    ]
+    if fullest is not None:
+        if full:
+            parts.append(Part(f"PBS {fullest:.0f}% full", "bad", bold=True))
+        else:
+            parts.append(Part(f"PBS {fullest:.0f}% full", "plain" if stale else "good"))
+    return BoardRow("Backups", "act" if stale or full else "ok", tuple(parts))
+
+
+def _cost_row(cost: "CostData | None", warn_usd: float) -> BoardRow:
+    if cost is None:
+        return BoardRow("Claude cost", "none", (Part("no data", "muted"),))
+    total = finite(cost["estimated_cost_usd"]) or 0.0
+    over = total > warn_usd
+    parts = [
+        Part(f"{_usd(total)} this week"),
+        Part(f"above the {_threshold(warn_usd)} weekly threshold", "bad", bold=True)
+        if over
+        else Part(f"below the {_threshold(warn_usd)} weekly threshold", "good"),
+    ]
+    parts += [Part(f"{source}: no data", "muted") for source in cost.get("missing", [])]
+    return BoardRow("Claude cost", "act" if over else "ok", tuple(parts))
+
+
+def _traffic_row(traffic: TrafficData | None) -> BoardRow:
+    if traffic is None:
+        return BoardRow("Site traffic", "none", (Part("not yet available", "muted"),))
+    parts = [Part(_plural(traffic.total_visitors, "visitor", "visitors"))]
+    last = traffic.total_visitors_last_week
+    if last:
+        change = (traffic.total_visitors - last) / last
+        if change > 0:
+            parts.append(Part(f"up {change:.0%}", "muted"))
+        elif change < 0:
+            parts.append(Part(f"down {-change:.0%}", "muted"))
+        else:
+            parts.append(Part("same as last week", "muted"))
+    if traffic.sites:
+        busiest = max(traffic.sites, key=lambda s: s.visitors)
+        parts.append(Part(f"busiest: {busiest.site}", "muted"))
+    return BoardRow("Site traffic", "none", tuple(parts))
+
+
+def _errors_view(loki: "LokiErrorSummary | None") -> ErrorsView | None:
+    if loki is None:
+        return None
+    by_service = loki["errors_by_service"]
+    previous = loki.get("previous_errors_by_service")
+    ranked = sorted(by_service.items(), key=lambda item: item[1], reverse=True)
+    shown, rest = ranked[:TOP_ERROR_SERVICES], ranked[TOP_ERROR_SERVICES:]
+    largest = shown[0][1] if shown else 0
+    rows: list[ErrorRow] = []
+    for service, count in shown:
+        change: Part | None = None
+        if previous is not None:
+            before = previous.get(service, 0)
+            if before == 0 and count > 0:
+                change = Part("new", "bad", bold=True)
+            else:
+                delta = count - before
+                change = Part(_signed(delta), "bad" if delta > 0 else "good" if delta < 0 else "muted")
+        rows.append(ErrorRow(service=service, count=f"{count:,}", bar=_bar(count, largest), change=change))
+
+    notes: list[str] = []
+    if rest:
+        rest_total = sum(count for _, count in rest)
+        notes.append(
+            f"+ {_plural(len(rest), 'more service', 'more services')}, {_plural(rest_total, 'error', 'errors')}."
+        )
+    if previous is not None:
+        shown_names = {service for service, _ in shown}
+        drops = [
+            (before - by_service.get(service, 0), service, before)
+            for service, before in previous.items()
+            if service not in shown_names and before > by_service.get(service, 0)
+        ]
+        if drops:
+            _, service, before = max(drops)
+            notes.append(f"Biggest drop: {service}, {before:,} → {by_service.get(service, 0):,}.")
+    return ErrorsView(
+        total=loki["total_errors"],
+        previous_total=loki.get("previous_total_errors"),
+        rows=tuple(rows),
+        footnote=" ".join(notes) or None,
+    )
+
+
+def _backups_view(backup: "BackupHealthData | None", now: datetime) -> BackupsView | None:
+    if backup is None:
+        return None
+    lines: list[Line] = []
+    groups = backup["backups"]
+    stale = [g for g in groups if g["stale"]]
+    if not groups:
+        lines.append((Part("No backup groups found.", "bad", bold=True),))
+    elif not stale:
+        kinds: dict[str, int] = {}
+        for group in groups:
+            kinds[group["backup_type"]] = kinds.get(group["backup_type"], 0) + 1
+        described = ", ".join(
+            _plural(count, *_TYPE_NAMES.get(kind, (kind, kind))) for kind, count in sorted(kinds.items())
+        )
+        lines.append((Part(f"All {len(groups)} fresh", "good", bold=True), Part(f" ({described}).")))
+    else:
+        lines.append((Part(f"{len(groups) - len(stale)} of {len(groups)} fresh."),))
+        now_ts = now.timestamp()
+        ages = []
+        for group in sorted(stale, key=lambda g: g["last_backup_ts"]):
+            name = f"{group['backup_type']}/{group['backup_id']}"
+            if group["last_backup_ts"] > 0:
+                ages.append(f"{name} (last {(now_ts - group['last_backup_ts']) / 3600:.0f} h ago)")
+            else:
+                ages.append(f"{name} (no backup yet)")
+        lines.append((Part("Stale: ", "bad", bold=True), Part(", ".join(ages) + ".", "bad")))
+    for store in backup["datastores"]:
+        percent = finite(store["usage_percent"]) or 0.0
+        text = (
+            f"PBS datastore {store['store']}: {_used_of_total(store['used_bytes'], store['total_bytes'])} "
+            f"({percent:.0f}%)."
+        )
+        lines.append((Part(text, "bad", bold=True) if percent > DATASTORE_FULL_PERCENT else Part(text),))
+    return BackupsView(lines=tuple(lines))
+
+
+def _cost_view(cost: "CostData | None") -> CostView | None:
+    if cost is None:
+        return None
+    apps = sorted(
+        ((app, usd) for app, usd in cost["by_app"].items() if (finite(usd) or 0.0) >= MIN_APP_COST_USD),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    largest = apps[0][1] if apps else 0.0
+    rows = tuple(CostRow(app=app, usd=_usd(usd), bar=_bar(usd, largest)) for app, usd in apps)
+    footnote = "API list prices."
+    missing = cost.get("missing", [])
+    if missing:
+        footnote += f" Missing: {', '.join(missing)} (Prometheus did not answer)."
+    return CostView(total=_usd(finite(cost["estimated_cost_usd"]) or 0.0), rows=rows, footnote=footnote)
+
+
+def _traffic_change(now: int, last: int | None) -> str:
+    if last is None:
+        return "new"
+    if now == last:
+        return "±0"
+    if last < TRAFFIC_PERCENT_FROM:
+        return _signed(now - last)
+    return f"{(now - last) / last:+.0%}".replace("-", "−")
+
+
+def _traffic_view(traffic: TrafficData | None) -> TrafficView | None:
+    if traffic is None:
+        return None
+    sites = sorted(traffic.sites, key=lambda s: s.visitors, reverse=True)
+    largest = sites[0].visitors if sites else 0
+    rows = tuple(
+        TrafficRow(
+            site=s.site,
+            visitors=f"{s.visitors:,}",
+            page_loads=f"{s.page_loads:,}",
+            bar=_bar(s.visitors, largest),
+            change=_traffic_change(s.visitors, s.visitors_last_week),
+        )
+        for s in sites
+    )
+    sources = {s.source for s in traffic.sites}
+    if sources == {"traefik"}:
+        note = _TRAFFIC_NOTE_TRAEFIK
+    elif sources == {"cloudflare"}:
+        note = _TRAFFIC_NOTE_CLOUDFLARE
+    else:
+        note = _TRAFFIC_NOTE_BOTH
+    came_from = ", ".join(f"{r.host} {r.count:,}" for r in traffic.referrers) or None
+    heading_note = _plural(traffic.total_visitors, "visitor", "visitors")
+    if traffic.total_visitors_last_week is not None:
+        heading_note += f", last week {traffic.total_visitors_last_week:,}"
+    return TrafficView(heading_note=heading_note, rows=rows, came_from=came_from, note=note)
+
+
+# ---------------------------------------------------------------------------
+# Plain text
+# ---------------------------------------------------------------------------
+
+_TEXT_MARK: dict[Status, str] = {"act": "[!!]", "ok": "[ok]", "none": "[--]"}
+
+
+def _text_line(parts: Line) -> str:
+    return "".join(p.text for p in parts)
+
+
+def render_text(view: ReportView) -> str:
+    """Markdown-like plain text: the multipart fallback, the archived body and ``make report``'s output."""
+    out = [f"# {view.title}", view.meta, ""]
+    for board_row in view.board:
+        detail = " · ".join(p.text for p in board_row.parts)
+        out.append(f"{_TEXT_MARK[board_row.status]} {board_row.label}: {detail}")
+    out += ["", "## Needs you", ""]
+    if view.needs_you:
+        for number, item in enumerate(view.needs_you, start=1):
+            out.append(f"{number}. **{item.title}** {item.action}".rstrip())
+    else:
+        out.append("Nothing needs you this week.")
+    if view.needs_you_note:
+        out += ["", view.needs_you_note]
+
+    errors = view.errors
+    if errors is None:
+        out += ["", "## Log errors", "", _NO_DATA["errors"]]
+    else:
+        heading = f"{errors.total:,}" + (
+            f", last week {errors.previous_total:,}" if errors.previous_total is not None else ""
+        )
+        out += ["", f"## Log errors ({heading})", ""]
+        if not errors.rows:
+            out.append("No errors logged this week.")
+        for row in errors.rows:
+            change = f" ({row.change.text})" if row.change else ""
+            out.append(f"- {row.service}: {row.count}{change}")
+        if errors.footnote:
+            out.append(errors.footnote)
+
+    out += ["", "## Backups", ""]
+    if view.backups is None:
+        out.append(_NO_DATA["backups"])
+    else:
+        out += [f"- {_text_line(line)}" for line in view.backups.lines]
+
+    cost = view.cost
+    if cost is None:
+        out += ["", "## Claude cost", "", _NO_DATA["cost"]]
+    else:
+        out += ["", f"## Claude cost ({cost.total} this week)", ""]
+        out += [f"- {row.app}: {row.usd}" for row in cost.rows]
+        out.append(cost.footnote)
+
+    traffic = view.traffic
+    if traffic is None:
+        out += ["", _TRAFFIC_PLACEHOLDER]
+    else:
+        out += ["", f"## Site traffic ({traffic.heading_note})", ""]
+        for t in traffic.rows:
+            out.append(f"- {t.site}: {t.visitors} visitors, {t.page_loads} pages ({t.change})")
+        if traffic.came_from:
+            out.append(f"- Came from: {traffic.came_from}")
+        out.append(traffic.note)
+
+    out += ["", "---", "", *view.footer]
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# HTML (inline styles only: Gmail drops <style> and CSS variables)
+# ---------------------------------------------------------------------------
+
+_DOT: dict[Status, str] = {"act": "#d92d20", "ok": "#17b26a", "none": "#98a2b3"}
+_TONE: dict[Tone, str] = {"plain": "", "bad": "color:#b42318;", "good": "color:#067647;", "muted": "color:#475467;"}
+_FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+_WRAP = (
+    f"max-width:640px;margin:0 auto;padding:24px 16px 16px;font-family:{_FONT};"
+    "color:#101828;font-size:15px;line-height:1.5;"
+)
+_META = "font-size:13px;color:#475467;margin:0 0 2px;"
+_TITLE = "font-size:22px;font-weight:700;margin:0 0 16px;"
+_H2 = "font-size:17px;font-weight:700;margin:0 0 6px;"
+_H2_NOTE = "font-size:14px;font-weight:400;color:#475467;"
+_TABLE = "width:100%;border-collapse:collapse;font-size:14px;"
+_BAR = "background:#98a2b3;height:10px;border-radius:2px;"
+_SMALL = "font-size:13px;color:#475467;margin:0 0 20px;"
+_LIST = "margin:0 0 20px;padding-left:20px;"
+_CODE = "font-size:13px;background:#f2f4f7;padding:0 4px;border-radius:3px;"
+_FOOTER = "border-top:1px solid #eaecf0;padding-top:10px;font-size:12px;color:#667085;"
+
+
+def _esc(text: str) -> str:
+    return html.escape(text, quote=True)
+
+
+def _rich(text: str) -> str:
+    """Escape *text*, then show `backticked` words as code."""
+    return re.sub(r"`([^`]+)`", lambda m: f'<code style="{_CODE}">{m.group(1)}</code>', _esc(text))
+
+
+def _part_html(part: Part) -> str:
+    style = _TONE[part.tone] + ("font-weight:600;" if part.bold else "")
+    return f'<span style="{style}">{_esc(part.text)}</span>' if style else _esc(part.text)
+
+
+def _heading(text: str, note: str | None = None) -> str:
+    extra = f' <span style="{_H2_NOTE}">{_esc(note)}</span>' if note else ""
+    return f'<div style="{_H2}">{_esc(text)}{extra}</div>'
+
+
+def _bar_cell(percent: int) -> str:
+    return f'<td style="padding:3px 8px;"><div style="{_BAR}width:{percent}%;"></div></td>'
+
+
+def _board_html(rows: tuple[BoardRow, ...]) -> str:
+    out = [f'<table role="presentation" style="{_TABLE}margin:0 0 20px;">']
+    for index, row in enumerate(rows):
+        border = ' style="border-top:1px solid #eaecf0;"' if index else ""
+        dot = (
+            f'<span style="display:inline-block;width:10px;height:10px;border-radius:5px;'
+            f'background:{_DOT[row.status]};margin-top:5px;"></span>'
+        )
+        detail = " · ".join(_part_html(p) for p in row.parts)
+        out.append(
+            f'<tr{border}><td style="width:14px;padding:6px 0;vertical-align:top;">{dot}</td>'
+            f'<td style="padding:6px 8px;font-weight:600;width:110px;vertical-align:top;">{_esc(row.label)}</td>'
+            f'<td style="padding:6px 0;">{detail}</td></tr>'
+        )
+    out.append("</table>")
+    return "".join(out)
+
+
+def _needs_you_html(view: ReportView) -> str:
+    out = [_heading("Needs you")]
+    if view.needs_you:
+        list_margin = "margin:0 0 6px;padding-left:20px;" if view.needs_you_note else _LIST
+        out.append(f'<ol style="{list_margin}">')
+        last = len(view.needs_you) - 1
+        for index, item in enumerate(view.needs_you):
+            margin = "0" if index == last else "0 0 6px"
+            action = f" {_rich(item.action)}" if item.action else ""
+            out.append(f'<li style="margin:{margin};"><b>{_rich(item.title)}</b>{action}</li>')
+        out.append("</ol>")
+    else:
+        out.append('<p style="margin:0 0 6px;color:#067647;">Nothing needs you this week.</p>')
+        if not view.needs_you_note:
+            out[-1] = out[-1].replace("margin:0 0 6px;", "margin:0 0 20px;")
+    if view.needs_you_note:
+        out.append(f'<p style="{_SMALL}">{_esc(view.needs_you_note)}</p>')
+    return "".join(out)
+
+
+def _errors_html(errors: ErrorsView | None) -> str:
+    if errors is None:
+        return _heading("Log errors") + f'<p style="{_SMALL}">{_esc(_NO_DATA["errors"])}</p>'
+    note = f"{errors.total:,}" + (f", last week {errors.previous_total:,}" if errors.previous_total is not None else "")
+    out = [_heading("Log errors", note)]
+    if not errors.rows:
+        out.append('<p style="margin:0 0 20px;">No errors logged this week.</p>')
+        return "".join(out)
+    out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 4px;">')
+    for index, row in enumerate(errors.rows):
+        widths = (" width:150px;", " width:52px;", " width:58px;") if index == 0 else ("", "", "")
+        change = _part_html(row.change) if row.change else ""
+        out.append(
+            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.service)}</td>{_bar_cell(row.bar)}'
+            f'<td style="padding:3px 0;text-align:right;{widths[1]}">{_esc(row.count)}</td>'
+            f'<td style="padding:3px 0 3px 10px;text-align:right;{widths[2]}">{change}</td></tr>'
+        )
+    out.append("</table>")
+    out.append(f'<div style="{_SMALL}">{_esc(errors.footnote or "")}</div>')
+    return "".join(out)
+
+
+def _backups_html(backups: BackupsView | None) -> str:
+    if backups is None:
+        return _heading("Backups") + f'<p style="{_SMALL}">{_esc(_NO_DATA["backups"])}</p>'
+    items = "".join(f"<li>{''.join(_part_html(p) for p in line)}</li>" for line in backups.lines)
+    return _heading("Backups") + f'<ul style="{_LIST}">{items}</ul>'
+
+
+def _cost_html(cost: CostView | None) -> str:
+    if cost is None:
+        return _heading("Claude cost") + f'<p style="{_SMALL}">{_esc(_NO_DATA["cost"])}</p>'
+    out = [_heading("Claude cost", f"{cost.total} this week")]
+    out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 4px;">')
+    for index, row in enumerate(cost.rows):
+        widths = (" width:150px;", " width:70px;") if index == 0 else ("", "")
+        out.append(
+            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.app)}</td>{_bar_cell(row.bar)}'
+            f'<td style="padding:3px 0;text-align:right;{widths[1]}">{_esc(row.usd)}</td></tr>'
+        )
+    out.append("</table>")
+    out.append(f'<div style="{_SMALL}">{_esc(cost.footnote)}</div>')
+    return "".join(out)
+
+
+def _traffic_html(traffic: TrafficView | None) -> str:
+    if traffic is None:
+        return f'<p style="{_SMALL}">{_esc(_TRAFFIC_PLACEHOLDER)}</p>'
+    head = "text-align:right;padding:2px 0 2px 10px;"
+    out = [_heading("Site traffic", traffic.heading_note)]
+    out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 6px;">')
+    out.append(
+        '<tr style="color:#475467;font-size:12px;"><td style="padding:2px 0;">Site</td><td></td>'
+        f'<td style="text-align:right;padding:2px 0;">Visitors</td><td style="{head}">Pages</td>'
+        f'<td style="{head}">vs last</td></tr>'
+    )
+    for index, row in enumerate(traffic.rows):
+        widths = (" width:110px;", " width:56px;", " width:46px;", " width:52px;") if index == 0 else ("",) * 4
+        out.append(
+            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.site)}</td>{_bar_cell(row.bar)}'
+            f'<td style="text-align:right;{widths[1]}">{_esc(row.visitors)}</td>'
+            f'<td style="text-align:right;padding-left:10px;{widths[2]}">{_esc(row.page_loads)}</td>'
+            f'<td style="text-align:right;padding-left:10px;color:#475467;{widths[3]}">{_esc(row.change)}</td></tr>'
+        )
+    out.append("</table>")
+    if traffic.came_from:
+        out.append(
+            f'<ul style="margin:0 0 6px;padding-left:20px;font-size:14px;">'
+            f"<li><b>Came from:</b> {_esc(traffic.came_from)}</li></ul>"
+        )
+    out.append(
+        f'<div style="font-size:12px;color:#475467;margin:0 0 20px;line-height:1.45;">{_esc(traffic.note)}</div>'
+    )
+    return "".join(out)
+
+
+def render_html(view: ReportView) -> str:
+    """The email's HTML body: layout A, inline styles only, every value escaped."""
+    footer = "<br>".join(_esc(line) for line in view.footer)
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{_esc(view.subject)}</title></head>"
+        '<body style="margin:0;padding:0;background:#ffffff;">'
+        f'<div style="{_WRAP}">'
+        f'<div style="{_META}">{_esc(view.meta)}</div>'
+        f'<div style="{_TITLE}">{_esc(view.title)}</div>'
+        f"{_board_html(view.board)}"
+        f"{_needs_you_html(view)}"
+        f"{_errors_html(view.errors)}"
+        f"{_backups_html(view.backups)}"
+        f"{_cost_html(view.cost)}"
+        f"{_traffic_html(view.traffic)}"
+        f'<div style="{_FOOTER}">{footer}</div>'
+        "</div></body></html>"
+    )

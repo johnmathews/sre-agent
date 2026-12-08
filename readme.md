@@ -95,8 +95,9 @@ make serve
 # Or chat with the agent in the terminal
 make chat
 
-# Print a weekly reliability report to stdout
+# Print a weekly reliability report to stdout, or write it to report-preview.html/.txt without sending
 make report
+make report-preview
 
 # Lint, typecheck and tests
 make check
@@ -467,12 +468,14 @@ call count.
 
 ## Weekly Reliability Report
 
-The report collects alerts, SLO status, tool usage, cost, backup health and Loki errors with direct API queries, then
-makes one LLM call for the narrative.
+A short weekly email: a five-line status board (needs you, log errors, backups, Claude cost, site traffic), then what
+needs John and one short section per area. Collectors query Prometheus, Grafana, Loki and PBS directly; one LLM call
+writes at most three "needs you" lines, and every number comes from the data. Details: `docs/architecture.md`.
 
-- **On demand:** `POST /report` or `make report`
+- **On demand:** `POST /report` or `make report`; `make report-preview` writes `report-preview.html` and `.txt` and
+  sends nothing
 - **Scheduled:** `REPORT_SCHEDULE_CRON`, evaluated in `USER_TIMEZONE` (APScheduler)
-- **Email:** plain-text markdown over SMTP with STARTTLS, if `SMTP_*` is set
+- **Email:** HTML with a plain-text part, over SMTP with STARTTLS, if `SMTP_*` is set
 
 ## Evaluation Framework
 

@@ -32,6 +32,9 @@ chroma_data/
 # OS
 .DS_Store
 
+# The weekly email rendered by make report-preview (live data)
+report-preview.*
+
 # Coverage artifact
 .coverage
 htmlcov/

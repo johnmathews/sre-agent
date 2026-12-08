@@ -243,6 +243,7 @@ Optional settings. An empty value turns the feature off:
 | `USER_TIMEZONE`                             | IANA timezone for the prompt, `get_current_time` and the cron jobs. Default `UTC` |
 | `REPORT_SCHEDULE_CRON`, `SMTP_*`            | Scheduled weekly report and its email                                         |
 | `REPORT_TRAFFIC_EXCLUDE_IPS`, `REPORT_TRAFFIC_APPS_PAGE_HOST` | The report's site traffic: IPs left out (a regex; empty counts everyone) and the apps page's host |
+| `CLOUDFLARE_ANALYTICS_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `REPORT_CLOUDFLARE_HOSTS` | The report's Cloudflare Web Analytics rows: an Account Analytics Read token, the account ID and the hostnames to show (comma-separated; any empty = not configured) |
 | `UPGRADE_ADVISOR_*`                         | Upgrade Advisor                                                               |
 | `INCIDENT_*`, `GATUS_*`, `PUSHOVER_*`       | Incident explainer                                                            |
 

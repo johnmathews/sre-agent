@@ -609,8 +609,11 @@ collect_report_data(lookback_days)
   +-- _collect_loki_errors()        → Loki (errors by service + week-over-week delta, then together: error samples
   |                                   and one hourly range query, the timelines of the top 5 and new sources)
   +-- _collect_backup_health()      → PBS (datastore usage + backup freshness)
-  +-- traffic.collect_traffic()     → Loki (page loads in the Traefik log: visitors and pages per site, this week
+  +-- _collect_site_traffic()       → together, then merged:
+  |     traffic.collect_traffic()   → Loki (page loads in the Traefik log: visitors and pages per site, this week
   |                                   and last, referrer hosts; six instant queries, one at a time)
+  |     cloudflare.collect_cloudflare() → Cloudflare GraphQL (visits and page loads per configured host; 14
+  |                                   one-day queries, one at a time)
   |
   v
 _load_previous_report()             → Memory store (last week's text, for the LLM's context)
@@ -645,9 +648,9 @@ for that section, which then reads "No data" — the report is always generated,
      on last week; green otherwise.
    - Backups: red when any group is stale (older than 24 h) or a PBS datastore is above 85% full; green otherwise.
    - Claude cost: red when the week's total across all apps is above `REPORT_COST_WARN_USD` (default $50).
-   - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors · up 12% · busiest: blog". The
-     change is "new" when last week had no visitors, and left out when last week's query failed; "no data" when
-     Loki did not answer.
+   - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors · up 12% · busiest: journal".
+     Traefik's numbers only (Cloudflare counts visits, another unit). The change is "new" when last week had no
+     visitors, and left out when last week's query failed; "no data" when Loki did not answer.
 3. **Needs you** — the numbered list (LLM or rules).
 4. **Log errors** — the top 5 services by count, each with a strip of its week, the count and its status (below),
    then a one-line key to the strip, "+ N more services, M errors" and the biggest drop outside the top 5. Without
@@ -661,8 +664,10 @@ for that section, which then reads "No data" — the report is always generated,
    the missing source is named.
 7. **Site traffic** — per site, most visitors first: grey bars, visitors, page loads and the change on last week in
    grey ("new" for a site with no visitors last week; a site with visitors last week and none this week stays, at 0).
-   Then "Came from": the top 4 referrer hosts by visitors. A grey note says where the counts come from and whether
-   the home connection is left out. See "Site traffic" below. `render.TrafficData` is the contract between the
+   Then the Cloudflare rows, marked `CF`, in `REPORT_CLOUDFLARE_HOSTS` order: visits instead of visitors. Then
+   "Came from": the top 4 referrer hosts by visitors. A grey note says where the counts come from and whether
+   the home connection is left out; one muted line more when Cloudflare is not configured or could not be read.
+   See "Site traffic" and "Cloudflare Web Analytics" below. `render.TrafficData` is the contract between the
    collectors and the renderer (module docstring of `src/report/render.py`).
 8. **Footer** — "N image updates pending, in Monday's advisor digest." when Grafana's image-update rules (`Container
    image stale`, `App update available`; `render.IMAGE_UPDATE_RULES`) are firing, then the sent-by line. Those alerts
@@ -740,8 +745,42 @@ so the email's numbers equal that dashboard's over the same seven days. The coun
   week is empty and every site shows "new". Loki keeps 31 days.
 - **Archive:** the data JSON saved with each report holds the traffic too (`report_data["traffic"]`).
 
-The blog and Parkahead are not behind Traefik, so they are not in these counts. `TrafficSite.source` already allows
-`"cloudflare"` rows for a Cloudflare Web Analytics collector (planned in JOH-28; not built yet).
+The blog and Parkahead are not behind Traefik, so they are not in these counts: they come from Cloudflare (below).
+
+### Cloudflare Web Analytics
+
+`src/report/cloudflare.py` adds one row per host in `REPORT_CLOUDFLARE_HOSTS` (production:
+`python-blog.johnmathews.is,parkahead.eu`), read from Cloudflare Web Analytics, the beacon on those sites
+(home-server `documentation/site-analytics.md`).
+
+- **What it counts:** page loads (`count`) and visits (`sum.visits`). Cloudflare has no unique-visitor count, so the
+  rows say visits, never visitors, and their numbers are never added to the board's visitor total. The beacon never
+  reaches the household (AdGuard blocks it) nor anyone with an ad blocker; the note under the table says so.
+- **The query:** `POST https://api.cloudflare.com/client/v4/graphql` with `Authorization: Bearer
+  <CLOUDFLARE_ANALYTICS_TOKEN>` (Account Analytics Read only):
+  `viewer { accounts(filter: {accountTag: $a}) { rumPageloadEventsAdaptiveGroups(limit: 50, filter:
+  {datetime_geq: $s, datetime_lt: $e}) { count sum { visits } avg { sampleInterval } dimensions { requestHost } } } }`.
+  `site_info/list` is not used (this token may not read it).
+- **One query per day:** a query over a whole week is sampled and unstable (on 2026-12-08 the same blog week came
+  back 60, 77 or 100 depending on the query's shape, all multiples of 10). One query per 24-hour slice gave the same
+  numbers on every run. So the collector sends 14 queries (`2 × REPORT_LOOKBACK_DAYS`), one after another, 15 s
+  timeout each: contiguous 24-hour slices ending at the report's end (cut to the minute), the same window as the
+  Traefik rows, and sums them per host and week. Even then an older day can come back sampled
+  (`avg.sampleInterval` 10, on 2026-11-25): a week with a sampled day reads "about" (its visits and pages for this
+  week, its change for last week).
+- **Hosts:** only the listed hosts, matched case-insensitively against `requestHost`, so `localhost` (Parkahead's
+  tests) and the hosts the Traefik rows already count (the apps page's domain) are left out. A listed host with no page loads is
+  a row of zeros, never hidden: a configured site that counts nothing points at a beacon problem. Each row is named by
+  the host's first label (`python-blog`, `parkahead`; `www.` skipped), or the whole host when two would share it.
+- **Not configured:** any of `CLOUDFLARE_ANALYTICS_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `REPORT_CLOUDFLARE_HOSTS` empty
+  sends nothing; the Traefik rows render as before plus "Cloudflare Web Analytics not configured."
+- **Failure:** an HTTP error, a timeout, a GraphQL `errors` array (even with HTTP 200), no account or an answer of
+  another shape fails the whole collection at that day (a partial week would be a wrong sum) and stops the rest. The
+  Traefik rows stay, plus "Cloudflare Web Analytics could not be read; its sites are left out this week." Logs give
+  the status code or the exception class, never the request (its headers hold the token). When Loki fails but
+  Cloudflare answers, the section shows the Cloudflare rows alone, the board reads "no data".
+- **Archive:** each Cloudflare row is in `report_data["traffic"]["sites"]` with `source: "cloudflare"`, and
+  `report_data["traffic"]["cloudflare"]` holds the state (`ok`, `not_configured`, `failed`).
 
 ### Delivery
 

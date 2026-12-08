@@ -752,7 +752,7 @@ class TestMissingData:
 
 
 # ---------------------------------------------------------------------------
-# Site traffic: the W3/W4 slot, rendered from a fake TrafficData
+# Site traffic: Traefik and Cloudflare rows, rendered from a fake TrafficData
 # ---------------------------------------------------------------------------
 
 
@@ -768,34 +768,38 @@ def _traffic() -> TrafficData:
         total_visitors=214,
         total_visitors_last_week=191,
         referrers=[Referrer(host="google.com", count=38), Referrer(host="github.com", count=9)],
+        cloudflare="ok",
     )
 
 
 class TestTrafficRender:
     def test_board_row_is_grey(self) -> None:
         rows = board(view_of(empty_data(), traffic=_traffic()))
-        assert rows["Site traffic"] == ("none", "214 visitors · up 12% · busiest: blog")
+        # Traefik's distinct visitors only: Cloudflare's visits are another unit, so the blog is never "busiest".
+        assert rows["Site traffic"] == ("none", "214 visitors · up 12% · busiest: apps")
 
     def test_rows(self) -> None:
         traffic = view_of(empty_data(), traffic=_traffic()).traffic
         assert traffic is not None
-        assert [(r.site, r.visitors, r.page_loads, r.bar, r.change) for r in traffic.rows] == [
-            ("blog", "96", "171", 100, "+19%"),
-            ("apps", "42", "58", 44, "+31%"),
-            ("parkahead", "29", "40", 30, "new"),
-            ("sre", "8", "12", 8, "+3"),
-            ("<x>", "0", "0", 1, "±0"),
+        # Traefik rows by visitors, then the Cloudflare rows in their configured order, all on one bar scale.
+        assert [(r.site, r.visitors, r.page_loads, r.bar, r.change, r.cloudflare) for r in traffic.rows] == [
+            ("apps", "42", "58", 44, "+31%", False),
+            ("sre", "8", "12", 8, "+3", False),
+            ("<x>", "0", "0", 1, "±0", False),
+            ("blog", "96", "171", 100, "+19%", True),
+            ("parkahead", "29", "40", 30, "new", True),
         ]
         assert traffic.came_from == "google.com 38, github.com 9"
 
     def test_rendered(self) -> None:
         view = view_of(empty_data(), traffic=_traffic())
         note = (
-            "The sites behind Traefik are counted from its access log; the blog and Parkahead from Cloudflare Web "
-            "Analytics, which misses visitors with ad blockers. Your home connection is left out of both."
+            "Counted from the Traefik log. Your home connection is left out. CF: counted by Cloudflare Web Analytics, "
+            "in visits, not visitors. It misses ad blockers and never counts the household (AdGuard blocks its beacon)."
         )
         text, page = render_text(view), render_html(view)
-        assert "- blog: 96 visitors, 171 pages (+19%)" in text
+        assert "- blog (CF): 96 visits, 171 pages (+19%)" in text
+        assert "- apps: 42 visitors, 58 pages (+31%)" in text
         assert "Came from: google.com 38, github.com 9" in text
         assert note in text
         assert "<b>Came from:</b> google.com 38, github.com 9" in page

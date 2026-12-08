@@ -1,7 +1,8 @@
 """Weekly reliability report: collectors and orchestration.
 
 Queries Prometheus, Grafana, Loki and PBS directly, not through the LangChain agent (site traffic comes from
-``src/report/traffic.py``), then makes one LLM call that writes the "Needs you" list: at most three items, as JSON.
+``src/report/traffic.py`` and ``src/report/cloudflare.py``), then makes one LLM call that writes the "Needs you"
+list: at most three items, as JSON.
 Every number in the email comes from the collected data; when the LLM fails or answers garbage, fixed rules write the
 list instead. ``src/report/render.py`` builds the view model and both email bodies. Each collector is independent and
 wrapped so a partial report is always produced.
@@ -25,6 +26,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from src.agent.llm import _is_oauth_token, _is_retryable_llm_error, create_llm
 from src.config import get_settings
+from src.report.cloudflare import CloudflareTraffic, collect_cloudflare, merge_traffic
 from src.report.render import (
     DATASTORE_FULL_PERCENT,
     DEGRADED_AVAILABILITY,
@@ -706,6 +708,23 @@ async def _collect_backup_health(lookback_days: int) -> BackupHealthData | None:
 # ---------------------------------------------------------------------------
 
 
+async def _collect_site_traffic(lookback_days: int) -> TrafficData | None:
+    """The Traefik rows (Loki) and the Cloudflare rows, side by side: different backends, so asked at the same time.
+
+    A Cloudflare failure never costs the Traefik rows: it becomes a "could not be read" line.
+    """
+    traefik, cloudflare = await asyncio.gather(
+        collect_traffic(lookback_days), collect_cloudflare(lookback_days), return_exceptions=True
+    )
+    if isinstance(traefik, BaseException):
+        logger.warning("Site traffic: the Traefik collector failed: %s", type(traefik).__name__)
+        traefik = None
+    if isinstance(cloudflare, BaseException):
+        logger.warning("Site traffic: the Cloudflare collector failed: %s", type(cloudflare).__name__)
+        cloudflare = CloudflareTraffic(state="failed")
+    return merge_traffic(traefik, cloudflare)
+
+
 async def collect_report_data(lookback_days: int) -> dict[str, object]:
     """Run all collectors concurrently, returning partial data on failures."""
     collectors = {
@@ -714,7 +733,7 @@ async def collect_report_data(lookback_days: int) -> dict[str, object]:
         "cost": _collect_claude_cost(lookback_days),
         "loki_errors": _collect_loki_errors(lookback_days),
         "backup_health": _collect_backup_health(lookback_days),
-        "traffic": collect_traffic(lookback_days),
+        "traffic": _collect_site_traffic(lookback_days),
     }
 
     results: dict[str, object] = {}

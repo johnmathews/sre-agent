@@ -598,4 +598,8 @@ class TestGenerateReportWithTraffic:
             "page_loads": 5,
             "visitors_last_week": 2,
             "source": "traefik",
+            "estimated": False,
+            "last_week_estimated": False,
         }
+        assert written["traffic"]["cloudflare"] == "not_configured"
+        assert "Cloudflare Web Analytics not configured." in result.markdown

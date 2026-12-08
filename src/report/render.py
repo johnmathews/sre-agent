@@ -11,20 +11,25 @@ one model out, so the two bodies never disagree. The layout is option A of ``doc
    failed) the rows keep W2's grey bars and the status reads "—".
 5. Backups: fresh or stale groups, PBS datastore use.
 6. Claude cost: per app, grey bars, the total in the heading.
-7. Site traffic: per site, grey bars and grey changes; one grey "No data" line when the collector returned nothing.
+7. Site traffic: per site, grey bars and grey changes, the Cloudflare rows marked CF; one grey "No data" line when
+   neither Loki nor Cloudflare returned anything.
 8. Footer: the pending image updates (one line) and the sent-by line.
 
 Every number shown comes from the data; the LLM only writes the Needs you sentences. The HTML uses inline styles only
 (Gmail drops ``<style>`` blocks and CSS variables) and escapes every value.
 
-Contract for site traffic (``src/report/traffic.py`` fills it from the Traefik log; W4 adds Cloudflare): pass a
-``TrafficData`` to ``build_view``. Each ``TrafficSite`` is one row (site name, distinct visitors, page loads, last
-week's visitors or ``None`` when the site is new, and the source: ``"traefik"`` or ``"cloudflare"``);
-``total_visitors`` and ``total_visitors_last_week`` feed the status board. ``total_visitors_last_week`` is ``None``
-when there is no comparison (last week's query failed): then no row shows a change; 0 means a first week, shown as
-"new". ``referrers`` (host, count) feed the "Came from" line. ``home_excluded`` is False when the Traefik counts
-include the home connection (``REPORT_TRAFFIC_EXCLUDE_IPS`` empty), and the note says so. Traffic is never red or
-green: its dot and its changes stay grey. The source note names Cloudflare only when a Cloudflare row is present.
+Contract for site traffic (``src/report/traffic.py`` fills it from the Traefik log, ``src/report/cloudflare.py``
+adds the Cloudflare Web Analytics rows): pass a ``TrafficData`` to ``build_view``. Each ``TrafficSite`` is one row
+(site name, distinct visitors, page loads, last week's visitors or ``None`` when the site is new, and the source:
+``"traefik"`` or ``"cloudflare"``). A Cloudflare row's ``visitors`` are visits (Cloudflare has no visitor count); its
+rows come after the Traefik ones, marked ``CF``, and ``estimated``/``last_week_estimated`` (a sampled day) make its
+figures read "about". ``total_visitors`` and ``total_visitors_last_week`` are Traefik's and alone feed the status
+board. ``total_visitors_last_week`` is ``None`` when there is no comparison (last week's query failed): then no Traefik
+row shows a change; 0 means a first week, shown as "new". ``referrers`` (host, count) feed the "Came from" line.
+``home_excluded`` is False when the Traefik counts include the home connection (``REPORT_TRAFFIC_EXCLUDE_IPS`` empty),
+and the note says so. ``cloudflare`` says whether the Cloudflare rows were read; "not_configured" and "failed" add one
+muted line. ``traefik_ok`` is False when only the Cloudflare rows are here (Loki failed). Traffic is never red or
+green: its dot and its changes stay grey.
 """
 
 import html
@@ -87,24 +92,26 @@ Status = Literal["act", "ok", "none"]
 LogState = Literal["red", "grey", "stopped"]
 Tone = Literal["plain", "bad", "good", "muted"]
 NeedsYouSource = Literal["claude", "rules"]
+# Cloudflare Web Analytics this week: rows read, not configured, or the API failed (src/report/cloudflare.py).
+CloudflareState = Literal["ok", "not_configured", "failed"]
 
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _TYPE_NAMES = {"ct": ("container", "containers"), "vm": ("VM", "VMs"), "host": ("host", "hosts")}
-_TRAFFIC_NOTE_BOTH = (
-    "The sites behind Traefik are counted from its access log; the blog and Parkahead from Cloudflare Web "
-    "Analytics, which misses visitors with ad blockers. Your home connection is left out of both."
-)
 _TRAFFIC_NOTE_TRAEFIK = "Counted from the Traefik log. Your home connection is left out."
 _HOME_COUNTED = "your home connection too (REPORT_TRAFFIC_EXCLUDE_IPS is empty)"
 _TRAFFIC_NOTE_TRAEFIK_ALL = f"Counted from the Traefik log. Every IP is counted, {_HOME_COUNTED}."
-_TRAFFIC_NOTE_BOTH_ALL = (
-    f"The sites behind Traefik are counted from its access log, every IP, {_HOME_COUNTED}; the blog and Parkahead "
-    "from Cloudflare Web Analytics, which misses visitors with ad blockers and the household."
-)
+_TRAFFIC_NOTE_NO_TRAEFIK = "No Traefik numbers: Loki did not answer or is not configured."
+# The mark on a Cloudflare row, and the sentence that explains it (only when such a row is shown).
+CLOUDFLARE_MARK = "CF"
 _TRAFFIC_NOTE_CLOUDFLARE = (
-    "Counted by Cloudflare Web Analytics, which misses visitors with ad blockers. Your home connection is left out."
+    f"{CLOUDFLARE_MARK}: counted by Cloudflare Web Analytics, in visits, not visitors. It misses ad blockers and never "
+    "counts the household (AdGuard blocks its beacon)."
 )
+_CLOUDFLARE_LINE: dict[str, str] = {
+    "not_configured": "Cloudflare Web Analytics not configured.",
+    "failed": "Cloudflare Web Analytics could not be read; its sites are left out this week.",
+}
 _RULES_NOTE = "Claude could not write this list; it comes from fixed rules."
 _NO_DATA = {
     "errors": "No data: Loki did not answer or is not configured.",
@@ -136,6 +143,8 @@ class TrafficSite:
     page_loads: int
     visitors_last_week: int | None
     source: Literal["traefik", "cloudflare"]
+    estimated: bool = False
+    last_week_estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -153,6 +162,8 @@ class TrafficData:
     total_visitors_last_week: int | None
     referrers: Sequence[Referrer]
     home_excluded: bool = True
+    cloudflare: CloudflareState = "not_configured"
+    traefik_ok: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +235,7 @@ class TrafficRow:
     page_loads: str
     bar: int
     change: str
+    cloudflare: bool = False  # visits, not visitors, and marked CLOUDFLARE_MARK
 
 
 @dataclass(frozen=True)
@@ -232,6 +244,7 @@ class TrafficView:
     rows: tuple[TrafficRow, ...]
     came_from: str | None
     note: str
+    cloudflare_line: str | None = None  # "not configured" or "could not be read", muted
 
 
 @dataclass(frozen=True)
@@ -591,7 +604,8 @@ def _cost_row(cost: "CostData | None", warn_usd: float) -> BoardRow:
 
 
 def _traffic_row(traffic: TrafficData | None) -> BoardRow:
-    if traffic is None:
+    """Traefik's numbers only: Cloudflare counts visits, another unit, and its rows are in the section below."""
+    if traffic is None or not traffic.traefik_ok:
         return BoardRow("Site traffic", "none", (Part("no data", "muted"),))
     parts = [Part(_plural(traffic.total_visitors, "visitor", "visitors"))]
     last = traffic.total_visitors_last_week
@@ -605,7 +619,7 @@ def _traffic_row(traffic: TrafficData | None) -> BoardRow:
             parts.append(Part(f"down {-change:.0%}", "muted"))
         else:
             parts.append(Part("same as last week", "muted"))
-    busiest = max(traffic.sites, key=lambda s: s.visitors, default=None)
+    busiest = max((s for s in traffic.sites if s.source == "traefik"), key=lambda s: s.visitors, default=None)
     if busiest is not None and busiest.visitors > 0:
         parts.append(Part(f"busiest: {busiest.site}", "muted"))
     return BoardRow("Site traffic", "none", tuple(parts))
@@ -743,34 +757,50 @@ def _traffic_change(now: int, last: int | None) -> str:
     return f"{(now - last) / last:+.0%}".replace("-", "−")
 
 
+def _about(text: str, estimated: bool) -> str:
+    return f"about {text}" if estimated and text else text
+
+
 def _traffic_view(traffic: TrafficData | None) -> TrafficView | None:
     if traffic is None:
         return None
-    sites = sorted(traffic.sites, key=lambda s: s.visitors, reverse=True)
-    largest = sites[0].visitors if sites else 0
+    # The Traefik rows by visitors, then the Cloudflare rows in their configured order (a stable sort).
+    sites = sorted(traffic.sites, key=lambda s: (s.source == "cloudflare", -s.visitors if s.source == "traefik" else 0))
+    largest = max((s.visitors for s in sites), default=0)
     compared = traffic.total_visitors_last_week is not None
     rows = tuple(
         TrafficRow(
             site=s.site,
-            visitors=f"{s.visitors:,}",
-            page_loads=f"{s.page_loads:,}",
+            visitors=_about(f"{s.visitors:,}", s.estimated),
+            page_loads=_about(f"{s.page_loads:,}", s.estimated),
             bar=_bar(s.visitors, largest),
-            change=_traffic_change(s.visitors, s.visitors_last_week) if compared else "",
+            # Cloudflare's last week is always known when its rows are here (all 14 days or none).
+            change=_about(_traffic_change(s.visitors, s.visitors_last_week), s.estimated or s.last_week_estimated)
+            if compared or s.source == "cloudflare"
+            else "",
+            cloudflare=s.source == "cloudflare",
         )
         for s in sites
     )
-    sources = {s.source for s in traffic.sites}
-    if sources == {"cloudflare"}:
-        note = _TRAFFIC_NOTE_CLOUDFLARE
-    elif sources == {"traefik"} or not sources:
-        note = _TRAFFIC_NOTE_TRAEFIK if traffic.home_excluded else _TRAFFIC_NOTE_TRAEFIK_ALL
+    if not traffic.traefik_ok:
+        note = _TRAFFIC_NOTE_NO_TRAEFIK
     else:
-        note = _TRAFFIC_NOTE_BOTH if traffic.home_excluded else _TRAFFIC_NOTE_BOTH_ALL
+        note = _TRAFFIC_NOTE_TRAEFIK if traffic.home_excluded else _TRAFFIC_NOTE_TRAEFIK_ALL
+    if any(row.cloudflare for row in rows):
+        note += f" {_TRAFFIC_NOTE_CLOUDFLARE}"
     came_from = ", ".join(f"{r.host} {r.count:,}" for r in traffic.referrers) or None
-    heading_note = _plural(traffic.total_visitors, "visitor", "visitors")
-    if traffic.total_visitors_last_week is not None:
-        heading_note += f", last week {traffic.total_visitors_last_week:,}"
-    return TrafficView(heading_note=heading_note, rows=rows, came_from=came_from, note=note)
+    heading_note = ""
+    if traffic.traefik_ok:
+        heading_note = _plural(traffic.total_visitors, "visitor", "visitors")
+        if traffic.total_visitors_last_week is not None:
+            heading_note += f", last week {traffic.total_visitors_last_week:,}"
+    return TrafficView(
+        heading_note=heading_note,
+        rows=rows,
+        came_from=came_from,
+        note=note,
+        cloudflare_line=_CLOUDFLARE_LINE.get(traffic.cloudflare),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -833,15 +863,20 @@ def render_text(view: ReportView) -> str:
     if traffic is None:
         out += ["", "## Site traffic", "", _NO_DATA["traffic"]]
     else:
-        out += ["", f"## Site traffic ({traffic.heading_note})", ""]
+        heading = f"## Site traffic ({traffic.heading_note})" if traffic.heading_note else "## Site traffic"
+        out += ["", heading, ""]
         for t in traffic.rows:
             change = f" ({t.change})" if t.change else ""
-            visitors = "visitor" if t.visitors == "1" else "visitors"
-            pages = "page" if t.page_loads == "1" else "pages"
-            out.append(f"- {t.site}: {t.visitors} {visitors}, {t.page_loads} {pages}{change}")
+            one = t.visitors.removeprefix("about ") == "1"
+            visitors = ("visit" if one else "visits") if t.cloudflare else ("visitor" if one else "visitors")
+            pages = "page" if t.page_loads.removeprefix("about ") == "1" else "pages"
+            site = f"{t.site} ({CLOUDFLARE_MARK})" if t.cloudflare else t.site
+            out.append(f"- {site}: {t.visitors} {visitors}, {t.page_loads} {pages}{change}")
         if traffic.came_from:
             out.append(f"- Came from: {traffic.came_from}")
         out.append(traffic.note)
+        if traffic.cloudflare_line:
+            out.append(traffic.cloudflare_line)
 
     out += ["", "---", "", *view.footer]
     return "\n".join(out) + "\n"
@@ -1013,7 +1048,8 @@ def _traffic_html(traffic: TrafficView | None) -> str:
     if traffic is None:
         return _heading("Site traffic") + f'<p style="{_SMALL}">{_esc(_NO_DATA["traffic"])}</p>'
     head = "text-align:right;padding:2px 0 2px 10px;"
-    out = [_heading("Site traffic", traffic.heading_note)]
+    nowrap = "text-align:right;white-space:nowrap;"  # "about −57%" on one line at phone width
+    out = [_heading("Site traffic", traffic.heading_note or None)]
     out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 6px;">')
     out.append(
         '<tr style="color:#475467;font-size:12px;"><td style="padding:2px 0;">Site</td><td></td>'
@@ -1022,11 +1058,12 @@ def _traffic_html(traffic: TrafficView | None) -> str:
     )
     for index, row in enumerate(traffic.rows):
         widths = (" width:110px;", " width:56px;", " width:46px;", " width:52px;") if index == 0 else ("",) * 4
+        mark = f' <span style="font-size:11px;color:#475467;">{CLOUDFLARE_MARK}</span>' if row.cloudflare else ""
         out.append(
-            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.site)}</td>{_bar_cell(row.bar)}'
-            f'<td style="text-align:right;{widths[1]}">{_esc(row.visitors)}</td>'
-            f'<td style="text-align:right;padding-left:10px;{widths[2]}">{_esc(row.page_loads)}</td>'
-            f'<td style="text-align:right;padding-left:10px;color:#475467;{widths[3]}">{_esc(row.change)}</td></tr>'
+            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.site)}{mark}</td>{_bar_cell(row.bar)}'
+            f'<td style="{nowrap}{widths[1]}">{_esc(row.visitors)}</td>'
+            f'<td style="{nowrap}padding-left:10px;{widths[2]}">{_esc(row.page_loads)}</td>'
+            f'<td style="{nowrap}padding-left:10px;color:#475467;{widths[3]}">{_esc(row.change)}</td></tr>'
         )
     out.append("</table>")
     if traffic.came_from:
@@ -1034,9 +1071,12 @@ def _traffic_html(traffic: TrafficView | None) -> str:
             f'<ul style="margin:0 0 6px;padding-left:20px;font-size:14px;">'
             f"<li><b>Came from:</b> {_esc(traffic.came_from)}</li></ul>"
         )
-    out.append(
-        f'<div style="font-size:12px;color:#475467;margin:0 0 20px;line-height:1.45;">{_esc(traffic.note)}</div>'
-    )
+    note = "font-size:12px;color:#475467;line-height:1.45;"
+    if traffic.cloudflare_line:
+        out.append(f'<div style="{note}margin:0 0 4px;">{_esc(traffic.note)}</div>')
+        out.append(f'<div style="{note}margin:0 0 20px;color:#667085;">{_esc(traffic.cloudflare_line)}</div>')
+    else:
+        out.append(f'<div style="{note}margin:0 0 20px;">{_esc(traffic.note)}</div>')
     return "".join(out)
 
 

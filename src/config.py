@@ -14,6 +14,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 CLIENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 # UPGRADE_ADVISOR_DIGEST_WEEKDAY values, in date.weekday() order (Monday is 0).
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+# One hostname in REPORT_CLOUDFLARE_HOSTS: labels and dots, no scheme, port or path.
+HOSTNAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
+
+
+def parse_hosts(raw: str) -> list[str]:
+    """Split a comma-separated host list: trimmed, lower-cased, empty items skipped, order kept."""
+    return [host for item in raw.split(",") if (host := item.strip().lower())]
 
 
 def parse_client_names(raw: str) -> dict[str, str]:
@@ -99,6 +106,12 @@ class Settings(BaseSettings):
     # The apps page's host (apps.<domain>): its referrals read "apps page", and other hosts of that domain are left
     # out of "Came from". Empty shows every referrer host as it is.
     report_traffic_apps_page_host: str = ""
+    # Cloudflare Web Analytics in the Site traffic section (src/report/cloudflare.py). The token needs Account
+    # Analytics Read only. REPORT_CLOUDFLARE_HOSTS lists the hostnames to show, comma-separated (others, such as
+    # localhost or the sites counted from the Traefik log, are left out). Any of the three empty = not configured.
+    cloudflare_analytics_token: str = ""
+    cloudflare_account_id: str = ""
+    report_cloudflare_hosts: str = ""
 
     # Extra document directories for RAG ingestion (comma-separated absolute paths)
     extra_docs_dirs: str = ""
@@ -238,6 +251,15 @@ class Settings(BaseSettings):
             _ = re.compile(value)
         except re.error as exc:
             raise ValueError(f"REPORT_TRAFFIC_EXCLUDE_IPS is not a regex: {exc}") from exc
+        return value
+
+    @field_validator("report_cloudflare_hosts")
+    @classmethod
+    def _validate_cloudflare_hosts(cls, value: str) -> str:
+        """Hostnames only: the list is matched against Cloudflare's requestHost, so a URL would match nothing."""
+        for position, host in enumerate(parse_hosts(value), start=1):
+            if not HOSTNAME_RE.fullmatch(host):
+                raise ValueError(f"REPORT_CLOUDFLARE_HOSTS item {position} is not a hostname (no scheme, port or path)")
         return value
 
     @field_validator("upgrade_advisor_public_base_url")

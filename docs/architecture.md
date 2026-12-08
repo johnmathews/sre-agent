@@ -662,23 +662,27 @@ for that section, which then reads "No data" — the report is always generated,
      numbers only (Cloudflare counts visits, another unit); "no data" when Loki did not answer.
 3. **Needs you** — the numbered list (LLM or rules).
 4. **Image updates** — "16 containers have a newer image" on its own emphasised line, from the container-status
-   exporter. Then the ones to upgrade by hand, by host, each container a pill (versions inside it only when the major
-   version changes: "prowlarr 2.6 → 3.1"), grouped by the command that upgrades them, shown under each group
-   (`make media-stack-upgrade`), the containers without one last ("no make target"). `REPORT_UPGRADE_COMMANDS` holds
+   exporter. Then the ones to upgrade by hand in groups, one per host and command: the host as a dark subheading with
+   its command on the same line ("media vm `make media-stack-upgrade`", or "no make target"; a host's groups without
+   a command last), then its containers as pills. A pill's colour is the update's size (`render.update_kind`): green
+   a minor update (same major version, or the same tag rebuilt, `latest`, `24.04`), orange a major version (its
+   versions inside: "prowlarr · 2.6 → 3.1"), white when a version is missing or not a number; a key of three
+   swatches closes the section. `REPORT_UPGRADE_COMMANDS` holds
    the commands: `command=container container;command=container`, checked at startup; home-server sets it from
    `infra_vm_sre_report_upgrade_commands`. Then the ones the Upgrade Advisor deploys itself, as pills with its verdict
-   ("dozzle · held: too new", "loki · upgrade approved", "navidrome · waiting for you" in red). Pills since
-   2026-12-08: a comma list ran into one block. The advisor's containers are those it has a
+   ("dozzle · held: too new", "loki · upgrade approved", "navidrome · waiting for you" in red), coloured the same way.
+   Pills since 2026-12-08: a comma list ran into one block, and grey pills had too little contrast. The advisor's containers are those it has a
    verdict for. It replaced the footer line "N image updates pending, in Monday's advisor digest.", which John found
    hidden (2026-12-08) and which counted Grafana's image alerts: they covered 12 containers when the exporter had 16,
    and the advisor deploys only 4 of them. Those Grafana alerts (`render.IMAGE_UPDATE_RULES`) are still never listed
    as faults or given to the LLM.
 5. **Log errors** — the top 5 services by count, each with a strip of its week, the count and its status:
-   "Unresolved" (red when new, rising or constant, grey otherwise) or "Resolved" (green).
+   "Unresolved" (red when new, rising or constant, grey otherwise) or "Resolved" (green), beside the service's name; the
+   count follows the strip directly (no right-aligned column).
    The reason (new, up 214%, usual level), the strip key and the line for the other services were cut on 2026-12-08:
    they did not change what John does. Without timelines the rows show W2's grey bars and the status "—". The plain
-   text has the same rows without the strip: `- mikrotik_exporter: 7,469 · unresolved`,
-   `- journal-server: 139 · resolved`.
+   text has the same rows without the strip: `- mikrotik_exporter (unresolved): 7,469`,
+   `- journal-server (resolved): 139`.
 6. **Data storage** — all backups fresh (by type) or the stale groups in red, then one row per disk with how full it
    is (a bar on a light track, the percent, used of total), fullest first: the NAS pools, the Proxmox guest storage,
    the PBS datastores. Percentages are the ones each product's UI shows: TrueNAS's pool allocated over size, Proxmox's

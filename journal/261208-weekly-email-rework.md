@@ -122,3 +122,12 @@ John's next round, on the email with spindowns and power:
   `REPORT_UPGRADE_COMMANDS`), next to the makefile it names, so sre-agent holds no homelab target names. On the first
   email 7 of the 12 by-hand containers have a target (`media-stack-upgrade`, `journal-upgrade`); atuin_database,
   fitness-mail-proxy, iperf3, portainer and onecli-postgres-1 have none and say "no make target".
+
+## Midnight: colour in Image updates, status beside the name
+
+On the 23:48 email John found Image updates all grey. Now each host is a dark subheading with its `make` command on the
+same line, and each pill is coloured by the update's size: green minor, orange major (his convention). Five of the 16
+outdated containers report no version (onecli-postgres-1, atuin_database, portainer, blackbox_exporter, and iperf3's
+running one), so "minor" cannot be claimed for them: they get a white pill, and a three-swatch key explains the colours.
+A same-tag rebuild (`latest` to `latest`, `24.04`) counts as minor. In Log errors the status sits beside the service's
+name and the count follows the strip directly, closing the gap the right-aligned count column left.

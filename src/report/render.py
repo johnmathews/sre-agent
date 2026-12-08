@@ -256,9 +256,13 @@ class StorageView:
     note: str | None  # a source that did not answer, muted
 
 
+UpdateKind = Literal["minor", "major", "unknown"]
+
+
 @dataclass(frozen=True)
 class UpdatePill:
     name: str  # the container
+    kind: UpdateKind = "unknown"  # green, orange, white (John, 2026-12-08)
     versions: str | None = None  # "2.6 → 3.1", only when the major version changes
     note: str | None = None  # the advisor's verdict: "held: too new"
     waiting: bool = False  # the advisor waits for John: red
@@ -266,14 +270,15 @@ class UpdatePill:
 
 @dataclass(frozen=True)
 class UpdateGroup:
-    pills: tuple[UpdatePill, ...]
+    host: str  # "media vm"
     command: str | None  # "make media-stack-upgrade"; None when REPORT_UPGRADE_COMMANDS names none
+    pills: tuple[UpdatePill, ...]
 
 
 @dataclass(frozen=True)
 class UpdatesView:
     total: int
-    by_hand: tuple[tuple[str, tuple[UpdateGroup, ...]], ...]  # (host, its groups: by command, the rest last)
+    by_hand: tuple[UpdateGroup, ...]  # by host, then by command, the ones without a command last
     by_hand_count: int
     advisor: tuple[UpdatePill, ...]  # the containers the advisor deploys itself, with its verdict
     note: str | None  # the advisor store could not be read, muted
@@ -847,6 +852,17 @@ def _short_version(version: str) -> str | None:
     return found.group(0) if found else None
 
 
+def update_kind(current: str, available: str) -> UpdateKind:
+    """Major when the major version changes; minor when it does not, or the tag is the same (a rebuild of
+    ``latest``, ``24.04``); unknown when a version is missing or not a number."""
+    old, new = _short_version(current), _short_version(available)
+    if old and new:
+        return "major" if old.split(".")[0] != new.split(".")[0] else "minor"
+    if current == available and any(ch.isalnum() for ch in current):
+        return "minor"
+    return "unknown"
+
+
 def _versions(update: "ImageUpdate") -> str | None:
     """``2.6 → 3.1`` when the major version changes, else None."""
     old, new = _short_version(update["current"]), _short_version(update["available"])
@@ -857,7 +873,7 @@ def _versions(update: "ImageUpdate") -> str | None:
 
 def _pill_text(pill: UpdatePill) -> str:
     """The plain-text form: ``prowlarr (2.6 → 3.1)``, ``dozzle (held: too new)``."""
-    extra = [part for part in (pill.versions, pill.note) if part]
+    extra = [part for part in (pill.versions and f"{pill.versions}, major", pill.note) if part]
     return f"{pill.name} ({', '.join(extra)})" if extra else pill.name
 
 
@@ -873,27 +889,24 @@ def _updates_view(updates: "ImageUpdatesData | None") -> UpdatesView | None:
     by_hand_count = 0
     for update in updates["updates"]:
         verdict = update["advisor"]
+        kind = update_kind(update["current"], update["available"])
         if verdict is None:
             by_hand_count += 1
             groups = hosts.setdefault(update["host"], {})
-            groups.setdefault(update.get("command"), []).append(UpdatePill(update["container"], _versions(update)))
+            pill = UpdatePill(update["container"], kind, _versions(update))
+            groups.setdefault(update.get("command"), []).append(pill)
             continue
         word = (
             f"held: {update['reason']}"
             if verdict == "hold" and update["reason"]
             else _ADVISOR_WORDS.get(verdict, "held")
         )
-        advisor.append(UpdatePill(update["container"], _versions(update), word, waiting=verdict == "needs_you"))
+        advisor.append(UpdatePill(update["container"], kind, _versions(update), word, waiting=verdict == "needs_you"))
     by_hand = tuple(
-        (
-            host,
-            tuple(
-                UpdateGroup(tuple(pills), command)
-                # The ones with a command first, by command; the ones without last.
-                for command, pills in sorted(groups.items(), key=lambda item: (item[0] is None, item[0] or ""))
-            ),
-        )
+        UpdateGroup(host, command, tuple(pills))
         for host, groups in sorted(hosts.items())
+        # Within a host, the groups with a command first, by command; the one without last.
+        for command, pills in sorted(groups.items(), key=lambda item: (item[0] is None, item[0] or ""))
     )
     note = None if updates["advisor_ok"] else _ADVISOR_UNREAD
     return UpdatesView(
@@ -1040,11 +1053,9 @@ def render_text(view: ReportView) -> str:
             out += [f"**{_updates_headline(updates)}.**", ""]
         if updates.by_hand:
             out.append(f"To upgrade by hand ({updates.by_hand_count}):")
-            for host, groups in updates.by_hand:
-                out.append(f"- {host}")
-                for group in groups:
-                    names = ", ".join(_pill_text(p) for p in group.pills)
-                    out.append(f"  - {names}: {group.command or 'no make target'}")
+            for group in updates.by_hand:
+                names = ", ".join(_pill_text(p) for p in group.pills)
+                out.append(f"- {group.host} · {group.command or 'no make target'}: {names}")
         if updates.advisor:
             names = ", ".join(_pill_text(p) for p in updates.advisor)
             out.append(f"The Upgrade Advisor deploys these itself: {names}.")
@@ -1062,8 +1073,8 @@ def render_text(view: ReportView) -> str:
         if not errors.rows:
             out.append("No errors logged this week.")
         for row in errors.rows:
-            status = f" · {row.status_text}" if row.status_text else ""
-            out.append(f"- {row.service}: {row.count}{status}")
+            status = f" ({row.status_text})" if row.status_text else ""
+            out.append(f"- {row.service}{status}: {row.count}")
 
     out += ["", "## Data storage", ""]
     if view.storage is None:
@@ -1214,14 +1225,13 @@ def _errors_html(errors: ErrorsView | None) -> str:
         status = _part_html(row.status) if row.status else "—"
         muted = "" if row.status else "color:#475467;"
         if row.strip:
-            # Two lines per service, so a phone (about 330 px of content) never scrolls sideways: the name and count,
-            # then the strip with the status beside it, wrapping under the strip when there is no room.
+            # Two lines per service, so a phone (about 330 px of content) never scrolls sideways: the name with its
+            # status beside it, then the strip with the count right after it (John, 2026-12-08).
             out.append(
-                f'<tr><td style="padding:6px 0 2px;">{_esc(row.service)}</td>'
-                f'<td style="padding:6px 0 2px;text-align:right;width:60px;">{_esc(row.count)}</td></tr>'
-                f'<tr><td colspan="2" style="padding:0 0 4px;font-size:13px;{muted}">'
-                f'{_strip_html(row.strip, inline=True)}<span style="display:inline-block;white-space:nowrap;">'
-                f"{status}</span></td></tr>"
+                f'<tr><td style="padding:6px 0 2px;">{_esc(row.service)} '
+                f'<span style="font-size:13px;{muted}">{status}</span></td></tr>'
+                f'<tr><td style="padding:0 0 4px;">{_strip_html(row.strip, inline=True)}'
+                f'<span style="white-space:nowrap;">{_esc(row.count)}</span></td></tr>'
             )
             continue
         widths = (" width:130px;", " width:52px;", " width:170px;") if index == 0 else ("", "", "")
@@ -1327,46 +1337,56 @@ def _updates_html(updates: UpdatesView | None) -> str:
     out.append(f'<p style="{_HEADLINE}">{_esc(_updates_headline(updates))}</p>')
     if updates.by_hand:
         out.append(f'<div style="{_SUBHEAD}">To upgrade by hand ({updates.by_hand_count})</div>')
-        for host, groups in updates.by_hand:
-            out.append(f'<div style="margin:0 0 8px;"><div style="{_HOST}">{_esc(host)}</div>')
-            for group in groups:
-                pills = "".join(_update_pill_html(p) for p in group.pills)
-                command = (
-                    f'<code style="{_CODE}">{_esc(group.command)}</code>'
-                    if group.command
-                    else '<span style="color:#475467;">no make target</span>'
-                )
-                out.append(f'<div style="margin:0 0 4px;">{pills}<div style="font-size:13px;">{command}</div></div>')
-            out.append("</div>")
+        for group in updates.by_hand:
+            # The host is the group's subheading, its command on the same line (John, 2026-12-08).
+            command = (
+                f'<code style="{_CODE}">{_esc(group.command)}</code>'
+                if group.command
+                else '<span style="font-weight:400;color:#475467;">no make target</span>'
+            )
+            pills = "".join(_update_pill_html(p) for p in group.pills)
+            out.append(f'<div style="{_HOST}">{_esc(group.host)} &nbsp;{command}</div><div>{pills}</div>')
     if updates.advisor:
         out.append(f'<div style="{_SUBHEAD}margin-top:12px;">The Upgrade Advisor deploys these itself</div>')
-        out.append(f'<div style="margin:0 0 8px;">{"".join(_update_pill_html(p) for p in updates.advisor)}</div>')
-    out.append(f'<div style="{_SMALL}">{_esc(updates.note or "")}</div>')
+        out.append(f'<div style="margin:0 0 4px;">{"".join(_update_pill_html(p) for p in updates.advisor)}</div>')
+    out.append(f'<div style="{_SMALL}margin-top:4px;">{_KEY_HTML}</div>')
+    if updates.note:
+        out.append(f'<div style="{_SMALL}">{_esc(updates.note)}</div>')
     return "".join(out)
 
 
 _HEADLINE = "font-size:16px;font-weight:600;margin:0 0 12px;"
 _SUBHEAD = "font-weight:600;margin:0 0 6px;"
-_HOST = "font-size:13px;color:#475467;margin:0 0 3px;"
+_HOST = "font-size:14px;font-weight:600;color:#101828;margin:10px 0 4px;"
 _UPDATE_PILL = (
-    "display:inline-block;padding:1px 8px;margin:0 4px 4px 0;border:1px solid #d0d5dd;border-radius:10px;"
-    "background:#f9fafb;font-size:13px;line-height:20px;white-space:nowrap;"
+    "display:inline-block;padding:1px 8px;margin:0 4px 4px 0;border:1px solid;border-radius:10px;"
+    "font-size:13px;line-height:20px;white-space:nowrap;"
 )
-_UPDATE_PILL_WAITING = "border-color:#fda29b;background:#fef3f2;color:#b42318;font-weight:600;"
+# (border, background, text): green a minor update, orange a major version, white a version unknown, red waiting.
+_PILL_COLOURS: dict[str, tuple[str, str, str]] = {
+    "minor": ("#75e0a7", "#ecfdf3", "#085d3a"),
+    "major": ("#f7b27a", "#fef6ee", "#93370d"),
+    "unknown": ("#98a2b3", "#ffffff", "#101828"),
+    "waiting": ("#fda29b", "#fef3f2", "#b42318"),
+}
+
+
+def _pill_swatch(kind: str, text: str) -> str:
+    border, background, ink = _PILL_COLOURS[kind]
+    return f'<span style="{_UPDATE_PILL}border-color:{border};background:{background};color:{ink};">{text}</span>'
+
+
+_KEY_HTML = "".join(
+    _pill_swatch(kind, label)
+    for kind, label in (("minor", "minor"), ("major", "major version"), ("unknown", "version unknown"))
+)
 
 
 def _update_pill_html(pill: UpdatePill) -> str:
-    """One container as a pill: the name, then its versions and the advisor's verdict, muted."""
+    """One container as a pill coloured by its update: the name, then its versions and the advisor's verdict."""
     extra = " · ".join(part for part in (pill.versions, pill.note) if part)
-    if not extra:
-        tail = ""
-    elif pill.waiting:
-        tail = f" {_esc(extra)}"
-    else:
-        tail = f' <span style="color:#475467;">{_esc(extra)}</span>'
-
-    style = _UPDATE_PILL + (_UPDATE_PILL_WAITING if pill.waiting else "")
-    return f'<span style="{style}">{_esc(pill.name)}{tail}</span>'
+    text = f"{_esc(pill.name)} · {_esc(extra)}" if extra else _esc(pill.name)
+    return _pill_swatch("waiting" if pill.waiting else pill.kind, text)
 
 
 def _cost_html(cost: CostView | None) -> str:

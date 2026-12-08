@@ -1293,15 +1293,15 @@ class TestLogErrorsWithStatus:
         # Resolved or unresolved, nothing more (John, 2026-12-08): the "last seen" time went with "Stopped".
         assert status == Part("Resolved", "good")
         text = render_text(view)
-        assert "- journal-server: 30 · resolved\n" in text
-        assert "- b: 10 · unresolved\n" in text
+        assert "- journal-server (resolved): 30\n" in text
+        assert "- b (unresolved): 10\n" in text
         assert ">Resolved<" in render_html(view) and "last seen" not in render_html(view)
 
     def test_text_rows(self) -> None:
         text = render_text(view_of(empty_data(loki_errors=fixture_20261208_logs())))
-        assert "- mikrotik_exporter: 7,510 · unresolved\n" in text
-        assert "- onecli: 2,495 · unresolved\n" in text
-        assert "- slskd: 382 · unresolved\n" in text
+        assert "- mikrotik_exporter (unresolved): 7,510\n" in text
+        assert "- onecli (unresolved): 2,495\n" in text
+        assert "- slskd (unresolved): 382\n" in text
         assert "still happening" not in text.lower()
         assert "usual level" not in text
         assert "6-hour blocks" not in text  # no strip, so no key, in plain text
@@ -1417,14 +1417,16 @@ class TestErrorsFitAPhone:
         errors = section(page, "Log errors <span", "Data storage</div>")
         widths = [int(w) for w in re.findall(r"(?<![-\w])width:(\d+)px", errors)]
         # 28 strip cells of 7 px plus the count column must fit in about 330 px of content.
-        assert max(w for w in widths if w != 7) <= 80
+        assert max((w for w in widths if w != 7), default=0) <= 80
         assert 28 * 7 + 80 <= 330
         assert errors.count("display:inline-table") == 5
 
-    def test_status_sits_beside_the_strip(self) -> None:
+    def test_status_beside_the_name_and_count_after_the_strip(self) -> None:
         page = render_html(view_of(empty_data(loki_errors=fixture_20261208_logs())))
         errors = section(page, "Log errors <span", "Data storage</div>")
-        # The status follows the strip in one unbreakable span, so on a phone it drops under the strip whole.
+        # John, 2026-12-08: the status beside the service's name, the count right after the strip.
         assert re.search(
-            r'</tr></table><span style="display:inline-block;white-space:nowrap;">(<span[^>]*>)?Unresolved', errors
+            r'>mikrotik_exporter <span style="font-size:13px;"><span[^>]*>Unresolved</span></span>', errors
         )
+        assert re.search(r'</tr></table><span style="white-space:nowrap;">7,510</span>', errors)
+        assert "text-align:right" not in errors

@@ -20,7 +20,7 @@ from src.config import parse_upgrade_commands
 from src.report import storage as storage_mod
 from src.report import updates as updates_mod
 from src.report.generator import _needs_you_input, rule_based_needs_you
-from src.report.render import render_html, render_text
+from src.report.render import render_html, render_text, update_kind
 from src.report.storage import DiskUsage, StorageData, collect_storage, nas_disks, proxmox_disks
 from src.report.updates import ImageUpdate, ImageUpdatesData, collect_image_updates
 from tests.test_report import board, empty_data, fixture_20261201, section, view_of
@@ -266,12 +266,13 @@ class TestImageUpdatesSection:
         part = section(text, "## Image updates", "## Log errors")
         assert part.startswith("## Image updates\n\n**6 containers have a newer image.**\n")
         assert "To upgrade by hand (5):\n" in part
-        assert "- agent lxc\n  - onecli-postgres-1: no make target\n" in part
-        assert "- infra vm\n  - portainer: no make target\n" in part
-        # Grouped by command, the ones without one last; a major-version jump shows its versions.
+        # One line per host and command (John, 2026-12-08), the groups without a command last.
+        assert "- agent lxc · no make target: onecli-postgres-1\n" in part
+        assert "- infra vm · no make target: portainer\n" in part
         assert (
-            "- media vm\n  - prowlarr (2.6 → 3.1), sonarr: make media-stack-upgrade\n  - <x>: no make target\n" in part
-        )
+            "- media vm · make media-stack-upgrade: prowlarr (2.6 → 3.1, major), sonarr\n"
+            "- media vm · no make target: <x>\n"
+        ) in part
         assert "The Upgrade Advisor deploys these itself: dozzle (held: too new)." in part
 
     def test_html_sits_after_needs_you_and_escapes(self) -> None:
@@ -279,13 +280,19 @@ class TestImageUpdatesSection:
         assert page.index("Needs you</div>") < page.index("Image updates</div>") < page.index("Log errors</div>")
         part = section(page, "Image updates</div>", "Log errors</div>")
         assert "6 containers have a newer image</p>" in part
-        # Every container its own pill; the command under its group; escaped.
-        assert part.count("border-radius:10px;") == 6
-        assert re.search(r">prowlarr <span[^>]*>2\.6 → 3\.1</span></span>", part)
-        assert ">sonarr</span>" in part and ">&lt;x&gt;</span>" in part and "<x>" not in part
-        assert "make media-stack-upgrade</code>" in part
-        assert part.count("no make target") == 3
-        assert re.search(r">dozzle <span[^>]*>held: too new</span></span>", part)
+        # The host is the subheading, dark, with its command on the same line.
+        assert re.search(r'color:#101828;[^"]*">media vm &nbsp;<code[^>]*>make media-stack-upgrade</code></div>', part)
+        assert re.search(r'">agent lxc &nbsp;<span[^>]*>no make target</span></div>', part)
+        # Every container a pill coloured by its update: green minor, orange major, white unknown; escaped.
+        assert re.search(r"background:#fef6ee;[^>]*>prowlarr · 2\.6 → 3\.1</span>", part)
+        assert re.search(r"background:#ecfdf3;[^>]*>sonarr</span>", part)
+        assert re.search(r"background:#ffffff;[^>]*>onecli-postgres-1</span>", part)
+        assert ">&lt;x&gt;</span>" in part and "<x>" not in part
+        assert re.search(r"background:#ecfdf3;[^>]*>dozzle · held: too new</span>", part)
+        # The key: three swatches after the pills.
+        assert part.count("border-radius:10px;") == 6 + 3
+        assert ">major version</span>" in part and ">version unknown</span>" in part
+        assert "#f9fafb" not in part  # no grey pill left
 
     def test_a_waiting_one_is_red(self) -> None:
         data = ImageUpdatesData(
@@ -296,9 +303,26 @@ class TestImageUpdatesSection:
             advisor_ok=True,
         )
         page = render_html(view_of(empty_data(image_updates=data)))
-        assert re.search(r'background:#fef3f2;color:#b42318;font-weight:600;">navidrome waiting for you</span>', page)
-        assert re.search(r">loki <span[^>]*>upgrade approved</span>", page)
+        assert re.search(r"background:#fef3f2;color:#b42318;\">navidrome · waiting for you</span>", page)
+        assert re.search(r"background:#ecfdf3;[^>]*>loki · upgrade approved</span>", page)
         assert "To upgrade by hand" not in page
+
+    @pytest.mark.parametrize(
+        ("current", "available", "kind"),
+        [
+            ("6.4.4.10685-ls323", "7.0.3.10918-ls330", "major"),
+            ("v11.5.0", "v11.6.1", "minor"),
+            ("4.0.20.3014-ls1", "4.0.20.3014-ls8", "minor"),
+            ("latest", "latest", "minor"),  # the same tag rebuilt
+            ("24.04", "24.04", "minor"),
+            ("", "3.22.1", "unknown"),
+            ("", "", "unknown"),
+            ("?", "?", "unknown"),
+            ("main", "dev", "unknown"),
+        ],
+    )
+    def test_update_kind(self, current: str, available: str, kind: str) -> None:
+        assert update_kind(current, available) == kind
 
     def test_advisor_unread_note(self) -> None:
         data = ImageUpdatesData(updates=UPDATES["updates"], advisor_ok=False)

@@ -100,9 +100,10 @@ class Settings(BaseSettings):
     report_lookback_days: int = 7
     # The weekly email's Claude cost row turns red when the week's spend across all apps is above this (USD).
     report_cost_warn_usd: float = 50.0
-    # Site traffic (src/report/traffic.py): IPs never counted, as a regex matched against the whole address (the
-    # Site visitors dashboard's "Leave out IPs" box). Empty counts everyone, the home connection too. No backticks.
-    report_traffic_exclude_ips: str = ""
+    # Site traffic (src/report/traffic.py): the home connection's IPs, as a regex matched against the whole address
+    # (alternatives for several: 203\.0\.113\.7|2001:db8:feed:.*). They are counted like every visitor and shown as
+    # "home" beside each site; the "Outside home" countries leave them out. Empty tells no home apart.
+    report_traffic_home_ips: str = ""
     # The apps page's host (apps.<domain>): its referrals read "apps page", and other hosts of that domain are left
     # out of "Came from". Empty shows every referrer host as it is.
     report_traffic_apps_page_host: str = ""
@@ -241,16 +242,14 @@ class Settings(BaseSettings):
             raise ValueError("AUTH_SESSION_DAYS must be at least 1")
         return value
 
-    @field_validator("report_traffic_exclude_ips")
+    @field_validator("report_traffic_home_ips")
     @classmethod
-    def _validate_traffic_exclude_ips(cls, value: str) -> str:
-        """It goes into a LogQL backtick string: no backtick, and it must be a regex."""
-        if "`" in value:
-            raise ValueError("REPORT_TRAFFIC_EXCLUDE_IPS must not contain a backtick")
+    def _validate_traffic_home_ips(cls, value: str) -> str:
+        """Matched in Python against each visitor's address, so it must be a Python regex."""
         try:
             _ = re.compile(value)
         except re.error as exc:
-            raise ValueError(f"REPORT_TRAFFIC_EXCLUDE_IPS is not a regex: {exc}") from exc
+            raise ValueError(f"REPORT_TRAFFIC_HOME_IPS is not a regex: {exc}") from exc
         return value
 
     @field_validator("report_cloudflare_hosts")

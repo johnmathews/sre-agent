@@ -152,7 +152,7 @@ def mock_settings() -> Generator[Any]:
             "report_schedule_cron": "",
             "report_lookback_days": 7,
             "report_cost_warn_usd": 50.0,
-            "report_traffic_exclude_ips": "",
+            "report_traffic_home_ips": "",
             "report_traffic_apps_page_host": "",
             "cloudflare_analytics_token": "",
             "cloudflare_account_id": "",

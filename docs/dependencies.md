@@ -28,6 +28,8 @@
 | `starlette`         | ASGI types and `StreamingResponse`, imported directly by `src/api/main.py`                  |
 | `langchain-core`    | Tool, message and callback base classes, imported directly across `src/`                    |
 | `langgraph`         | `MemorySaver` checkpointer for the OpenAI agent path and the evals, imported by `src/agent/agent.py` |
+| `iptocc`            | Offline IP-to-country for the weekly email's "Outside home" line (`src/report/countries.py`): RIR delegation data embedded in the wheel, no key or download. MIT OR Apache-2.0 |
+| `tzdata`            | Its `zoneinfo/iso3166.tab` (public domain) names the country codes `iptocc` returns (`src/report/countries.py`) |
 
 ### Version caps
 
@@ -55,9 +57,10 @@ anthropic, openai, fastmcp and mcp rows (2026-12-05).
 | `langchain-openai`                              | `>=1.1.9,<2`     | 1.8.7    | `ChatOpenAI` in `src/agent/llm.py` and `src/eval/judge.py`, and `OpenAIEmbeddings` in `src/agent/retrieval/embeddings.py` |
 | `langchain-chroma`                              | `>=0.2,<2`       | 1.1.0    | Vector store class in `src/agent/retrieval/`                                                          |
 | `apscheduler`                                   | `>=3.10,<4`      | 3.11.2   | 4.x is a rewrite of the scheduler API `src/report/scheduler.py` uses                                  |
+| `iptocc`                                        | `>=3.3.197,<4`   | 3.3.197  | 3.0 was a rewrite (`country_code` returns `None` on a miss); a 4.x is a new major. It releases nightly with fresh registry data, so Dependabot's weekly lockfile update keeps the countries current |
 
 The other runtime packages (`uvicorn`, `httpx`, `pydantic`, `pydantic-settings`, `python-dotenv`, `pyyaml`,
-`prometheus-client`) carry a floor only. sre-agent #37 moved anthropic, openai, fastmcp and mcp past their old caps
+`prometheus-client`, `tzdata`) carry a floor only. sre-agent #37 moved anthropic, openai, fastmcp and mcp past their old caps
 (2026-12-05); each later major is its own migration.
 
 Check after any lock change:

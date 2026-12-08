@@ -611,7 +611,8 @@ collect_report_data(lookback_days)
   +-- _collect_backup_health()      → PBS (datastore usage + backup freshness)
   +-- _collect_site_traffic()       → together, then merged:
   |     traffic.collect_traffic()   → Loki (page loads in the Traefik log: visitors and pages per site, this week
-  |                                   and last, referrer hosts; six instant queries, one at a time)
+  |                                   and last, referrer hosts, visitors per IP for the home split and the
+  |                                   countries; seven instant queries, one at a time)
   |     cloudflare.collect_cloudflare() → Cloudflare GraphQL (visits and page loads per configured host; 14
   |                                   one-day queries, one at a time)
   |
@@ -648,8 +649,9 @@ for that section, which then reads "No data" — the report is always generated,
      on last week; green otherwise.
    - Backups: red when any group is stale (older than 24 h) or a PBS datastore is above 85% full; green otherwise.
    - Claude cost: red when the week's total across all apps is above `REPORT_COST_WARN_USD` (default $50).
-   - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors · up 12% · busiest: journal".
-     Traefik's numbers only (Cloudflare counts visits, another unit). The change is "new" when last week had no
+   - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors (3 home) · up 12% · busiest:
+     journal". Traefik's numbers only (Cloudflare counts visits, another unit); "(N home)" only when
+     `REPORT_TRAFFIC_HOME_IPS` is set and some visitors were home. The change is "new" when last week had no
      visitors, and left out when last week's query failed; "no data" when Loki did not answer.
 3. **Needs you** — the numbered list (LLM or rules).
 4. **Log errors** — the top 5 services by count, each with a strip of its week, the count and its status (below),
@@ -662,11 +664,13 @@ for that section, which then reads "No data" — the report is always generated,
    `sre_assistant_llm_estimated_cost_dollars_total` as `sre-agent` (the agent does not call through the gateway). Apps
    under half a cent are left out; token counts are not shown. If one of the two queries fails, the other is kept and
    the missing source is named.
-7. **Site traffic** — per site, most visitors first: grey bars, visitors, page loads and the change on last week in
-   grey ("new" for a site with no visitors last week; a site with visitors last week and none this week stays, at 0).
-   Then the Cloudflare rows, marked `CF`, in `REPORT_CLOUDFLARE_HOSTS` order: visits instead of visitors. Then
-   "Came from": the top 4 referrer hosts by visitors. A grey note says where the counts come from and whether
-   the home connection is left out; one muted line more when Cloudflare is not configured or could not be read.
+7. **Site traffic** — per site, most visitors first: grey bars, visitors (with "N home" on a muted second line in the
+   cell), page loads and the change on last week in grey ("new" for a site with no visitors last week; a site with
+   visitors last week and none this week stays, at 0). The plain text reads `- apps: 3 visitors (2 from home), 186
+   pages (new)`. Then the Cloudflare rows, marked `CF`, in `REPORT_CLOUDFLARE_HOSTS` order: visits instead of
+   visitors. Then "Outside home": the outside visitors by country, and "Came from": the top 4 referrer hosts by
+   visitors. A grey note says where the counts come from and what "home" is; one muted line more when Cloudflare is
+   not configured or could not be read.
    See "Site traffic" and "Cloudflare Web Analytics" below. `render.TrafficData` is the contract between the
    collectors and the renderer (module docstring of `src/report/render.py`).
 8. **Footer** — "N image updates pending, in Monday's advisor digest." when Grafana's image-update rules (`Container
@@ -713,34 +717,61 @@ place of the change on last week.
 
 `src/report/traffic.py` counts the sites behind Traefik (the apps page and the apps it shows: apps, finances, journal,
 tracker, timer, sre, library) from Traefik's access log in Loki, with the Site visitors dashboard's own expressions,
-so the email's numbers equal that dashboard's over the same seven days. The counting itself is home-server's
-(`documentation/site-analytics.md`): Alloy labels each page load in the access log `analytics="page"`.
+so the email's numbers equal that dashboard's over the same seven days with its "Leave out IPs" box cleared. The
+counting itself is home-server's (`documentation/site-analytics.md`): Alloy labels each page load in the access log
+`analytics="page"`.
 
 - **What a visitor is:** a distinct IP address. A phone on mobile data, or a laptop with IPv6 privacy addresses, can
   count more than once; one IP on two sites counts once in the total and once per site.
 - **The queries:** instant queries (`/loki/api/v1/query`, `time` = the report's end), each over `[7d]`
   (`REPORT_LOOKBACK_DAYS`), and the same with `offset 7d` for last week. All read only the stream
   `{service_name="traefik", analytics="page"}`, then `traffic.PAGE_LOAD_PIPELINE`: the dashboard's `regexp` line
-  parse and its user-agent filter (bots, monitors, link previews, AI fetchers), copied verbatim. A test pins the
-  three queries below against the dashboard's expressions, copied into the test (the home-server repo is not in CI).
+  parse and its user-agent filter (bots, monitors, link previews, AI fetchers), copied verbatim. No IP is left out.
+  A test pins the first three queries below against the dashboard's expressions with an empty "Leave out IPs" box,
+  copied into the test (the home-server repo is not in CI).
   - visitors per site: `count by (site) (sum by (site, ip) (count_over_time(<page loads> [7d])))`
   - page loads per site: `sum by (site) (count_over_time(<page loads> [7d]))`
   - total visitors: `count(sum by (ip) (count_over_time(<page loads> [7d])))`
   - referrer hosts: `count by (ref_host) (sum by (ref_host, ip) (count_over_time(<page loads> | ref_host!="" [7d])))`
+  - visitors per IP: `sum by (site, ip) (count_over_time(<page loads> [7d]))`, the visitors query's inner sum, so Loki
+    reads the same lines and holds the same series; this week only
   - last week: visitors per site and the total, with `[7d] offset 7d`
 - **Loki's memory:** a 30-day scan of every Traefik line OOM-killed Loki on 2026-12-07, so the email never reads a
-  broader stream, and its six queries run one after another (30 s timeout each), never together.
-- **`REPORT_TRAFFIC_EXCLUDE_IPS`:** IPs never counted, a regex matched against the whole address
-  (`` | ip!~`^(?:<regex>)$` ``), as the dashboard's "Leave out IPs" box. Set it to the home connection's public IP, as the
-  box's default. It defaults to empty, which counts everyone, and the email's note then says the home connection is
-  counted. The public IP is not written in this public repo; production sets it in home-server's `.env` template. A
-  backtick or an invalid regex is refused at startup.
+  broader stream, and its seven queries run one after another (30 s timeout each), never together.
+- **Home and outside (`REPORT_TRAFFIC_HOME_IPS`):** the home connection's IPs, a Python regex matched against the whole
+  address; alternatives for several (`203\.0\.113\.7|2001:db8:feed:.*`). List the IPv6 prefix too when the home
+  connection has one: a phone on IPv6 otherwise counts as an outside visitor. Home visitors are counted like everyone
+  (the rows, the totals and the changes include them) and split out from the per-IP answer: each Traefik row says
+  how many of its visitors were home, and the board says how many in all ("4 visitors (2 home)"). Sites with none
+  from home say nothing. Empty (the default) tells no home apart: no "home" anywhere, the country line reads "By
+  country" over every visitor, and the note says the setting is empty. The public IP is not written in this public
+  repo; production sets it in home-server's `.env` template. An invalid regex is refused at startup. John asked for
+  it on 2026-12-08: most traffic to the apps is the family, mostly from home, and he wanted that quantified.
+- **Countries:** one line under the table, "Outside home: Netherlands 3, Germany 1, United States 1": the distinct
+  outside IPs (one IP on two sites counts once) by country, the top 5 by visitors then by name, the rest as "N
+  other", then "unknown N" for addresses with no registry country (private, reserved, or the tunnel's own LAN
+  address when a request reaches Traefik without the client's). `src/report/countries.py` looks each address up
+  offline with `iptocc`: the country a Regional Internet Registry assigned the block to, from the registries' public
+  delegation files embedded in its wheel (MIT OR Apache-2.0, 0.6 MB, a release a night). The name comes from
+  `tzdata`'s `iso3166.tab` (public domain), so "Britain (UK)" reads as the tz database writes it. No account, key,
+  download or network call: `uv sync --frozen` installs both wheels into the image like any dependency, and
+  Dependabot's weekly lockfile update refreshes the registry data. A registry's country is where the block is
+  registered, not where the device is (about 95% agreement with commercial geolocation for IPv4); good enough to tell
+  the Netherlands from elsewhere. The archive keeps every country (`report_data["traffic"]["countries"]`), the email
+  the top 5.
+- **Not counted as assistants:** Anthropic's MCP and connector traffic (`160.79.106.0/24`, user agent `Claude-User`)
+  never reaches these counts. On 2026-12-08 the Traefik log held 7,525 lines from that range over 7 days, none
+  labelled `analytics="page"` (they are API calls, not page loads), and the pipeline's user-agent filter drops
+  `claude` anyway. So the email has no "claude.ai" bucket.
 - **`REPORT_TRAFFIC_APPS_PAGE_HOST`:** the apps page's host. Its referrals read "apps page", and the other hosts of
   its domain (a site referring to itself or to another of John's sites) are left out of "Came from", as the
   dashboard leaves them out. Empty shows every referrer host as it is.
-- **Failure:** Loki not configured, or any of this week's queries failing (an HTTP error, a timeout, a non-vector or
-  non-finite answer), leaves the section at "No data: Loki did not answer or is not configured." with a grey board
-  dot. When only last week's queries fail, this week is shown without changes.
+- **Failure:** Loki not configured, or any of this week's counting queries failing (an HTTP error, a timeout, a
+  non-vector or non-finite answer), leaves the section at "No data: Loki did not answer or is not configured." with a
+  grey board dot. When only last week's queries fail, this week is shown without changes. When only the per-IP query
+  fails, or answers more than 500 (site, IP) series (`traffic.MAX_IP_SERIES`, Loki's own `max_query_series`), the
+  rows and totals stay without "home", the country line is left out and the note says "Home and countries could not
+  be read this week."
 - **History:** counting began on 2026-12-07 (the access log had no user agent before), so the first report's last
   week is empty and every site shows "new". Loki keeps 31 days.
 - **Archive:** the data JSON saved with each report holds the traffic too (`report_data["traffic"]`).
@@ -755,7 +786,9 @@ The blog and Parkahead are not behind Traefik, so they are not in these counts: 
 
 - **What it counts:** page loads (`count`) and visits (`sum.visits`). Cloudflare has no unique-visitor count, so the
   rows say visits, never visitors, and their numbers are never added to the board's visitor total. The beacon never
-  reaches the household (AdGuard blocks it) nor anyone with an ad blocker; the note under the table says so.
+  reaches the household (AdGuard blocks it) nor anyone with an ad blocker; the note under the table says so. So its
+  rows are outside visits only and carry no "home" count, and they are not in the country line (Cloudflare's GraphQL
+  has a country dimension, but the line is Traefik's distinct IPs).
 - **The query:** `POST https://api.cloudflare.com/client/v4/graphql` with `Authorization: Bearer
   <CLOUDFLARE_ANALYTICS_TOKEN>` (Account Analytics Read only):
   `viewer { accounts(filter: {accountTag: $a}) { rumPageloadEventsAdaptiveGroups(limit: 50, filter:

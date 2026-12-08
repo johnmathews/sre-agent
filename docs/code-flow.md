@@ -494,8 +494,8 @@ POST /report {lookback_days: 7}
                  _collect_loki_errors(),     # Loki: current + previous period, then samples and one hourly
                                              #   range query (timelines of the top 5 + new sources; render rates them)
                  _collect_backup_health(),   # PBS API (if configured)
-                 traffic.collect_traffic(),  # Loki: six instant queries in turn (this week, last week, referrers)
-               )                             #   → TrafficData, or None on Loki failure
+                 traffic.collect_traffic(),  # Loki: seven instant queries in turn (this week, per IP, last week,
+               )                             #   referrers); home split + offline countries → TrafficData, or None
        -> ReportData(...)                       # collected data, needs_you empty
        -> _load_previous_report()               # Memory store (if configured)
        -> _generate_needs_you(report_data, prev)

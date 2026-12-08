@@ -36,6 +36,7 @@ from src.report.generator import (
 from src.report.render import (
     IMAGE_UPDATE_RULES,
     STRIP_KEY,
+    CountryCount,
     NeedsYouItem,
     Part,
     Referrer,
@@ -769,6 +770,9 @@ def _traffic() -> TrafficData:
         total_visitors_last_week=191,
         referrers=[Referrer(host="google.com", count=38), Referrer(host="github.com", count=9)],
         cloudflare="ok",
+        home_configured=True,
+        home_visitors=3,
+        countries=[CountryCount("Netherlands", 150), CountryCount("Germany", 61)],
     )
 
 
@@ -776,7 +780,7 @@ class TestTrafficRender:
     def test_board_row_is_grey(self) -> None:
         rows = board(view_of(empty_data(), traffic=_traffic()))
         # Traefik's distinct visitors only: Cloudflare's visits are another unit, so the blog is never "busiest".
-        assert rows["Site traffic"] == ("none", "214 visitors · up 12% · busiest: apps")
+        assert rows["Site traffic"] == ("none", "214 visitors (3 home) · up 12% · busiest: apps")
 
     def test_rows(self) -> None:
         traffic = view_of(empty_data(), traffic=_traffic()).traffic
@@ -794,7 +798,7 @@ class TestTrafficRender:
     def test_rendered(self) -> None:
         view = view_of(empty_data(), traffic=_traffic())
         note = (
-            "Counted from the Traefik log. Your home connection is left out. CF: counted by Cloudflare Web Analytics, "
+            'Counted from the Traefik log; "home" is your home connection. CF: counted by Cloudflare Web Analytics, '
             "in visits, not visitors. It misses ad blockers and never counts the household (AdGuard blocks its beacon)."
         )
         text, page = render_text(view), render_html(view)
@@ -821,7 +825,10 @@ class TestTrafficRender:
         )
         view = view_of(empty_data(), traffic=only)
         text = render_text(view)
-        assert "Counted from the Traefik log. Your home connection is left out." in text
+        assert (
+            "Counted from the Traefik log. Your home connection is counted, not told apart "
+            "(REPORT_TRAFFIC_HOME_IPS is empty). Countries could not be read this week."
+        ) in text
         assert "Came from" not in text
         assert board(view)["Site traffic"] == ("none", "50 visitors · busiest: apps")
 

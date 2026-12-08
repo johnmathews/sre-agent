@@ -26,7 +26,7 @@ from src.report.cloudflare import (
     merge_traffic,
     site_label,
 )
-from src.report.render import TrafficData, TrafficSite, build_view, render_html, render_text
+from src.report.render import CountryCount, TrafficData, TrafficSite, build_view, render_html, render_text
 
 TOKEN = "cf-test-token-never-logged-7d1e"
 ACCOUNT = "0123456789abcdef0123456789abcdef"
@@ -334,6 +334,9 @@ def _traefik() -> TrafficData:
         total_visitors=36,
         total_visitors_last_week=25,
         referrers=[],
+        home_configured=True,
+        home_visitors=0,
+        countries=[CountryCount("Netherlands", 36)],
     )
 
 
@@ -389,6 +392,7 @@ def _view(traffic: TrafficData | None) -> Any:
     return build_view(empty_data(), timezone="UTC", cost_warn_usd=50.0, traffic=traffic)
 
 
+SPLIT_NOTE = 'Counted from the Traefik log; "home" is your home connection.'
 CF_NOTE = (
     "CF: counted by Cloudflare Web Analytics, in visits, not visitors. It misses ad blockers and never counts the "
     "household (AdGuard blocks its beacon)."
@@ -406,7 +410,9 @@ class TestRendered:
             ("parkahead", "0", "±0", True),
         ]
         assert view.traffic.cloudflare_line is None
-        assert view.traffic.note == f"Counted from the Traefik log. Your home connection is left out. {CF_NOTE}"
+        assert view.traffic.note == f"{SPLIT_NOTE} {CF_NOTE}"
+        # Cloudflare's rows are outside visits only (AdGuard blocks the beacon at home), and its note says so.
+        assert "never counts the household" in CF_NOTE
 
     def test_the_board_stays_traefiks(self) -> None:
         view = _view(merge_traffic(_traefik(), CloudflareTraffic(state="ok", sites=_cf_sites())))
@@ -440,10 +446,10 @@ class TestRendered:
         view = _view(merge_traffic(_traefik(), CloudflareTraffic(state="not_configured")))
         assert view.traffic is not None
         assert [r.site for r in view.traffic.rows] == ["journal", "apps"]
-        assert view.traffic.note == "Counted from the Traefik log. Your home connection is left out."
+        assert view.traffic.note == SPLIT_NOTE
         line = "Cloudflare Web Analytics not configured."
         assert view.traffic.cloudflare_line == line
-        assert f"Counted from the Traefik log. Your home connection is left out.\n{line}\n" in render_text(view)
+        assert f"{SPLIT_NOTE}\n{line}\n" in render_text(view)
         assert line in render_html(view)
 
     def test_failed_line(self) -> None:
@@ -515,7 +521,7 @@ class TestGenerateReportWithCloudflare:
         from src.report.generator import _archivable, generate_report
         from tests.test_report_traffic import HITS, HOME_REGEX, LOKI, fake_loki
 
-        cf_settings.report_traffic_exclude_ips = HOME_REGEX
+        cf_settings.report_traffic_home_ips = HOME_REGEX
         respx.get("http://grafana.test:3000/api/v1/provisioning/alert-rules").mock(return_value=httpx.Response(503))
         respx.get("http://prometheus.test:9090/api/v1/query").mock(return_value=httpx.Response(503))
         respx.get("https://pbs.test:8007/api2/json/status/datastore-usage").mock(return_value=httpx.Response(503))
@@ -539,10 +545,10 @@ class TestGenerateReportWithCloudflare:
             result = await generate_report(7)
 
         assert cf.call_count == 14
-        assert "- journal: 3 visitors, 5 pages (+1)" in result.markdown
+        assert "- journal: 4 visitors (1 from home), 10 pages (+2)" in result.markdown
         assert "- python-blog (CF): 0 visits, 0 pages (±0)" in result.markdown
         assert "- parkahead (CF): 0 visits, 0 pages (±0)" in result.markdown
-        assert "[--] Site traffic: 3 visitors · up 50% · busiest: journal" in result.markdown
+        assert "[--] Site traffic: 5 visitors (2 home) · up 67% · busiest: journal" in result.markdown
         assert ">CF</span>" in result.html
         data, _ = archive.call_args.args
         written = json.loads(json.dumps(dict(data), default=_archivable))

@@ -27,6 +27,8 @@ dependencies = [
     "langgraph>=1.2,<2",
     "argon2-cffi>=25.1,<26",
     "websockets>=16,<17",
+    "iptocc>=3.3.197,<4",
+    "tzdata>=2025.3",
 ]
 
 [dependency-groups]

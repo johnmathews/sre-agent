@@ -11,8 +11,9 @@ one model out, so the two bodies never disagree. The layout is option A of ``doc
    failed) the rows keep W2's grey bars and the status reads "—".
 5. Backups: fresh or stale groups, PBS datastore use.
 6. Claude cost: per app, grey bars, the total in the heading.
-7. Site traffic: per site, grey bars and grey changes, the Cloudflare rows marked CF; one grey "No data" line when
-   neither Loki nor Cloudflare returned anything.
+7. Site traffic: per site, grey bars and grey changes, how many visitors came from home, the Cloudflare rows marked
+   CF; one line of outside visitors by country; one grey "No data" line when neither Loki nor Cloudflare returned
+   anything.
 8. Footer: the pending image updates (one line) and the sent-by line.
 
 Every number shown comes from the data; the LLM only writes the Needs you sentences. The HTML uses inline styles only
@@ -26,10 +27,13 @@ rows come after the Traefik ones, marked ``CF``, and ``estimated``/``last_week_e
 figures read "about". ``total_visitors`` and ``total_visitors_last_week`` are Traefik's and alone feed the status
 board. ``total_visitors_last_week`` is ``None`` when there is no comparison (last week's query failed): then no Traefik
 row shows a change; 0 means a first week, shown as "new". ``referrers`` (host, count) feed the "Came from" line.
-``home_excluded`` is False when the Traefik counts include the home connection (``REPORT_TRAFFIC_EXCLUDE_IPS`` empty),
-and the note says so. ``cloudflare`` says whether the Cloudflare rows were read; "not_configured" and "failed" add one
-muted line. ``traefik_ok`` is False when only the Cloudflare rows are here (Loki failed). Traffic is never red or
-green: its dot and its changes stay grey.
+Every count includes the home connection. ``home_configured`` says whether ``REPORT_TRAFFIC_HOME_IPS`` is set; then
+each Traefik site's ``home_visitors`` and the total ``home_visitors`` say how many of its visitors were home (None
+when not told apart: no setting, a Cloudflare row, or the per-IP query failed). ``countries`` (name, visitors) are the
+outside visitors (every visitor without a home setting) by country, or ``None`` when the per-IP query failed: the
+email shows the top five, then "N other" and "unknown N". ``cloudflare`` says whether the Cloudflare rows were read;
+"not_configured" and "failed" add one muted line. ``traefik_ok`` is False when only the Cloudflare rows are here (Loki
+failed). Traffic is never red or green: its dot and its changes stay grey.
 """
 
 import html
@@ -42,6 +46,7 @@ from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo
 
 from src.provenance import sent_by
+from src.report.countries import UNKNOWN
 
 if TYPE_CHECKING:  # generator imports this module; its types are only needed for annotations
     from src.report.generator import AlertSummaryData, BackupHealthData, CostData, LokiErrorSummary, ReportData
@@ -98,9 +103,14 @@ CloudflareState = Literal["ok", "not_configured", "failed"]
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _TYPE_NAMES = {"ct": ("container", "containers"), "vm": ("VM", "VMs"), "host": ("host", "hosts")}
-_TRAFFIC_NOTE_TRAEFIK = "Counted from the Traefik log. Your home connection is left out."
-_HOME_COUNTED = "your home connection too (REPORT_TRAFFIC_EXCLUDE_IPS is empty)"
-_TRAFFIC_NOTE_TRAEFIK_ALL = f"Counted from the Traefik log. Every IP is counted, {_HOME_COUNTED}."
+_TRAFFIC_NOTE_SPLIT = 'Counted from the Traefik log; "home" is your home connection.'
+_TRAFFIC_NOTE_UNSPLIT = (
+    "Counted from the Traefik log. Your home connection is counted, not told apart (REPORT_TRAFFIC_HOME_IPS is empty)."
+)
+_TRAFFIC_NOTE_SPLIT_FAILED = "Counted from the Traefik log. Home and countries could not be read this week."
+_COUNTRIES_FAILED = "Countries could not be read this week."
+# The country line: this many countries by name, then the rest as "N other", then "unknown N".
+TOP_COUNTRIES = 5
 _TRAFFIC_NOTE_NO_TRAEFIK = "No Traefik numbers: Loki did not answer or is not configured."
 # The mark on a Cloudflare row, and the sentence that explains it (only when such a row is shown).
 CLOUDFLARE_MARK = "CF"
@@ -145,6 +155,15 @@ class TrafficSite:
     source: Literal["traefik", "cloudflare"]
     estimated: bool = False
     last_week_estimated: bool = False
+    home_visitors: int | None = None  # of ``visitors``, how many were home; None = not told apart
+
+
+@dataclass(frozen=True)
+class CountryCount:
+    """Outside visitors (distinct IPs) from one country; ``country`` is a name or ``countries.UNKNOWN``."""
+
+    country: str
+    visitors: int
 
 
 @dataclass(frozen=True)
@@ -161,9 +180,11 @@ class TrafficData:
     total_visitors: int
     total_visitors_last_week: int | None
     referrers: Sequence[Referrer]
-    home_excluded: bool = True
     cloudflare: CloudflareState = "not_configured"
     traefik_ok: bool = True
+    home_configured: bool = False
+    home_visitors: int | None = None
+    countries: Sequence[CountryCount] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +257,7 @@ class TrafficRow:
     bar: int
     change: str
     cloudflare: bool = False  # visits, not visitors, and marked CLOUDFLARE_MARK
+    home: str = ""  # visitors from home, "" when none or not told apart
 
 
 @dataclass(frozen=True)
@@ -245,6 +267,8 @@ class TrafficView:
     came_from: str | None
     note: str
     cloudflare_line: str | None = None  # "not configured" or "could not be read", muted
+    countries_label: str = ""  # "Outside home", or "By country" without a home setting
+    countries: str | None = None  # "Netherlands 3, Germany 1, 2 other, unknown 1"; None = no line
 
 
 @dataclass(frozen=True)
@@ -607,7 +631,10 @@ def _traffic_row(traffic: TrafficData | None) -> BoardRow:
     """Traefik's numbers only: Cloudflare counts visits, another unit, and its rows are in the section below."""
     if traffic is None or not traffic.traefik_ok:
         return BoardRow("Site traffic", "none", (Part("no data", "muted"),))
-    parts = [Part(_plural(traffic.total_visitors, "visitor", "visitors"))]
+    visitors = _plural(traffic.total_visitors, "visitor", "visitors")
+    if traffic.home_visitors:
+        visitors += f" ({traffic.home_visitors:,} home)"
+    parts = [Part(visitors)]
     last = traffic.total_visitors_last_week
     if last == 0 and traffic.total_visitors > 0:
         parts.append(Part("new", "muted"))
@@ -761,6 +788,27 @@ def _about(text: str, estimated: bool) -> str:
     return f"about {text}" if estimated and text else text
 
 
+def countries_text(countries: Sequence[CountryCount]) -> str:
+    """The top ``TOP_COUNTRIES`` by visitors (then by name), the rest as "N other", unknown last; "none" if empty."""
+    known = sorted((c for c in countries if c.country != UNKNOWN), key=lambda c: (-c.visitors, c.country))
+    parts = [f"{c.country} {c.visitors:,}" for c in known[:TOP_COUNTRIES]]
+    other = sum(c.visitors for c in known[TOP_COUNTRIES:])
+    if other:
+        parts.append(f"{other:,} other")
+    unknown = sum(c.visitors for c in countries if c.country == UNKNOWN)
+    if unknown:
+        parts.append(f"{UNKNOWN} {unknown:,}")
+    return ", ".join(parts) or "none"
+
+
+def _traffic_note(traffic: TrafficData) -> str:
+    if not traffic.traefik_ok:
+        return _TRAFFIC_NOTE_NO_TRAEFIK
+    if traffic.countries is None:
+        return _TRAFFIC_NOTE_SPLIT_FAILED if traffic.home_configured else f"{_TRAFFIC_NOTE_UNSPLIT} {_COUNTRIES_FAILED}"
+    return _TRAFFIC_NOTE_SPLIT if traffic.home_configured else _TRAFFIC_NOTE_UNSPLIT
+
+
 def _traffic_view(traffic: TrafficData | None) -> TrafficView | None:
     if traffic is None:
         return None
@@ -779,13 +827,11 @@ def _traffic_view(traffic: TrafficData | None) -> TrafficView | None:
             if compared or s.source == "cloudflare"
             else "",
             cloudflare=s.source == "cloudflare",
+            home=f"{s.home_visitors:,}" if s.home_visitors else "",
         )
         for s in sites
     )
-    if not traffic.traefik_ok:
-        note = _TRAFFIC_NOTE_NO_TRAEFIK
-    else:
-        note = _TRAFFIC_NOTE_TRAEFIK if traffic.home_excluded else _TRAFFIC_NOTE_TRAEFIK_ALL
+    note = _traffic_note(traffic)
     if any(row.cloudflare for row in rows):
         note += f" {_TRAFFIC_NOTE_CLOUDFLARE}"
     came_from = ", ".join(f"{r.host} {r.count:,}" for r in traffic.referrers) or None
@@ -800,6 +846,11 @@ def _traffic_view(traffic: TrafficData | None) -> TrafficView | None:
         came_from=came_from,
         note=note,
         cloudflare_line=_CLOUDFLARE_LINE.get(traffic.cloudflare),
+        countries_label="Outside home" if traffic.home_configured else "By country",
+        # No line when the per-IP query failed, or in a week with no visitors at all.
+        countries=countries_text(traffic.countries)
+        if traffic.traefik_ok and traffic.countries is not None and (traffic.countries or traffic.total_visitors)
+        else None,
     )
 
 
@@ -871,7 +922,10 @@ def render_text(view: ReportView) -> str:
             visitors = ("visit" if one else "visits") if t.cloudflare else ("visitor" if one else "visitors")
             pages = "page" if t.page_loads.removeprefix("about ") == "1" else "pages"
             site = f"{t.site} ({CLOUDFLARE_MARK})" if t.cloudflare else t.site
-            out.append(f"- {site}: {t.visitors} {visitors}, {t.page_loads} {pages}{change}")
+            home = f" ({t.home} from home)" if t.home else ""
+            out.append(f"- {site}: {t.visitors} {visitors}{home}, {t.page_loads} {pages}{change}")
+        if traffic.countries is not None:
+            out.append(f"- {traffic.countries_label}: {traffic.countries}")
         if traffic.came_from:
             out.append(f"- Came from: {traffic.came_from}")
         out.append(traffic.note)
@@ -1059,18 +1113,22 @@ def _traffic_html(traffic: TrafficView | None) -> str:
     for index, row in enumerate(traffic.rows):
         widths = (" width:110px;", " width:56px;", " width:46px;", " width:52px;") if index == 0 else ("",) * 4
         mark = f' <span style="font-size:11px;color:#475467;">{CLOUDFLARE_MARK}</span>' if row.cloudflare else ""
+        # Home on a muted second line inside the Visitors cell: no extra column at phone width.
+        home = f'<br><span style="font-size:11px;color:#475467;">{_esc(row.home)} home</span>' if row.home else ""
         out.append(
             f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.site)}{mark}</td>{_bar_cell(row.bar)}'
-            f'<td style="{nowrap}{widths[1]}">{_esc(row.visitors)}</td>'
+            f'<td style="{nowrap}{widths[1]}">{_esc(row.visitors)}{home}</td>'
             f'<td style="{nowrap}padding-left:10px;{widths[2]}">{_esc(row.page_loads)}</td>'
             f'<td style="{nowrap}padding-left:10px;color:#475467;{widths[3]}">{_esc(row.change)}</td></tr>'
         )
     out.append("</table>")
+    items = []
+    if traffic.countries is not None:
+        items.append(f"<li><b>{_esc(traffic.countries_label)}:</b> {_esc(traffic.countries)}</li>")
     if traffic.came_from:
-        out.append(
-            f'<ul style="margin:0 0 6px;padding-left:20px;font-size:14px;">'
-            f"<li><b>Came from:</b> {_esc(traffic.came_from)}</li></ul>"
-        )
+        items.append(f"<li><b>Came from:</b> {_esc(traffic.came_from)}</li>")
+    if items:
+        out.append(f'<ul style="margin:0 0 6px;padding-left:20px;font-size:14px;">{"".join(items)}</ul>')
     note = "font-size:12px;color:#475467;line-height:1.45;"
     if traffic.cloudflare_line:
         out.append(f'<div style="{note}margin:0 0 4px;">{_esc(traffic.note)}</div>')

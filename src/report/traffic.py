@@ -1,28 +1,36 @@
 """Site traffic for the weekly email: visitors and page loads per site from the Traefik access log in Loki.
 
 The counting is home-server's (``documentation/site-analytics.md``): Alloy labels each page load in Traefik's access
-log ``analytics="page"``, and the Site visitors dashboard in Grafana parses those lines, drops bots and monitors by
-user agent, and leaves out the IPs in its "Leave out IPs" box. This module sends the dashboard's own expressions
-(``PAGE_LOAD_PIPELINE``, pinned by ``tests/test_report_traffic.py``), so the email's numbers equal the dashboard's
-over the same seven days.
+log ``analytics="page"``, and the Site visitors dashboard in Grafana parses those lines and drops bots and monitors by
+user agent. This module sends the dashboard's own expressions (``PAGE_LOAD_PIPELINE``, pinned by
+``tests/test_report_traffic.py``) with its "Leave out IPs" box empty, so the email's numbers equal the dashboard's over
+the same seven days when that box is cleared.
+
+The home connection is counted, then split out: ``REPORT_TRAFFIC_HOME_IPS`` (a regex over the whole address) marks
+which visitors are home, per site and in all. One more query, visitors per (site, IP), gives that split and the
+outside visitors' countries (``src/report/countries.py``, offline). Its answer is bounded by ``MAX_IP_SERIES``.
 
 A visitor is a distinct IP address. Every query is an instant query at the report's end over ``[<days>d]``; last
 week's are the same with ``offset <days>d``. Only the labelled stream is ever read: scanning every Traefik line for
-30 days OOM-killed Loki on 2026-12-07, so the six queries also run one after another, never together.
+30 days OOM-killed Loki on 2026-12-07, so the seven queries also run one after another, never together.
 
 ``collect_traffic`` returns ``TrafficData`` (the contract in ``src/report/render.py``), or ``None`` when Loki is not
-configured or any of this week's queries fails. When only last week's fail, this week is shown without changes.
+configured or any of this week's counting queries fails. When only last week's fail, this week is shown without
+changes; when only the per-IP query fails (or answers more than ``MAX_IP_SERIES`` series), the rows stay without the
+home split and the countries.
 """
 
 import logging
 import math
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
 import httpx
 
 from src.config import get_settings
-from src.report.render import Referrer, TrafficData, TrafficSite
+from src.report.countries import count_countries
+from src.report.render import CountryCount, Referrer, TrafficData, TrafficSite
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +47,9 @@ PAGE_LOAD_PIPELINE = (
 )
 QUERY_TIMEOUT_SECONDS = 30.0
 TOP_REFERRERS = 4
+# Most (site, IP) series the per-IP query may answer: Loki's own max_query_series on the infra VM (checked 2026-12-08).
+# A week with more is no tiny site any more; its home split and countries are left out rather than half-read.
+MAX_IP_SERIES = 500
 APPS_PAGE_LABEL = "apps page"
 
 
@@ -51,38 +62,39 @@ class TrafficQueryError(Exception):
 # ---------------------------------------------------------------------------
 
 
-def page_loads(exclude_ips: str, extra: str = "") -> str:
-    """The page-load lines that count: the labelled stream, parsed, without bots and the excluded IPs."""
-    out = f"{STREAM_SELECTOR} {PAGE_LOAD_PIPELINE}"
-    if exclude_ips:
-        out += f" | ip!~`^(?:{exclude_ips})$`"
-    return out + extra
+def page_loads(extra: str = "") -> str:
+    """The page-load lines that count: the labelled stream, parsed, without bots. Every IP counts, home too."""
+    return f"{STREAM_SELECTOR} {PAGE_LOAD_PIPELINE}{extra}"
 
 
 def _range(days: int, offset_days: int) -> str:
     return f"[{days}d]" + (f" offset {offset_days}d" if offset_days else "")
 
 
-def visitors_by_site_query(days: int, exclude_ips: str, offset_days: int = 0) -> str:
+def visitors_by_ip_query(days: int) -> str:
+    """Page loads per (site, IP), this week: the home split and the countries. The visitors-per-site query's inner sum,
+    over the same lines; unlike it, this one returns every (site, IP) series, so it is the query a series limit hits."""
+    return f"sum by (site, ip) (count_over_time({page_loads()} {_range(days, 0)}))"
+
+
+def visitors_by_site_query(days: int, offset_days: int = 0) -> str:
     """Distinct IPs per site (the dashboard's "By site" visitors)."""
-    return (
-        f"count by (site) (sum by (site, ip) (count_over_time({page_loads(exclude_ips)} {_range(days, offset_days)})))"
-    )
+    return f"count by (site) (sum by (site, ip) (count_over_time({page_loads()} {_range(days, offset_days)})))"
 
 
-def page_loads_by_site_query(days: int, exclude_ips: str, offset_days: int = 0) -> str:
+def page_loads_by_site_query(days: int, offset_days: int = 0) -> str:
     """Page loads per site (the dashboard's "By site" page loads)."""
-    return f"sum by (site) (count_over_time({page_loads(exclude_ips)} {_range(days, offset_days)}))"
+    return f"sum by (site) (count_over_time({page_loads()} {_range(days, offset_days)}))"
 
 
-def total_visitors_query(days: int, exclude_ips: str, offset_days: int = 0) -> str:
+def total_visitors_query(days: int, offset_days: int = 0) -> str:
     """Distinct IPs across every site (the dashboard's "Visitors"): one IP on two sites counts once."""
-    return f"count(sum by (ip) (count_over_time({page_loads(exclude_ips)} {_range(days, offset_days)})))"
+    return f"count(sum by (ip) (count_over_time({page_loads()} {_range(days, offset_days)})))"
 
 
-def referrers_query(days: int, exclude_ips: str) -> str:
+def referrers_query(days: int) -> str:
     """Distinct IPs per Referer host, page loads without a Referer left out."""
-    lines = page_loads(exclude_ips, ' | ref_host!=""')
+    lines = page_loads(' | ref_host!=""')
     return f"count by (ref_host) (sum by (ref_host, ip) (count_over_time({lines} {_range(days, 0)})))"
 
 
@@ -91,8 +103,11 @@ def referrers_query(days: int, exclude_ips: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def _vector(client: httpx.AsyncClient, loki_url: str, query: str, end_ns: int) -> dict[str, int]:
-    """Run one instant query; return {value of the one grouping label (or ""): count}. Raises on anything odd."""
+Sample = tuple[dict[str, str], int]  # one series: its labels and its count
+
+
+async def _samples(client: httpx.AsyncClient, loki_url: str, query: str, end_ns: int) -> list[Sample]:
+    """Run one instant query; return (labels, count) per series. Raises on anything odd."""
     response = await client.get(
         f"{loki_url}/loki/api/v1/query",
         params={"query": query, "time": str(end_ns)},
@@ -105,7 +120,7 @@ async def _vector(client: httpx.AsyncClient, loki_url: str, query: str, end_ns: 
     data = body.get("data")
     if not isinstance(data, dict) or data.get("resultType") != "vector" or not isinstance(data.get("result"), list):
         raise TrafficQueryError("Loki did not answer a vector")
-    out: dict[str, int] = {}
+    out: list[Sample] = []
     for sample in data["result"]:
         metric = sample.get("metric", {}) if isinstance(sample, dict) else {}
         value = sample.get("value") if isinstance(sample, dict) else None
@@ -114,9 +129,26 @@ async def _vector(client: httpx.AsyncClient, loki_url: str, query: str, end_ns: 
         number = float(value[1])
         if not math.isfinite(number):
             raise TrafficQueryError(f"a sample of {value[1]!r}")
-        key = str(next(iter(metric.values()), ""))
-        out[key] = out.get(key, 0) + round(number)
+        out.append(({str(k): str(v) for k, v in metric.items()}, round(number)))
     return out
+
+
+async def _vector(client: httpx.AsyncClient, loki_url: str, query: str, end_ns: int) -> dict[str, int]:
+    """Run one instant query; return {value of the one grouping label (or ""): count}. Raises on anything odd."""
+    out: dict[str, int] = {}
+    for metric, count in await _samples(client, loki_url, query, end_ns):
+        key = next(iter(metric.values()), "")
+        out[key] = out.get(key, 0) + count
+    return out
+
+
+async def _site_ips(client: httpx.AsyncClient, loki_url: str, days: int, end_ns: int) -> list[tuple[str, str]]:
+    """This week's (site, IP) pairs that loaded a page. Raises like ``_vector``, and when Loki answers more than
+    ``MAX_IP_SERIES`` series."""
+    samples = await _samples(client, loki_url, visitors_by_ip_query(days), end_ns)
+    if len(samples) > MAX_IP_SERIES:
+        raise TrafficQueryError(f"{len(samples)} (site, IP) series, more than {MAX_IP_SERIES}")
+    return [(m.get("site", ""), m.get("ip", "")) for m, count in samples if count > 0 and m.get("ip")]
 
 
 def _why(exc: Exception) -> str:
@@ -153,6 +185,30 @@ def label_referrers(counts: Mapping[str, int], *, apps_page_host: str) -> list[R
     return kept[:TOP_REFERRERS]
 
 
+def split_home(
+    site_ips: Sequence[tuple[str, str]], home_ips: str
+) -> tuple[dict[str, int] | None, int | None, list[CountryCount]]:
+    """From this week's (site, IP) pairs: home visitors per site, home visitors in all (both None without a home
+    setting), and the other visitors by country (every visitor when there is no home setting)."""
+    # The same pattern the startup check compiles (config.py), so a leading flag such as (?i) cannot crash it here;
+    # fullmatch anchors the whole pattern, alternation included.
+    home_re = re.compile(home_ips) if home_ips else None
+
+    def is_home(ip: str) -> bool:
+        return home_re is not None and home_re.fullmatch(ip) is not None
+
+    outside = {ip for _, ip in site_ips if not is_home(ip)}
+    countries = [CountryCount(name, n) for name, n in count_countries(outside)]
+    if home_re is None:
+        return None, None, countries
+    per_site: dict[str, set[str]] = {}
+    for site, ip in site_ips:
+        if is_home(ip):
+            per_site.setdefault(site, set()).add(ip)
+    home_total = len({ip for _, ip in site_ips if is_home(ip)})
+    return {site: len(ips) for site, ips in per_site.items()}, home_total, countries
+
+
 def build_traffic(
     *,
     visitors: Mapping[str, int],
@@ -162,12 +218,19 @@ def build_traffic(
     last_visitors: Mapping[str, int] | None,
     last_total: Mapping[str, int] | None,
     apps_page_host: str,
-    home_excluded: bool,
+    site_ips: Sequence[tuple[str, str]] | None,
+    home_ips: str,
 ) -> TrafficData:
     """Combine the query results. A site seen only last week stays, with 0 this week; one seen only this week is new
-    (``visitors_last_week=None``). Without last week's results, every ``visitors_last_week`` and the total are None."""
+    (``visitors_last_week=None``). Without last week's results, every ``visitors_last_week`` and the total are None.
+    Without ``site_ips`` (the per-IP query failed) there is no home split and no countries."""
     names = set(visitors) | set(page_loads_by_site) | set(last_visitors or {})
     names.discard("")
+    home_by_site: dict[str, int] | None = None
+    home_total: int | None = None
+    countries: list[CountryCount] | None = None
+    if site_ips is not None:
+        home_by_site, home_total, countries = split_home(site_ips, home_ips)
     sites = [
         TrafficSite(
             site=name,
@@ -175,6 +238,7 @@ def build_traffic(
             page_loads=page_loads_by_site.get(name, 0),
             visitors_last_week=(last_visitors or {}).get(name),
             source="traefik",
+            home_visitors=home_by_site.get(name, 0) if home_by_site is not None else None,
         )
         for name in names
     ]
@@ -184,7 +248,9 @@ def build_traffic(
         total_visitors=sum(total.values()),
         total_visitors_last_week=sum(last_total.values()) if last_total is not None else None,
         referrers=label_referrers(referrers, apps_page_host=apps_page_host),
-        home_excluded=home_excluded,
+        home_configured=bool(home_ips),
+        home_visitors=home_total,
+        countries=countries,
     )
 
 
@@ -193,29 +259,32 @@ async def collect_traffic(lookback_days: int, end: datetime | None = None) -> Tr
     settings = get_settings()
     if not settings.loki_url:
         return None
-    exclude = settings.report_traffic_exclude_ips
     end_ns = int((end or datetime.now(UTC)).timestamp() * 1e9)
     days = lookback_days
 
     async with httpx.AsyncClient() as client:
         try:
             # One query at a time (Loki's memory, see the module docstring).
-            visitors = await _vector(client, settings.loki_url, visitors_by_site_query(days, exclude), end_ns)
-            loads = await _vector(client, settings.loki_url, page_loads_by_site_query(days, exclude), end_ns)
-            total = await _vector(client, settings.loki_url, total_visitors_query(days, exclude), end_ns)
-            referrers = await _vector(client, settings.loki_url, referrers_query(days, exclude), end_ns)
+            visitors = await _vector(client, settings.loki_url, visitors_by_site_query(days), end_ns)
+            loads = await _vector(client, settings.loki_url, page_loads_by_site_query(days), end_ns)
+            total = await _vector(client, settings.loki_url, total_visitors_query(days), end_ns)
+            referrers = await _vector(client, settings.loki_url, referrers_query(days), end_ns)
         except (httpx.HTTPError, TrafficQueryError, ValueError) as exc:
             logger.warning("Site traffic: a Loki query failed, the section shows no data: %s", _why(exc))
             return None
+        site_ips: list[tuple[str, str]] | None
+        try:
+            site_ips = await _site_ips(client, settings.loki_url, days, end_ns)
+        except (httpx.HTTPError, TrafficQueryError, ValueError) as exc:
+            logger.warning("Site traffic: the per-IP Loki query failed, no home split or countries: %s", _why(exc))
+            site_ips = None
         last_visitors: dict[str, int] | None
         last_total: dict[str, int] | None
         try:
             last_visitors = await _vector(
-                client, settings.loki_url, visitors_by_site_query(days, exclude, offset_days=days), end_ns
+                client, settings.loki_url, visitors_by_site_query(days, offset_days=days), end_ns
             )
-            last_total = await _vector(
-                client, settings.loki_url, total_visitors_query(days, exclude, offset_days=days), end_ns
-            )
+            last_total = await _vector(client, settings.loki_url, total_visitors_query(days, offset_days=days), end_ns)
         except (httpx.HTTPError, TrafficQueryError, ValueError) as exc:
             logger.warning("Site traffic: last week's Loki query failed, no comparison: %s", _why(exc))
             last_visitors, last_total = None, None
@@ -228,5 +297,6 @@ async def collect_traffic(lookback_days: int, end: datetime | None = None) -> Tr
         last_visitors=last_visitors,
         last_total=last_total,
         apps_page_host=settings.report_traffic_apps_page_host,
-        home_excluded=bool(exclude),
+        site_ips=site_ips,
+        home_ips=settings.report_traffic_home_ips,
     )

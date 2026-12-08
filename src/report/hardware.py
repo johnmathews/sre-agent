@@ -2,11 +2,12 @@
 
 - **Spindowns** (panel "Total Spindowns"): ``SPINDOWN_QUERY`` counts, per HDD, the minutes in which the disk went
   from spinning to standby (``disk_power_state`` 0 now and not 0 a minute before), over the report's period; the
-  email shows it per day. The exporter labels every disk ``pool="none"``, so TrueNAS ``disk.query`` names it: its
-  ``lunid`` is the WWN at the end of ``device_id``, and it carries the pool and serial (``sdX`` names move at boot).
-  Without TrueNAS a disk is named by its WWN.
+  email shows it per day. The exporter labels every disk ``pool="none"``, so TrueNAS ``disk.query`` names it by its
+  pool: its ``lunid`` is the WWN at the end of ``device_id`` (``sdX`` names move at boot). Without TrueNAS a disk is
+  named by its WWN.
 - **Power** (panel "Tech Shelf Power"): ``avg_over_time`` of Home Assistant's power sensor
-  ``REPORT_POWER_ENTITY`` (default ``sensor.tech_shelf_power``) over the period, and the energy that average means.
+  ``REPORT_POWER_ENTITY`` (default ``sensor.tech_shelf_power``) over the period. The energy that average means is
+  archived, not shown.
 
 Both read Prometheus. ``collect_spindowns`` and ``collect_power`` never raise: a failure is None ("no data").
 """
@@ -35,7 +36,7 @@ _WWN = re.compile(r"wwn-0x([0-9a-fA-F]+)$")
 
 
 class DiskSpindowns(TypedDict):
-    name: str  # "tank · K3S04BKQ", or the WWN without TrueNAS
+    name: str  # the pool, "tank"; the WWN without TrueNAS
     spindowns: int  # over the period
     per_day: float
 
@@ -64,7 +65,7 @@ def _number(series: dict[str, object]) -> float | None:
 
 
 async def _disk_names() -> dict[str, str]:
-    """WWN (lower case, no ``0x``) -> "pool · serial" from TrueNAS; empty when TrueNAS is not configured."""
+    """WWN (lower case, no ``0x``) -> the disk's pool from TrueNAS; empty when TrueNAS is not configured."""
     if not get_settings().truenas_url:
         return {}
     async with truenas_session() as client:
@@ -72,8 +73,7 @@ async def _disk_names() -> dict[str, str]:
     names: dict[str, str] = {}
     for disk in disks if isinstance(disks, list) else []:
         if isinstance(disk, dict) and disk.get("lunid"):
-            label = " · ".join(str(part) for part in (disk.get("pool"), disk.get("serial")) if part)
-            names[str(disk["lunid"]).lower()] = label or str(disk.get("name", "?"))
+            names[str(disk["lunid"]).lower()] = str(disk.get("pool") or disk.get("name") or "?")
     return names
 
 

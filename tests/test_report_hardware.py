@@ -38,8 +38,8 @@ class TestCollectSpindowns:
             data = await collect_spindowns(7)
         assert data == SpindownData(
             disks=[
-                {"name": "backup · WWZ5TZSF", "spindowns": 17, "per_day": 2.4},
-                {"name": "tank · K3S04BKQ", "spindowns": 30, "per_day": 4.3},
+                {"name": "backup", "spindowns": 17, "per_day": 2.4},
+                {"name": "tank", "spindowns": 30, "per_day": 4.3},
             ],
             days=7,
         )
@@ -125,8 +125,8 @@ def _data() -> Any:
     data = fixture_20261201()
     data["spindowns"] = SpindownData(
         disks=[
-            {"name": "backup · WWZ5TZSF", "spindowns": 17, "per_day": 2.4},
-            {"name": "tank · K3S04BKQ", "spindowns": 150, "per_day": 21.4},
+            {"name": "backup", "spindowns": 17, "per_day": 2.4},
+            {"name": "tank", "spindowns": 150, "per_day": 21.4},
         ],
         days=7,
     )
@@ -138,9 +138,9 @@ class TestSections:
     def test_text(self) -> None:
         text = render_text(view_of(_data()))
         spindowns = section(text, "## Disk spindowns", "## Power")
-        assert "- backup · WWZ5TZSF: 2.4 a day (17 in 7 days)" in spindowns
-        assert "- tank · K3S04BKQ: 21.4 a day (150 in 7 days)" in spindowns
-        assert "tech shelf: 77.4 W on average, 13.0 kWh over 7 days." in section(text, "## Power", "## Claude cost")
+        assert "- backup: 2.4\n- tank: 21.4\n" in spindowns
+        power = section(text, "## Power", "## Claude cost")
+        assert "tech shelf: 77.4 W\n" in power and "kWh" not in power and "serial" not in spindowns
 
     def test_html_colours(self) -> None:
         page = render_html(view_of(_data()))
@@ -149,6 +149,7 @@ class TestSections:
         assert "a day, on average" in spindowns
         power = section(page, "Power", "Claude cost")
         assert "background:#fade2a;" in power and "77.4 W" in power and "tech shelf" in power
+        assert "on average" not in power and "kWh" not in power and " in 7 days" not in spindowns
 
     def test_power_above_the_top_step_has_no_colour(self) -> None:
         data = _data()
@@ -170,5 +171,5 @@ class TestSections:
         data["spindowns"] = SpindownData(disks=[{"name": "tank", "spindowns": 4, "per_day": 4.0}], days=1)
         data["power"] = PowerData(entity="sensor.rack_power", average_w=50.0, kwh=1.2, days=1)
         text = render_text(view_of(data))
-        assert "- tank: 4.0 a day (4 in 1 day)" in text
-        assert "rack: 50.0 W on average, 1.2 kWh over 1 day." in text
+        assert "- tank: 4.0\n" in text
+        assert "rack: 50.0 W\n" in text

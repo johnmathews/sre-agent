@@ -104,3 +104,6 @@ The push security review of the six changes found two real bugs, fixed in c84170
 first 50 verdicts (through the `upgrade_status` tool's helper), and read a Proxmox `active`/`shared` flag sent as a
 JSON boolean as 0. Its third finding, an unknown verdict shown as "held", cannot happen: `VerdictRecord.verdict` is a
 pydantic `Literal`.
+
+John trimmed both on the preview: Disk spindowns shows the pool and the coloured daily figure only (no serials, no
+weekly total), Power the coloured average only (no "on average", no kWh).

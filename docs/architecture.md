@@ -679,14 +679,13 @@ for that section, which then reads "No data" — the report is always generated,
    is (a bar on a light track, the percent, used of total): the NAS pools (largest first), the Proxmox guest storage,
    the PBS datastores. Percentages are the ones each product's UI shows: TrueNAS's pool allocated over size, Proxmox's
    storage used over total. A source that did not answer is named in a muted line.
-7. **Disk spindowns** — per NAS hard disk, spindowns a day on average over the period, in a cell coloured as
-   Grafana's Home Server "Total Spindowns" table colours them (continuous green-yellow-red, 0 to 20 a day:
-   `render.SPINDOWN_SCALE_PER_DAY`), and the total. The count is that panel's query (minutes in which
+7. **Disk spindowns** — per NAS hard disk, named by its pool, spindowns a day on average over the period, in a cell
+   coloured as Grafana's Home Server "Total Spindowns" table colours them (continuous green-yellow-red, 0 to 20 a day:
+   `render.SPINDOWN_SCALE_PER_DAY`). Nothing else: the weekly total and the serials were cut on 2026-12-08. The count is that panel's query (minutes in which
    `disk_power_state{type="hdd"}` went from spinning to standby) over the period. The exporter labels every disk
-   `pool="none"`, so TrueNAS `disk.query` names it "pool · serial" by its WWN (`lunid`); without TrueNAS the row reads
-   the WWN. `src/report/hardware.py`.
+   `pool="none"`, so TrueNAS `disk.query` names it by its WWN (`lunid`); without TrueNAS the row reads the WWN. `src/report/hardware.py`.
 8. **Power** — the average of the Home Assistant power sensor `REPORT_POWER_ENTITY` (default
-   `sensor.tech_shelf_power`) over the period, and the energy that average means. The figure is coloured by the
+   `sensor.tech_shelf_power`) over the period, the figure alone (the kWh is archived, not shown). The figure is coloured by the
    "Tech Shelf Power" panel's thresholds (`render.POWER_STEPS`): dark green below 73 W, light green to 76 W, yellow to
    80 W, and no colour from 80 W, as Grafana's "transparent". Empty `REPORT_POWER_ENTITY` leaves it "no data".
 9. **Claude cost** — per app, largest first, grey bars, the total in the heading. The LLM gateway's

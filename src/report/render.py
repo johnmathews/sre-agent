@@ -266,23 +266,20 @@ class UpdatesView:
 
 @dataclass(frozen=True)
 class SpindownRow:
-    name: str  # "tank · K3S04BKQ"
+    name: str  # the pool, "tank"
     per_day: str  # "4.3"
-    week: int  # spindowns over the whole period
     colour: str  # the cell's background, Grafana's green-yellow-red
 
 
 @dataclass(frozen=True)
 class SpindownView:
     rows: tuple[SpindownRow, ...]
-    days: int
 
 
 @dataclass(frozen=True)
 class PowerView:
     source: str  # "tech shelf", from the sensor's name
     average: str  # "77.4 W"
-    energy: str  # "13.0 kWh over 7 days"
     background: str  # Grafana's threshold colour; "" above the top step
     ink: str
 
@@ -885,24 +882,20 @@ def _spindown_view(spindowns: "SpindownData | None") -> SpindownView | None:
     if spindowns is None:
         return None
     rows = tuple(
-        SpindownRow(
-            name=d["name"], per_day=f"{d['per_day']:.1f}", week=d["spindowns"], colour=spindown_colour(d["per_day"])
-        )
+        SpindownRow(name=d["name"], per_day=f"{d['per_day']:.1f}", colour=spindown_colour(d["per_day"]))
         for d in spindowns["disks"]
     )
-    return SpindownView(rows=rows, days=spindowns["days"])
+    return SpindownView(rows=rows)
 
 
 def _power_view(power: "PowerData | None") -> PowerView | None:
     if power is None:
         return None
     background, ink = power_colours(power["average_w"])
-    days = _plural(power["days"], "day", "days")
     source = power["entity"].removeprefix("sensor.").removesuffix("_power").replace("_", " ")
     return PowerView(
         source=source,
         average=f"{power['average_w']:.1f} W",
-        energy=f"{power['kwh']:.1f} kWh over {days}",
         background=background,
         ink=ink,
     )
@@ -1040,14 +1033,13 @@ def render_text(view: ReportView) -> str:
         out += ["", "## Disk spindowns (a day, on average)", ""]
         if not spindowns.rows:
             out.append("No spinning disks reported.")
-        period = _plural(spindowns.days, "day", "days")
-        out += [f"- {r.name}: {r.per_day} a day ({r.week} in {period})" for r in spindowns.rows]
+        out += [f"- {r.name}: {r.per_day}" for r in spindowns.rows]
 
     out += ["", "## Power", ""]
     if view.power is None:
         out.append(_NO_DATA["power"])
     else:
-        out.append(f"{view.power.source}: {view.power.average} on average, {view.power.energy}.")
+        out.append(f"{view.power.source}: {view.power.average}")
 
     cost = view.cost
     if cost is None:
@@ -1256,15 +1248,12 @@ def _spindowns_html(spindowns: SpindownView | None) -> str:
     if not spindowns.rows:
         out.append(f'<p style="{_SMALL}">No spinning disks reported.</p>')
         return "".join(out)
-    period = _plural(spindowns.days, "day", "days")
-    out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 20px;">')
-    for index, row in enumerate(spindowns.rows):
-        widths = (" width:170px;", " width:60px;") if index == 0 else ("", "")
+    out.append(f'<table role="presentation" style="{_TABLE}margin:0 0 20px;width:auto;">')
+    for row in spindowns.rows:
         out.append(
-            f'<tr><td style="padding:3px 0;{widths[0]}">{_esc(row.name)}</td>'
-            f'<td style="padding:3px 8px;{widths[1]}"><span style="{_PILL}background:{row.colour};color:#101828;">'
-            f"{_esc(row.per_day)}</span></td>"
-            f'<td style="padding:3px 0;font-size:13px;color:#475467;">{row.week} in {_esc(period)}</td></tr>'
+            f'<tr><td style="padding:3px 16px 3px 0;">{_esc(row.name)}</td>'
+            f'<td style="padding:3px 0;"><span style="{_PILL}background:{row.colour};color:#101828;">'
+            f"{_esc(row.per_day)}</span></td></tr>"
         )
     out.append("</table>")
     return "".join(out)
@@ -1276,8 +1265,7 @@ def _power_html(power: PowerView | None) -> str:
     pill = f"{_PILL}background:{power.background};color:{power.ink};" if power.background else "font-weight:600;"
     return (
         _heading("Power", power.source)
-        + f'<p style="margin:0 0 20px;"><span style="{pill}">{_esc(power.average)}</span> on average'
-        + f' <span style="color:#475467;">· {_esc(power.energy)}</span></p>'
+        + f'<p style="margin:0 0 20px;"><span style="{pill}">{_esc(power.average)}</span></p>'
     )
 
 

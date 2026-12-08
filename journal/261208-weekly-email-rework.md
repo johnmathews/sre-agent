@@ -48,3 +48,11 @@ verbose and I never read it." Engineering-team run `manual-20261208T082027Z`, sc
   `0 10 * * 1,4` had fired on Tuesday and Friday (Loki: Tue 1, Fri 4, Tue 8 Dec) for the same reason the report's cron
   did. `cron_trigger` in `src/report/scheduler.py` writes day numbers as names before APScheduler reads them, and the
   default is now `mon,thu`. Next digest: Thu 10 Dec 10:00.
+- **The blog row counted the wrong site.** `python-blog.johnmathews.is`, which W4 was pointed at, is the 2022 blog in
+  Google Cloud Storage that John keeps as a time capsule; the live blog is `johnmathews.is` on Vercel. The setting now
+  takes a row name (`blog=johnmathews.is`), and Cloudflare has recorded no `johnmathews.is` page load since September
+  (home-server `site-analytics.md`, open).
+- **Cloudflare counts into Loki every 3 hours** (John: "bring cloudflares numbers into grafana ... every 3 hours";
+  `src/report/cloudflare_export.py`). Loki rather than Prometheus: the dashboard counts over any range with
+  `sum_over_time(... | unwrap ...)`, where sparse Prometheus counters would need `increase()`, which extrapolates
+  wrongly on them. The stream's newest line is the watermark, so nothing is pushed twice.

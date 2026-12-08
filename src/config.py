@@ -1,7 +1,7 @@
 import contextlib
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, ClassVar, Literal
@@ -40,6 +40,20 @@ def parse_hosts(raw: str) -> list[str]:
 def host_names(raw: str) -> dict[str, str]:
     """The names given in a host list (``blog=johnmathews.is`` -> ``{"johnmathews.is": "blog"}``), lower-cased."""
     return {host: name for name, host in _host_items(raw) if name}
+
+
+def site_label(host: str, hosts: Sequence[str], names: Mapping[str, str] | None = None) -> str:
+    """The row's name: the name the setting gives it (``blog=johnmathews.is``), else the host's first label
+    (``www.`` skipped), or the whole host when two hosts would share that label."""
+    if names and host in names:
+        return names[host]
+
+    def first(name: str) -> str:
+        labels = name.split(".")
+        return labels[1] if labels[0] == "www" and len(labels) > 2 else labels[0]
+
+    label = first(host)
+    return host if sum(1 for other in hosts if first(other) == label) > 1 else label
 
 
 def parse_client_names(raw: str) -> dict[str, str]:
@@ -289,6 +303,11 @@ class Settings(BaseSettings):
                 raise ValueError(f"REPORT_CLOUDFLARE_HOSTS item {position} has a name that is not letters, digits or -")
             if not HOSTNAME_RE.fullmatch(host.strip()):
                 raise ValueError(f"REPORT_CLOUDFLARE_HOSTS item {position} is not a hostname (no scheme, port or path)")
+        # Two items under one row name would add into one row (and one Loki stream): refuse it.
+        hosts = parse_hosts(value)
+        labels = [site_label(host, hosts, host_names(value)) for host in hosts]
+        if len(set(hosts)) != len(hosts) or len(set(labels)) != len(labels):
+            raise ValueError("REPORT_CLOUDFLARE_HOSTS names two items the same (a repeated host or row name)")
         return value
 
     @field_validator("upgrade_advisor_public_base_url")

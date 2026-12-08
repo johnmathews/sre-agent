@@ -14,7 +14,10 @@ writes their Cloudflare counts into Loki, where the dashboard reads them with th
 - **All or nothing.** Every query runs before the one push; a failed query pushes nothing, because a gap behind the
   watermark would never be filled.
 - **Backfill: 6 days.** An empty stream starts 6 days back; Loki refuses lines older than a week
-  (``reject_old_samples_max_age``, 168 h by default).
+  (``reject_old_samples_max_age``, 168 h by default). The watermark is the whole stream's, so a site added to the
+  setting later starts from that run, with no backfill.
+- **Visits per hour.** A visit that spans an hour boundary counts in both hours, so the dashboard's visits can read a
+  little above the email's for the same week; page loads agree.
 - **A window counts once it is 15 minutes old**, to give late beacons time to land. Windows are on UTC boundaries
   (00, 03, ... 21 h), so one GraphQL query per UTC day, grouped by host and hour, covers every window in it.
 
@@ -32,7 +35,7 @@ from typing import Literal
 
 import httpx
 
-from src.config import get_settings, host_names, parse_hosts
+from src.config import get_settings, host_names, parse_hosts, site_label
 from src.report.cloudflare import (
     GRAPHQL_URL,
     QUERY_TIMEOUT_SECONDS,
@@ -42,7 +45,6 @@ from src.report.cloudflare import (
     _groups,
     _iso,
     _why,
-    site_label,
 )
 
 logger = logging.getLogger(__name__)
@@ -150,7 +152,8 @@ async def _collect(
                 continue
             if not isinstance(hour, str):
                 raise CloudflareQueryError("a group without its hour")
-            window = _window_floor(datetime.fromisoformat(hour.replace("Z", "+00:00")))
+            stamp = datetime.fromisoformat(hour.replace("Z", "+00:00"))
+            window = _window_floor(stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC))
             if window not in wanted:
                 continue
             entry = counts[(window, host)]
@@ -180,7 +183,11 @@ def push_body(
 
 
 async def export_cloudflare(now: datetime | None = None) -> ExportResult:
-    """Push every finished window Loki does not hold yet. Never raises."""
+    """Push every finished window Loki does not hold yet.
+
+    An HTTP error, a Cloudflare error or an unexpected answer returns "failed" with nothing pushed; anything else
+    raises, and the scheduler's job logs and counts it (``status="error"``).
+    """
     settings = get_settings()
     hosts = parse_hosts(settings.report_cloudflare_hosts)
     names = host_names(settings.report_cloudflare_hosts)

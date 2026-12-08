@@ -19,13 +19,12 @@ wrong sum. ``collect_cloudflare`` never raises; it returns ``CloudflareTraffic``
 import dataclasses
 import logging
 import math
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from src.config import get_settings, host_names, parse_hosts
+from src.config import get_settings, host_names, parse_hosts, site_label
 from src.report.render import CloudflareState, TrafficData, TrafficSite
 
 logger = logging.getLogger(__name__)
@@ -68,20 +67,6 @@ def day_windows(end: datetime, days: int) -> list[tuple[datetime, datetime]]:
     """``2 * days`` contiguous 24-hour slices, oldest first, the last ending at ``end``: last week, then this week."""
     first = end - timedelta(days=2 * days)
     return [(first + timedelta(days=i), first + timedelta(days=i + 1)) for i in range(2 * days)]
-
-
-def site_label(host: str, hosts: Sequence[str], names: Mapping[str, str] | None = None) -> str:
-    """The row's name: the name the setting gives it (``blog=johnmathews.is``), else the host's first label
-    (``www.`` skipped), or the whole host when two hosts would share that label."""
-    if names and host in names:
-        return names[host]
-
-    def first(name: str) -> str:
-        labels = name.split(".")
-        return labels[1] if labels[0] == "www" and len(labels) > 2 else labels[0]
-
-    label = first(host)
-    return host if sum(1 for other in hosts if first(other) == label) > 1 else label
 
 
 def _iso(moment: datetime) -> str:

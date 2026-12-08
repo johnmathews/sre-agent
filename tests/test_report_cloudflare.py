@@ -16,6 +16,7 @@ import httpx
 import pytest
 import respx
 
+from src.config import site_label
 from src.report.cloudflare import (
     GRAPHQL_URL,
     QUERY,
@@ -24,7 +25,6 @@ from src.report.cloudflare import (
     collect_cloudflare,
     day_windows,
     merge_traffic,
-    site_label,
 )
 from src.report.render import CountryCount, TrafficData, TrafficSite, build_view, render_html, render_text
 
@@ -516,6 +516,17 @@ class TestSettings:
         assert parse_hosts(raw) == ["johnmathews.is", PARK]
         assert host_names(raw) == {"johnmathews.is": "blog"}
         assert self._settings(report_cloudflare_hosts=raw).report_cloudflare_hosts == raw
+
+    @pytest.mark.parametrize(
+        "value",
+        ["blog=a.example.org,blog=b.example.org", "parkahead.eu,parkahead.eu", "parkahead=x.example.org,parkahead.eu"],
+    )
+    def test_two_items_with_one_row_name_are_refused(self, value: str) -> None:
+        """Two hosts under one name would add into one row in the email and one stream in Loki."""
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="REPORT_CLOUDFLARE_HOSTS"):
+            self._settings(report_cloudflare_hosts=value)
 
     @pytest.mark.parametrize("value", ["=parkahead.eu", "my blog=johnmathews.is", "a=b=johnmathews.is"])
     def test_a_bad_name_is_refused(self, value: str) -> None:

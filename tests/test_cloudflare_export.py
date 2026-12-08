@@ -193,6 +193,20 @@ class TestExport:
         assert min(ts for _, ts in pushed(push)) == ns(at(2, 18))
 
 
+class TestHours:
+    @respx.mock
+    async def test_an_hour_without_a_zone_is_utc(self, cf_settings: Any) -> None:
+        respx.get(QUERY_RANGE).mock(return_value=loki_newest(at(8, 9)))
+        body = hourly([("parkahead.eu", at(8, 12), 2, 2)])
+        body["data"]["viewer"]["accounts"][0]["rumPageloadEventsAdaptiveGroups"][0]["dimensions"]["datetimeHour"] = (
+            "2026-12-08T12:00:00"
+        )
+        respx.post(GRAPHQL_URL).mock(return_value=httpx.Response(200, json=body))
+        push = respx.post(PUSH).mock(return_value=httpx.Response(204))
+        await export_cloudflare(now=NOW)
+        assert pushed(push)[("parkahead", ns(at(8, 12)))].startswith("page_loads=2 ")
+
+
 class TestFailures:
     @respx.mock
     async def test_an_unreadable_watermark_pushes_nothing(self, cf_settings: Any) -> None:

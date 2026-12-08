@@ -103,7 +103,7 @@ route to the internet or to another network, and no service publishes a port:
 | --- | --- |
 | fixture | The sre-agent image running `python -m src.demo_fixture`, with no secret, importing nothing from the server's own code. Port 8090 is what the agent calls (`DEMO_FIXTURE_URL`): the Proxmox, PBS and Grafana APIs, and GET requests for a short list of read-only Prometheus and Loki paths, passed to the demo Prometheus and Loki within the limits below. Port 8091 serves what the demo Prometheus scrapes (`/metrics/<job>`) and its first-start history (`/backfill`); the outbound guard allows only the agent's port, so no demo tool reaches it. The fixture also pushes the made-up logs to Loki every 15 seconds. |
 | demo Prometheus | `prom/prometheus`, scraping only the fixture (`demo/prometheus.yml`, generated from `src/demo_fixture/targets.py`). On its first start it loads two days of history (a week for disk states) from `/backfill` with `promtool`. Retention is 7 days. |
-| demo Loki | `grafana/loki`, single binary, 7 days of retention (`demo/loki.yml`). The fixture backfills six hours of logs when it starts. |
+| demo Loki | `grafana/loki`, single binary, 7 days of retention (`demo/loki.yml`). The fixture backfills six hours of logs when it starts. After a restart Loki refuses the part it already holds newer lines for (`entry too far behind`, logged as an error by the demo Loki), and the fixture moves on. |
 
 The fixture reads its own environment, set in the compose file. These are not server settings, so `.env.example`
 leaves them out:

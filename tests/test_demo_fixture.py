@@ -237,6 +237,27 @@ class TestLogs:
             for stream in body["streams"]
         )
 
+    @respx.mock
+    async def test_push_range_moves_past_chunks_loki_refuses_as_too_old(self) -> None:
+        # After a restart the backfill overlaps what the last run wrote: Loki refuses the oldest chunk and
+        # stores the rest. The pusher must carry on, or it retries that chunk every 15 s and the demo freezes.
+        too_far_behind = httpx.Response(
+            400, text="entry with timestamp 2026-12-08 09:46:51 ignored, reason: 'entry too far behind, ...'"
+        )
+        pushed = respx.post("http://loki.test:3100/loki/api/v1/push").mock(
+            side_effect=[too_far_behind, httpx.Response(204), httpx.Response(204)]
+        )
+        async with httpx.AsyncClient() as client:
+            sent = await logs.push_range(client, "http://loki.test:3100", T - 25 * 60, T)
+        assert sent > 0 and pushed.call_count == 3
+
+    @respx.mock
+    async def test_push_range_raises_on_other_loki_errors(self) -> None:
+        respx.post("http://loki.test:3100/loki/api/v1/push").respond(400, text="error parsing labels")
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(httpx.HTTPStatusError):
+                await logs.push_range(client, "http://loki.test:3100", T - 25 * 60, T)
+
 
 # --- The server ---
 

@@ -33,7 +33,7 @@ async def test_digest_job_scheduled_in_the_user_timezone(mock_settings: Any) -> 
     job = sched_mod._scheduler.get_job("image_digest")
     assert job is not None
     assert str(job.trigger.timezone) == "Europe/Amsterdam"
-    assert "day_of_week='1,4'" in str(job.trigger)
+    assert "day_of_week='mon,thu'" in str(job.trigger)
     assert sched_mod._scheduler.get_job("weekly_report") is None
 
 

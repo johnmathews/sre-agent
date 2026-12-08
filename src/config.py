@@ -214,7 +214,7 @@ class Settings(BaseSettings):
     # Image digest (src/digests/): one push for Grafana's three image rules, through the Pushover app above, with
     # its state in INCIDENT_DB_PATH. Cron in USER_TIMEZONE; empty = off. Skipped (with a warning) unless Grafana,
     # Pushover and INCIDENT_DB_PATH are set.
-    image_digest_cron: str = "0 10 * * 1,4"
+    image_digest_cron: str = "0 10 * * mon,thu"
     image_digest_dashboard_url: str = ""  # the Image Freshness dashboard the push links to; empty = no link
 
     # Cloudflare Access check on /mcp (src/api/mcp_identity.py). The team domain is CF_ACCESS_TEAM_DOMAIN.

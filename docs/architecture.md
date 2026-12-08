@@ -1118,7 +1118,10 @@ set, and startup logs one warning naming the missing settings. Code: `src/incide
 
 One Pushover push for Grafana's three image rules ("Container image stale", "App update available", "NanoClaw update
 available"), so that Grafana does not push them itself. `src/digests/`, scheduled in `src/report/scheduler.py` on
-`IMAGE_DIGEST_CRON` (default `0 10 * * 1,4`, Mondays and Thursdays at 10:00 in `USER_TIMEZONE`; empty = off).
+`IMAGE_DIGEST_CRON` (default `0 10 * * mon,thu`, Mondays and Thursdays at 10:00 in `USER_TIMEZONE`; empty = off). Every
+schedule here reads weekday numbers as crontab does (0 and 7 Sunday, 1 Monday): `src/report/scheduler.py`
+`cron_trigger` writes them as names first, because APScheduler counts from Monday = 0 and fired `1,4` on Tuesday
+and Friday until 2026-12-08.
 
 - `images.py` reads the rules API (`/api/prometheus/grafana/api/v1/rules`, the `grafana_alerts` client), matches the
   rules on uid (name as the fallback) and keeps their `Alerting` instances. The rules API reports evaluation state

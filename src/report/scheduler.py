@@ -23,6 +23,59 @@ from src.observability.metrics import (
 from src.report.email import is_email_configured, send_report_email
 from src.report.generator import generate_report
 
+# crontab(5) numbers weekdays from Sunday (0 and 7 are Sunday, 1 is Monday); APScheduler's from_crontab numbers them
+# from Monday = 0, so "1,4" fired on Tuesday and Friday. Numbers are turned into names, which mean the same to both.
+_WEEKDAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _weekday_number(text: str) -> int:
+    value = int(text)
+    if not 0 <= value <= 7:
+        raise ValueError(f"weekday {value} is outside 0-7")
+    return value
+
+
+def crontab_weekdays(field: str) -> str:
+    """A crontab day-of-week field with every number written as a day name, so APScheduler reads it as cron does.
+
+    Names, ``*`` and name ranges pass through. A numeric range or step becomes the list of its days, so a range
+    across Sunday (``5-7``, ``0-2``) needs no wrap-around support.
+    """
+    parts: list[str] = []
+    for part in field.split(","):
+        base, _, step_text = part.partition("/")
+        if any(c.isalpha() for c in base) or (base == "*" and not step_text):
+            if step_text:
+                raise ValueError(f"a step on a named weekday is not supported: {part!r}")
+            parts.append(part)
+            continue
+        step = int(step_text) if step_text else 1
+        if step < 1:
+            raise ValueError(f"weekday step must be at least 1: {part!r}")
+        if base == "*":
+            first, last = 0, 6
+        elif "-" in base:
+            start, end = base.split("-", 1)
+            first, last = _weekday_number(start), _weekday_number(end)
+            if first > last:
+                raise ValueError(f"weekday range runs backwards: {part!r}")
+        else:
+            first = last = _weekday_number(base)
+        if step_text and "-" not in base and base != "*":
+            last = 6
+        names = [_WEEKDAY_NAMES[day] for day in range(first, last + 1, step)]
+        parts.extend(name for name in names if name not in parts)
+    return ",".join(parts)
+
+
+def cron_trigger(expr: str, timezone: str) -> CronTrigger:
+    """``CronTrigger.from_crontab`` with crontab's weekday numbers (see ``crontab_weekdays``)."""
+    fields = expr.split()
+    if len(fields) == 5:
+        fields[4] = crontab_weekdays(fields[4])
+    return CronTrigger.from_crontab(" ".join(fields), timezone=timezone)
+
+
 logger = logging.getLogger(__name__)
 
 _scheduler: AsyncIOScheduler | None = None
@@ -143,7 +196,7 @@ def start_scheduler() -> None:
     if settings.report_schedule_cron:
         _scheduler.add_job(
             _scheduled_report_job,
-            trigger=CronTrigger.from_crontab(settings.report_schedule_cron, timezone=settings.user_timezone),
+            trigger=cron_trigger(settings.report_schedule_cron, settings.user_timezone),
             id="weekly_report",
             name="Weekly Reliability Report",
             replace_existing=True,
@@ -152,7 +205,7 @@ def start_scheduler() -> None:
     if advisor_enabled:
         _scheduler.add_job(
             _scheduled_advisor_job,
-            trigger=CronTrigger.from_crontab(advisor_cron, timezone=settings.user_timezone),
+            trigger=cron_trigger(advisor_cron, settings.user_timezone),
             id="upgrade_advisor",
             name="Upgrade Advisor",
             replace_existing=True,
@@ -161,7 +214,7 @@ def start_scheduler() -> None:
     if digest_enabled:
         _scheduler.add_job(
             _scheduled_image_digest_job,
-            trigger=CronTrigger.from_crontab(digest_cron, timezone=settings.user_timezone),
+            trigger=cron_trigger(digest_cron, settings.user_timezone),
             id="image_digest",
             name="Image digest",
             replace_existing=True,

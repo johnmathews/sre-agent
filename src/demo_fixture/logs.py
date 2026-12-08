@@ -192,18 +192,36 @@ def push_body(streams: dict[StreamKey, list[Entry]]) -> dict[str, object]:
     }
 
 
+# Loki answers 400 for entries older than it will take: "too far behind" the newest entry in their stream, or
+# "too old" for reject_old_samples. After a restart the six-hour backfill overlaps what the last run already
+# wrote, so its oldest chunks get that answer. Loki still stores the rest of the request, so the chunk is done.
+# Raising instead kept the pusher retrying the same oldest chunk, and no new lines reached the demo until Loki
+# had flushed those streams, up to an hour later.
+_TOO_OLD = ("too far behind", "too old")
+
+
+def _rejected_as_too_old(response: httpx.Response) -> bool:
+    return response.status_code == 400 and any(reason in response.text for reason in _TOO_OLD)
+
+
 async def push_range(client: httpx.AsyncClient, loki_url: str, start: float, end: float) -> int:
     """Push [start, end) to Loki in chunks; return the number of lines sent."""
     sent = 0
+    too_old = 0
     at = start
     while at < end:
         upto = min(end, at + PUSH_CHUNK_SECONDS)
         streams = entries(at, upto)
         if streams:
             response = await client.post(f"{loki_url}/loki/api/v1/push", json=push_body(streams))
-            response.raise_for_status()
+            if _rejected_as_too_old(response):
+                too_old += 1
+            else:
+                response.raise_for_status()
             sent += sum(len(v) for v in streams.values())
         at = upto
+    if too_old:
+        logger.info("Loki refused old entries in %d demo log chunks; it already holds newer lines for them", too_old)
     return sent
 
 

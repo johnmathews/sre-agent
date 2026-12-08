@@ -28,7 +28,7 @@
 | `starlette`         | ASGI types and `StreamingResponse`, imported directly by `src/api/main.py`                  |
 | `langchain-core`    | Tool, message and callback base classes, imported directly across `src/`                    |
 | `langgraph`         | `MemorySaver` checkpointer for the OpenAI agent path and the evals, imported by `src/agent/agent.py` |
-| `iptocc`            | Offline IP-to-country for the weekly email's "Outside home" line (`src/report/countries.py`): RIR delegation data embedded in the wheel, no key or download. MIT OR Apache-2.0 |
+| `iptocc`            | Offline IP-to-country for the weekly report's archived outside visitors by country, no longer shown in the email since 2026-12-08 (`src/report/countries.py`): RIR delegation data embedded in the wheel, no key or download. MIT OR Apache-2.0 |
 | `tzdata`            | Its `zoneinfo/iso3166.tab` (public domain) names the country codes `iptocc` returns (`src/report/countries.py`) |
 
 ### Version caps

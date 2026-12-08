@@ -433,9 +433,8 @@ class TestFailures:
         assert (data.total_visitors, data.total_visitors_last_week) == (5, 3)
         assert (data.home_configured, data.home_visitors, data.countries) == (True, None, None)
         text = render_text(build_view(_empty(), timezone="UTC", cost_warn_usd=50.0, traffic=data))
-        assert "- journal: 4 visitors, 10 pages (+2)\n" in text
+        assert "- journal: 4 visitors, 10 pages\n" in text
         assert "Outside home" not in text
-        assert "Home and countries could not be read this week." in text
 
     @respx.mock
     async def test_too_many_ips_is_left_out_like_a_failure(self, traffic_settings: Any) -> None:
@@ -538,22 +537,24 @@ class TestLabelReferrers:
 # ---------------------------------------------------------------------------
 
 
-def _view_traffic(data: TrafficData) -> tuple[str, list[tuple[str, str]], str]:
+def _view_traffic(data: TrafficData) -> tuple[str, list[str], str]:
     from tests.test_report import empty_data
 
     view = build_view(empty_data(), timezone="UTC", cost_warn_usd=50.0, traffic=data)
     assert view.traffic is not None
     board = next(r for r in view.board if r.label == "Site traffic")
     assert board.status == "none"
-    return " · ".join(p.text for p in board.parts), [(r.site, r.change) for r in view.traffic.rows], view.traffic.note
+    return " · ".join(p.text for p in board.parts), [r.site for r in view.traffic.rows], view.traffic.note
 
 
 def _site(name: str, visitors: int, last: int | None) -> TrafficSite:
     return TrafficSite(site=name, visitors=visitors, page_loads=visitors * 2, visitors_last_week=last, source="traefik")
 
 
-class TestWeekOverWeek:
-    def test_changes(self) -> None:
+class TestNoWeekOnWeekChange:
+    """John, 2026-12-08: the change on last week did not lead to a decision, so no row or board line shows it."""
+
+    def test_board_and_rows(self) -> None:
         data = TrafficData(
             sites=[_site("journal", 30, 20), _site("apps", 5, None), _site("timer", 0, 4), _site("sre", 3, 1)],
             total_visitors=34,
@@ -561,53 +562,38 @@ class TestWeekOverWeek:
             referrers=[],
         )
         board, rows, _ = _view_traffic(data)
-        assert board == "34 visitors · up 42% · busiest: journal"
-        assert rows == [("journal", "+50%"), ("apps", "new"), ("sre", "+2"), ("timer", "−4")]
-
-    def test_first_week(self) -> None:
-        data = TrafficData(
-            sites=[_site("journal", 3, None), _site("apps", 1, None)],
-            total_visitors=4,
-            total_visitors_last_week=0,
-            referrers=[],
-        )
-        board, rows, _ = _view_traffic(data)
-        assert board == "4 visitors · new · busiest: journal"
-        assert rows == [("journal", "new"), ("apps", "new")]
+        assert board == "34 visitors · busiest: journal"
+        assert rows == ["journal", "apps", "sre", "timer"]
+        view = build_view(_empty(), timezone="UTC", cost_warn_usd=50.0, traffic=data)
+        text, page = render_text(view), render_html(view)
+        assert "- journal: 30 visitors, 60 pages\n" in text
+        assert "## Site traffic (34 visitors, last week 24)" in text
+        for gone in ("+50%", "new", "−4", "vs last"):
+            assert gone not in page[page.rindex("Site traffic") :], gone
 
     def test_no_comparison_when_last_week_failed(self) -> None:
         data = TrafficData(
             sites=[_site("journal", 3, None)], total_visitors=3, total_visitors_last_week=None, referrers=[]
         )
-        board, rows, _ = _view_traffic(data)
+        board, _, _ = _view_traffic(data)
         assert board == "3 visitors · busiest: journal"
-        assert rows == [("journal", "")]
         text = render_text(build_view(_empty(), timezone="UTC", cost_warn_usd=50.0, traffic=data))
+        assert "## Site traffic (3 visitors)\n" in text
         assert "- journal: 3 visitors, 6 pages\n" in text
 
     def test_a_quiet_week_names_no_busiest_site(self) -> None:
         data = TrafficData(sites=[_site("timer", 0, 2)], total_visitors=0, total_visitors_last_week=2, referrers=[])
-        board, rows, _ = _view_traffic(data)
-        assert board == "0 visitors · down 100%"
-        assert rows == [("timer", "−2")]
+        assert _view_traffic(data)[0] == "0 visitors"
 
-    def test_the_note_says_how_home_is_counted(self) -> None:
+    def test_the_note(self) -> None:
         base = dict(sites=[_site("journal", 3, 1)], total_visitors=3, total_visitors_last_week=1, referrers=[])
-        split = TrafficData(**base, home_configured=True, home_visitors=1, countries=[])  # type: ignore[arg-type]
-        assert _view_traffic(split)[2] == 'Counted from the Traefik log; "home" is your home connection.'
-        unset = TrafficData(**base, countries=[])  # type: ignore[arg-type]
-        assert _view_traffic(unset)[2] == (
-            "Counted from the Traefik log. Your home connection is counted, not told apart "
-            "(REPORT_TRAFFIC_HOME_IPS is empty)."
-        )
-        failed = TrafficData(**base, home_configured=True)  # type: ignore[arg-type]
-        failed_note = "Counted from the Traefik log. Home and countries could not be read this week."
-        assert _view_traffic(failed)[2] == failed_note
-        failed_unset = TrafficData(**base)  # type: ignore[arg-type]
-        assert _view_traffic(failed_unset)[2] == (
-            "Counted from the Traefik log. Your home connection is counted, not told apart "
-            "(REPORT_TRAFFIC_HOME_IPS is empty). Countries could not be read this week."
-        )
+        note = "Counted from the Traefik log, your home connection included."
+        for data in (
+            TrafficData(**base, home_configured=True, home_visitors=1, countries=[]),  # type: ignore[arg-type]
+            TrafficData(**base, countries=[]),  # type: ignore[arg-type]
+            TrafficData(**base, home_configured=True),  # type: ignore[arg-type]
+        ):
+            assert _view_traffic(data)[2] == note
 
     def test_no_data_line(self) -> None:
         view = build_view(_empty(), timezone="UTC", cost_warn_usd=50.0, traffic=None)
@@ -625,7 +611,7 @@ def _empty() -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Home and outside: the split per site, the country line, the board row
+# Home and outside: collected and archived, not shown (John, 2026-12-08)
 # ---------------------------------------------------------------------------
 
 
@@ -640,119 +626,31 @@ def _home_site(name: str, visitors: int, home: int | None, last: int | None = No
     )  # fmt: skip
 
 
-def _split(countries: list[CountryCount] | None, **overrides: Any) -> TrafficData:
-    fields: dict[str, Any] = {
-        "sites": [_home_site("apps", 3, 2), _home_site("timer", 2, 0, last=2), _home_site("sre", 1, 1, last=1)],
-        "total_visitors": 4,
-        "total_visitors_last_week": 3,
-        "referrers": [],
-        "home_configured": True,
-        "home_visitors": 2,
-        "countries": countries,
-    }
-    return TrafficData(**{**fields, **overrides})
-
-
-def _cc(*pairs: tuple[str, int]) -> list[CountryCount]:
-    return [CountryCount(name, n) for name, n in pairs]
-
-
-def _countries_line(data: TrafficData) -> str | None:
-    view = _view(data)
-    assert view.traffic is not None
-    if view.traffic.countries is None:
-        return None
-    return f"{view.traffic.countries_label}: {view.traffic.countries}"
-
-
-class TestHomeSplit:
-    def test_rows_carry_the_home_count(self) -> None:
-        view = _view(_split(_cc(("Netherlands", 2))))
-        assert view.traffic is not None
-        assert [(r.site, r.visitors, r.home, r.change) for r in view.traffic.rows] == [
-            ("apps", "3", "2", "new"),
-            ("timer", "2", "", "±0"),  # none from home: nothing to say
-            ("sre", "1", "1", "±0"),
-        ]
-
-    def test_text_body(self) -> None:
-        text = render_text(_view(_split(_cc(("Netherlands", 2)))))
-        assert "- apps: 3 visitors (2 from home), 9 pages (new)\n" in text
-        assert "- timer: 2 visitors, 6 pages (±0)\n" in text
-        assert "- sre: 1 visitor (1 from home), 3 pages (±0)\n" in text
-        assert "- Outside home: Netherlands 2\n" in text
-        # The line sits under the table, before "Came from".
-        assert text.index("- Outside home:") > text.index("- sre:")
-
-    def test_no_setting_omits_home_entirely(self) -> None:
-        sites = [_home_site("apps", 3, None), _home_site("sre", 1, None, last=1)]
-        data = _split(_cc(("Netherlands", 3), ("unknown", 1)), sites=sites, home_configured=False, home_visitors=None)
+class TestHomeAndCountriesNotShown:
+    def test_neither_body_shows_home_countries_or_referrers(self) -> None:
+        data = TrafficData(
+            sites=[_home_site("apps", 3, 2), _home_site("timer", 2, 0, last=2)],
+            total_visitors=4,
+            total_visitors_last_week=3,
+            referrers=[Referrer(host="google.com", count=3)],
+            home_configured=True,
+            home_visitors=2,
+            countries=[CountryCount("Netherlands", 2), CountryCount("unknown", 1)],
+        )
         view = _view(data)
         text, page = render_text(view), render_html(view)
-        assert "home)" not in text
-        assert " home<" not in page
-        assert "- By country: Netherlands 3, unknown 1\n" in text
-        assert "Outside home" not in text
+        assert "- apps: 3 visitors, 9 pages\n" in text
         board = next(r for r in view.board if r.label == "Site traffic")
-        assert " · ".join(p.text for p in board.parts) == "4 visitors · up 33% · busiest: apps"
+        assert " · ".join(p.text for p in board.parts) == "4 visitors · busiest: apps"
+        for body in (text, page):
+            for gone in ("home)", " home<", "Outside home", "By country", "Netherlands", "Came from", "google.com"):
+                assert gone not in body, gone
 
-    def test_board_row(self) -> None:
-        view = _view(_split(_cc(("Netherlands", 2))))
-        board = next(r for r in view.board if r.label == "Site traffic")
-        assert board.status == "none"
-        assert " · ".join(p.text for p in board.parts) == "4 visitors (2 home) · up 33% · busiest: apps"
-
-    def test_board_row_without_home_visitors(self) -> None:
-        view = _view(_split([], home_visitors=0))
-        board = next(r for r in view.board if r.label == "Site traffic")
-        assert " · ".join(p.text for p in board.parts) == "4 visitors · up 33% · busiest: apps"
-
-    def test_html_puts_home_on_a_muted_second_line(self) -> None:
-        page = render_html(_view(_split(_cc(("Netherlands", 2)))))
-        table = page[page.rindex("Site traffic") :]
-        assert '>3<br><span style="font-size:11px;color:#475467;">2 home</span></td>' in table
-        assert "<li><b>Outside home:</b> Netherlands 2</li>" in table
-
-    def test_the_home_line_adds_no_fixed_width(self) -> None:
-        """At 375 px: the home count is a second line inside the Visitors cell, so the columns keep W3's widths."""
-        page = render_html(_view(_split(_cc(("Netherlands", 2)))))
+    def test_the_table_has_three_fixed_widths(self) -> None:
+        page = render_html(_view(TrafficData(sites=[_home_site("apps", 3, 2)], total_visitors=3,
+                                             total_visitors_last_week=0, referrers=[])))  # fmt: skip
         section = page[page.rindex(">Site traffic") :]
-        widths = sorted(int(w) for w in re.findall(r"(?<![-\w])width:(\d+)px", section))
-        assert widths == [46, 52, 56, 110]
-        # "2 home" at 11 px is about 40 px wide: it fits the 56 px Visitors column without widening it.
-        assert len("99 home") * 6 < 56
-
-
-class TestCountryLine:
-    def test_top_five_then_other_then_unknown(self) -> None:
-        countries = _cc(
-            ("Japan", 1), ("Netherlands", 3), ("unknown", 2), ("Germany", 2), ("France", 1),
-            ("United States", 2), ("Belgium", 1), ("Britain (UK)", 1),
-        )  # fmt: skip
-        assert _countries_line(_split(countries)) == (
-            "Outside home: Netherlands 3, Germany 2, United States 2, Belgium 1, Britain (UK) 1, 2 other, unknown 2"
-        )
-
-    def test_five_or_fewer_have_no_other(self) -> None:
-        countries = _cc(("Netherlands", 3), ("Germany", 1), ("Spain", 1), ("Italy", 1), ("Norway", 1))
-        expected = "Outside home: Netherlands 3, Germany 1, Italy 1, Norway 1, Spain 1"
-        assert _countries_line(_split(countries)) == expected
-
-    def test_unknown_alone(self) -> None:
-        assert _countries_line(_split(_cc(("unknown", 1)))) == "Outside home: unknown 1"
-
-    def test_everyone_at_home(self) -> None:
-        assert _countries_line(_split([])) == "Outside home: none"
-
-    def test_a_quiet_week_has_no_line(self) -> None:
-        assert _countries_line(_split([], sites=[], total_visitors=0, home_visitors=0)) is None
-
-    def test_no_line_when_the_per_ip_query_failed(self) -> None:
-        view = _view(_split(None, home_visitors=None))
-        text, page = render_text(view), render_html(view)
-        assert "Outside home" not in text
-        assert "Outside home" not in page
-        assert "- apps: 3 visitors (2 from home)" in text  # the per-site counts the collector had are still shown
+        assert sorted(int(w) for w in re.findall(r"(?<![-\w])width:(\d+)px", section)) == [46, 56, 110]
 
 
 # ---------------------------------------------------------------------------
@@ -827,14 +725,14 @@ class TestGenerateReportWithTraffic:
         ):
             result = await generate_report(7)
 
-        assert "[--] Site traffic: 5 visitors (2 home) · up 67% · busiest: journal" in result.markdown
+        assert "[--] Site traffic: 5 visitors · busiest: journal" in result.markdown
         assert "## Site traffic (5 visitors, last week 3)" in result.markdown
-        assert "- journal: 4 visitors (1 from home), 10 pages (+2)" in result.markdown
-        assert "- tracker: 1 visitor, 1 page (new)" in result.markdown
-        assert "- timer: 0 visitors, 0 pages (−2)" in result.markdown
-        assert "- Outside home: Germany 1, Netherlands 1, unknown 1" in result.markdown
-        assert "- Came from: apps page 2, duckduckgo.com 2" in result.markdown
-        assert '"home" is your home connection.' in result.markdown
+        assert "- journal: 4 visitors, 10 pages\n" in result.markdown
+        assert "- tracker: 1 visitor, 1 page\n" in result.markdown
+        assert "- timer: 0 visitors, 0 pages\n" in result.markdown
+        assert "Outside home" not in result.markdown
+        assert "Came from" not in result.markdown
+        assert "your home connection included." in result.markdown
         assert "journal" in result.html
         data, _ = archive.call_args.args
         written = json.loads(json.dumps(dict(data), default=_archivable))  # what _archive_report stores

@@ -30,6 +30,7 @@ from src.report.cloudflare import CloudflareTraffic, collect_cloudflare, merge_t
 from src.report.render import (
     DATASTORE_FULL_PERCENT,
     DEGRADED_AVAILABILITY,
+    DISK_FULL_PERCENT,
     MAX_NEEDS_YOU,
     MIN_APP_COST_USD,
     NEEDS_YOU_AVAILABILITY,
@@ -49,7 +50,9 @@ from src.report.render import (
     split_alerts,
     timeline_index,
 )
+from src.report.storage import StorageData, collect_storage
 from src.report.traffic import collect_traffic
+from src.report.updates import ImageUpdatesData, collect_image_updates
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +167,8 @@ class ReportData(TypedDict):
     cost: CostData | None
     loki_errors: LokiErrorSummary | None
     backup_health: NotRequired[BackupHealthData | None]
+    storage: NotRequired[StorageData | None]
+    image_updates: NotRequired[ImageUpdatesData | None]
     traffic: NotRequired[TrafficData | None]
     needs_you: list[NeedsYouData]
     needs_you_source: NeedsYouSource
@@ -733,6 +738,8 @@ async def collect_report_data(lookback_days: int) -> dict[str, object]:
         "cost": _collect_claude_cost(lookback_days),
         "loki_errors": _collect_loki_errors(lookback_days),
         "backup_health": _collect_backup_health(lookback_days),
+        "storage": collect_storage(),
+        "image_updates": collect_image_updates(),
         "traffic": _collect_site_traffic(lookback_days),
     }
 
@@ -814,11 +821,19 @@ def _needs_you_input(data: Mapping[str, Any]) -> dict[str, object]:
             "datastores_percent_used": {d["store"]: finite(d["usage_percent"]) for d in backup["datastores"]},
         }
 
+    storage = cast("StorageData | None", data.get("storage"))
+    updates = cast("ImageUpdatesData | None", data.get("image_updates"))
     cost = cast("CostData | None", data.get("cost"))
     return {
         "period_days": data.get("lookback_days", 7),
         "firing_alerts": dict(Counter(others)),
         "image_update_alerts_left_out": image_updates,
+        "disks_percent_used": None
+        if storage is None
+        else {f"{d['where']} {d['name']}": finite(d["usage_percent"]) for d in storage["disks"]},
+        "image_updates_waiting_for_john": None
+        if updates is None
+        else [u["container"] for u in updates["updates"] if u["advisor"] == "needs_you"],
         "agent_slo": agent_slo,
         "components_below_99_95_percent": degraded,
         "log_errors": log_errors,
@@ -962,8 +977,9 @@ def parse_needs_you(text: str) -> list[NeedsYouItem] | None:
 
 def rule_based_needs_you(data: Mapping[str, Any]) -> list[NeedsYouItem]:
     """The "Needs you" list from fixed rules, for when the LLM fails: at most ``MAX_NEEDS_YOU`` items, in order of
-    stale backups, a full datastore, firing alerts other than image updates, log-error services still happening and
-    red (without timelines: new error sources) and components below the 99.5% availability SLO."""
+    stale backups, a full datastore, a full disk, an image update waiting for approval, firing alerts other than
+    image updates, log-error services still happening and red (without timelines: new error sources) and components
+    below the 99.5% availability SLO."""
     items: list[NeedsYouItem] = []
 
     backup = cast("BackupHealthData | None", data.get("backup_health"))
@@ -986,6 +1002,27 @@ def rule_based_needs_you(data: Mapping[str, Any]) -> list[NeedsYouItem]:
                         action="Prune old snapshots or add space.",
                     )
                 )
+
+    storage = cast("StorageData | None", data.get("storage"))
+    for disk in storage["disks"] if storage is not None else []:
+        percent = finite(disk["usage_percent"])
+        if percent is not None and percent > DISK_FULL_PERCENT:
+            items.append(
+                NeedsYouItem(
+                    title=f"{disk['where']} disk {disk['name']} is {percent:.0f}% full.",
+                    action="Find what grew and delete or move it, or add space.",
+                )
+            )
+
+    updates = cast("ImageUpdatesData | None", data.get("image_updates"))
+    waiting = [u["container"] for u in updates["updates"] if u["advisor"] == "needs_you"] if updates else []
+    if waiting:
+        items.append(
+            NeedsYouItem(
+                title=f"The Upgrade Advisor waits for your approval: {', '.join(waiting)}.",
+                action="Read its verdict in the advisor email and approve or skip it.",
+            )
+        )
 
     _, others = split_alerts(cast("AlertSummaryData | None", data.get("alerts")))
     if others:
@@ -1110,6 +1147,8 @@ async def generate_report(
         cost=cast("CostData | None", collected.get("cost")),
         loki_errors=cast("LokiErrorSummary | None", collected.get("loki_errors")),
         backup_health=cast("BackupHealthData | None", collected.get("backup_health")),
+        storage=cast("StorageData | None", collected.get("storage")),
+        image_updates=cast("ImageUpdatesData | None", collected.get("image_updates")),
         traffic=cast("TrafficData | None", collected.get("traffic")),
         needs_you=[],
         needs_you_source="claude",

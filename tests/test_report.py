@@ -35,7 +35,6 @@ from src.report.generator import (
 )
 from src.report.render import (
     IMAGE_UPDATE_RULES,
-    STRIP_KEY,
     CountryCount,
     NeedsYouItem,
     Part,
@@ -251,23 +250,14 @@ class TestSplitAlerts:
     def test_no_data(self) -> None:
         assert split_alerts(None) == (0, [])
 
-    def test_image_alerts_only_in_the_footer(self) -> None:
+    def test_image_alerts_are_never_shown(self) -> None:
+        """The Image updates section reads the exporter; the Grafana image alerts appear nowhere (F2)."""
         view = view_of(fixture_20261201())
-        text, page = render_text(view), render_html(view)
-        line = "14 image updates pending, in Monday's advisor digest."
-        assert text.count(line) == 1
-        assert page.count(html.escape(line)) == 1
-        for body in (text, page):
+        for body in (render_text(view), render_html(view)):
             assert "Container image stale" not in body
             assert "App update available" not in body
-        # The line sits after every section, in the footer.
-        assert text.index("14 image updates pending") > text.index("## Site traffic")
-        assert page.index("14 image updates pending") > page.index("Site traffic</div>")
-
-    def test_no_footer_line_without_image_alerts(self) -> None:
-        view = view_of(empty_data())
-        assert "image updates pending" not in render_text(view)
-        assert "image updates pending" not in render_html(view)
+            assert "image updates pending" not in body
+            assert "advisor digest" not in body
 
 
 # ---------------------------------------------------------------------------
@@ -284,10 +274,11 @@ class TestViewFromFixture:
 
     def test_status_board(self) -> None:
         rows = board(view_of(fixture_20261201()))
-        assert list(rows) == ["Needs you", "Log errors", "Backups", "Claude cost", "Site traffic"]
-        assert rows["Needs you"] == ("act", "2 items, below")
+        # Green first, grey next, red last; no "Needs you" row, the title counts those.
+        assert list(rows) == ["Data storage", "Claude cost", "Image updates", "Site traffic", "Log errors"]
         assert rows["Log errors"] == ("act", "3,999 · down 53% · 2 new sources")
-        assert rows["Backups"] == ("ok", "18 of 18 fresh · PBS 50% full")
+        assert rows["Data storage"] == ("ok", "18 of 18 backups fresh · fullest: backups (PBS) 50%")
+        assert rows["Image updates"] == ("none", "no data")
         assert rows["Claude cost"] == ("ok", "$37.34 this week · below the $50 weekly threshold")
         assert rows["Site traffic"] == ("none", "no data")
 
@@ -306,13 +297,13 @@ class TestViewFromFixture:
         assert [r.bar for r in errors.rows] == [100, 73, 68, 34, 16]
         # This fixture has no timelines (as when the range query fails): no strip, status "—", no strip key.
         assert all(r.strip is None and r.status is None and r.status_text is None for r in errors.rows)
-        assert errors.key is None
-        assert errors.footnote == "+ 25 more services, 743 errors. Biggest drop: immich-server, 3,440 → 98."
 
-    def test_backups(self) -> None:
+    def test_data_storage(self) -> None:
         text = render_text(view_of(fixture_20261201()))
-        assert "- All 18 fresh (14 containers, 4 VMs)." in text
-        assert "- PBS datastore backups: 489 of 983 GB (50%)." in text
+        assert "- All 18 backups fresh (14 containers, 4 VMs)." in text
+        assert "- backups (PBS): 50% full, 489 of 983 GB" in text
+        # The fixture has no NAS or Proxmox numbers (collected since 2026-12-08).
+        assert "No data from TrueNAS and Proxmox." in text
 
     def test_claude_cost_per_app(self) -> None:
         cost = view_of(fixture_20261201()).cost
@@ -352,8 +343,9 @@ class TestViewFromFixture:
         assert [h.split(" (")[0] for h in headings] == [
             "# 2 things need you",
             "## Needs you",
+            "## Image updates",
             "## Log errors",
-            "## Backups",
+            "## Data storage",
             "## Claude cost",
             "## Site traffic",
         ]
@@ -361,8 +353,9 @@ class TestViewFromFixture:
         anchors = (
             "2 things need you</div>",
             "Needs you</div>",
+            "Image updates</div>",
             "Log errors <span",
-            "Backups</div>",
+            "Data storage</div>",
             "Claude cost <span",
             "Site traffic</div>",
         )
@@ -399,10 +392,11 @@ def _loki(
 
 
 class TestStatusBoardColours:
-    def test_needs_you(self) -> None:
-        assert board(view_of(empty_data()))["Needs you"] == ("ok", "nothing")
+    def test_no_needs_you_row(self) -> None:
+        """The title already counts the items (John, 2026-12-08)."""
         one = empty_data(needs_you=[{"title": "x", "action": "y"}])
-        assert board(view_of(one))["Needs you"] == ("act", "1 item, below")
+        assert "Needs you" not in board(view_of(one))
+        assert "Needs you" not in board(view_of(empty_data()))
 
     def test_log_errors_green_when_falling(self) -> None:
         loki = _loki(90, 100, {"a": 90}, {"a": 100})
@@ -439,16 +433,16 @@ class TestStatusBoardColours:
         data["backup_health"]["backups"][0]["last_backup_ts"] = NOW_TS - 30 * 3600
         data["backup_health"]["stale_count"] = 1
         view = view_of(data)
-        assert board(view)["Backups"] == ("act", "1 of 18 stale · PBS 50% full")
+        assert board(view)["Data storage"] == ("act", "1 of 18 backups stale · fullest: backups (PBS) 50%")
         text = render_text(view)
-        assert "- 17 of 18 fresh." in text
+        assert "- 17 of 18 backups fresh." in text
         assert "- Stale: ct/100 (last 30 h ago)." in text
 
     def test_backups_red_when_datastore_over_85_percent(self) -> None:
         data = fixture_20261201()
         assert data["backup_health"] is not None
         data["backup_health"]["datastores"][0]["usage_percent"] = 90.2
-        assert board(view_of(data))["Backups"] == ("act", "18 of 18 fresh · PBS 90% full")
+        assert board(view_of(data))["Data storage"] == ("act", "18 of 18 backups fresh · fullest: backups (PBS) 90%")
 
     def test_datastore_sizes_in_mixed_units(self) -> None:
         backup = BackupHealthData(
@@ -462,14 +456,14 @@ class TestStatusBoardColours:
         )
         view = view_of(empty_data(backup_health=backup))
         text = render_text(view)
-        assert "- PBS datastore big: 983 GB of 1.2 TB (82%)." in text
-        assert "- PBS datastore huge: 3.5 of 4.0 TB (88%)." in text
+        assert "- big (PBS): 82% full, 983 GB of 1.2 TB" in text
+        assert "- huge (PBS): 88% full, 3.5 of 4.0 TB" in text
         assert "- Stale: vm/1 (no backup yet)." in text
-        assert board(view)["Backups"] == ("act", "1 of 1 stale · PBS 88% full")
+        assert board(view)["Data storage"] == ("act", "1 of 1 backups stale · fullest: huge (PBS) 88%")
 
     def test_backups_red_without_groups(self) -> None:
         data = empty_data(backup_health=BackupHealthData(datastores=[], backups=[], stale_count=0, total_count=0))
-        assert board(view_of(data))["Backups"] == ("act", "no backup groups found")
+        assert board(view_of(data))["Data storage"] == ("act", "no backup groups found")
 
     def test_claude_cost_red_over_threshold(self) -> None:
         cost = CostData(by_app={"journal": 60.0}, estimated_cost_usd=60.0)
@@ -489,14 +483,15 @@ class TestStatusBoardColours:
 
     def test_no_data_is_grey(self) -> None:
         rows = board(view_of(empty_data()))
-        for label in ("Log errors", "Backups", "Claude cost", "Site traffic"):
+        for label in ("Log errors", "Data storage", "Image updates", "Claude cost", "Site traffic"):
             assert rows[label][0] == "none", label
         assert rows["Log errors"][1] == "no data"
 
     def test_dot_colours_in_html(self) -> None:
         page = render_html(view_of(fixture_20261201()))
         dots = re.findall(r"border-radius:5px;background:(#[0-9a-f]{6})", page)
-        assert dots == ["#d92d20", "#d92d20", "#17b26a", "#17b26a", "#98a2b3"]
+        # Green, green, grey, grey, red: the board runs from green to red.
+        assert dots == ["#17b26a", "#17b26a", "#98a2b3", "#98a2b3", "#d92d20"]
 
 
 # ---------------------------------------------------------------------------
@@ -664,6 +659,8 @@ class TestNeedsYouInput:
             "components_below_99_95_percent",
             "log_errors",
             "backups",
+            "disks_percent_used",
+            "image_updates_waiting_for_john",
             "claude_cost_usd",
         }
         assert payload["firing_alerts"] == {}
@@ -732,7 +729,7 @@ class TestMissingData:
         assert "# Nothing needs you" in text
         assert "Nothing needs you this week." in text
         assert "No data: Loki did not answer or is not configured." in text
-        assert "No data: PBS did not answer or is not configured." in text
+        assert "No data: PBS, TrueNAS and Proxmox did not answer or are not configured." in text
         assert "No data: Prometheus did not answer." in text
         assert "## Site traffic\n\nNo data: Loki did not answer or is not configured." in text
         page = render_html(view)
@@ -780,38 +777,39 @@ class TestTrafficRender:
     def test_board_row_is_grey(self) -> None:
         rows = board(view_of(empty_data(), traffic=_traffic()))
         # Traefik's distinct visitors only: Cloudflare's visits are another unit, so the blog is never "busiest".
-        assert rows["Site traffic"] == ("none", "214 visitors (3 home) · up 12% · busiest: apps")
+        # No home count and no change on last week (John, 2026-12-08).
+        assert rows["Site traffic"] == ("none", "214 visitors · busiest: apps")
 
     def test_rows(self) -> None:
         traffic = view_of(empty_data(), traffic=_traffic()).traffic
         assert traffic is not None
         # Traefik rows by visitors, then the Cloudflare rows in their configured order, all on one bar scale.
-        assert [(r.site, r.visitors, r.page_loads, r.bar, r.change, r.cloudflare) for r in traffic.rows] == [
-            ("apps", "42", "58", 44, "+31%", False),
-            ("sre", "8", "12", 8, "+3", False),
-            ("<x>", "0", "0", 1, "±0", False),
-            ("blog", "96", "171", 100, "+19%", True),
-            ("parkahead", "29", "40", 30, "new", True),
+        assert [(r.site, r.visitors, r.page_loads, r.bar, r.cloudflare) for r in traffic.rows] == [
+            ("apps", "42", "58", 44, False),
+            ("sre", "8", "12", 8, False),
+            ("<x>", "0", "0", 1, False),
+            ("blog", "96", "171", 100, True),
+            ("parkahead", "29", "40", 30, True),
         ]
-        assert traffic.came_from == "google.com 38, github.com 9"
 
     def test_rendered(self) -> None:
         view = view_of(empty_data(), traffic=_traffic())
         note = (
-            'Counted from the Traefik log; "home" is your home connection. CF: counted by Cloudflare Web Analytics, '
+            "Counted from the Traefik log, your home connection included. CF: counted by Cloudflare Web Analytics, "
             "in visits, not visitors. It misses ad blockers and never counts the household (AdGuard blocks its beacon)."
         )
         text, page = render_text(view), render_html(view)
-        assert "- blog (CF): 96 visits, 171 pages (+19%)" in text
-        assert "- apps: 42 visitors, 58 pages (+31%)" in text
-        assert "Came from: google.com 38, github.com 9" in text
+        assert "- blog (CF): 96 visits, 171 pages\n" in text
+        assert "- apps: 42 visitors, 58 pages\n" in text
         assert note in text
-        assert "<b>Came from:</b> google.com 38, github.com 9" in page
         assert html.escape(note) in page
         assert "&lt;x&gt;" in page
         assert page.count("No data: Loki did not answer") == 1  # the log errors' line, not the traffic's
-        # Traffic changes stay grey: no red or green text in the traffic table.
-        table = page[page.rindex("Site traffic") : page.index("Came from")]
+        # Cut on 2026-12-08: the change column, the home count, the countries and where visitors came from.
+        for body in (text, page):
+            for gone in ("vs last", "Came from", "google.com", "home</span>", "Outside home", "Netherlands", "+31%"):
+                assert gone not in body, gone
+        table = page[page.rindex("Site traffic") :]
         assert "#b42318" not in table
         assert "#067647" not in table
 
@@ -825,11 +823,8 @@ class TestTrafficRender:
         )
         view = view_of(empty_data(), traffic=only)
         text = render_text(view)
-        assert (
-            "Counted from the Traefik log. Your home connection is counted, not told apart "
-            "(REPORT_TRAFFIC_HOME_IPS is empty). Countries could not be read this week."
-        ) in text
-        assert "Came from" not in text
+        assert "Counted from the Traefik log, your home connection included.\n" in text
+        assert "CF:" not in text
         assert board(view)["Site traffic"] == ("none", "50 visitors · busiest: apps")
 
 
@@ -1239,7 +1234,7 @@ class TestStrip:
     def test_html_cells_ramp_and_divider(self) -> None:
         view = view_of(empty_data(loki_errors=fixture_20261208_logs()))
         page = render_html(view)
-        errors = section(page, "Log errors <span", "Backups</div>")
+        errors = section(page, "Log errors <span", "Data storage</div>")
         strip_table = '<table role="presentation" style="border-collapse:collapse;border:1px solid #d0d5dd;'
         strips = re.findall(re.escape(strip_table) + r'[^"]*"><tr>(.*?)</tr></table>', errors)
         assert len(strips) == 5
@@ -1252,7 +1247,7 @@ class TestStrip:
             colours = {re.search(r"background:(#[0-9a-f]{6})", c).group(1) for c in cells}  # type: ignore[union-attr]
             assert colours <= {"#ffffff", "#e4e7ec", "#c0c5ce", "#8a93a3", "#475467", "#1d2939"}
             assert "#1d2939" in colours  # every strip reaches its own peak
-        assert html.escape(STRIP_KEY) in errors
+        assert "6-hour blocks" not in errors  # the strip key went on 2026-12-08
 
     def test_all_zero_strip_is_white(self) -> None:
         loki = _loki(5, 5, {"a": 5}, {"a": 5})
@@ -1268,19 +1263,21 @@ class TestLogErrorsWithStatus:
         errors = view_of(empty_data(loki_errors=fixture_20261208_logs())).errors
         assert errors is not None
         rows = [(r.service, r.count, r.status.text if r.status else None) for r in errors.rows]
+        # No reason (new, up 131%, usual level) since 2026-12-08: the colour still marks new, rising or constant.
         assert rows == [
-            ("mikrotik_exporter", "7,510", "Still happening · new"),
-            ("sre-demo-loki", "3,439", "Still happening · new"),
-            ("onecli", "2,495", "Still happening · up 131%"),
-            ("alloy", "2,430", "Still happening · up 234%"),
-            ("slskd", "382", "Still happening · usual level"),
+            ("mikrotik_exporter", "7,510", "Still happening"),
+            ("sre-demo-loki", "3,439", "Still happening"),
+            ("onecli", "2,495", "Still happening"),
+            ("alloy", "2,430", "Still happening"),
+            ("slskd", "382", "Still happening"),
         ]
         tones = [(r.status.tone, r.status.bold) for r in errors.rows if r.status]
         assert tones == [("bad", True)] * 4 + [("muted", False)]
         assert all(r.strip is not None and len(r.strip) == 28 for r in errors.rows)
-        assert errors.key == STRIP_KEY
-        assert errors.footnote is not None
-        assert errors.footnote.startswith("+ 23 more services, 390 errors.")
+        # No line for the other services and no biggest drop.
+        page = render_html(view_of(empty_data(loki_errors=fixture_20261208_logs())))
+        assert "more services" not in page
+        assert "Biggest drop" not in page
 
     def test_stopped_row_is_green(self) -> None:
         loki = _loki(40, 20, {"journal-server": 30, "b": 10}, {"journal-server": 20, "b": 10})
@@ -1292,14 +1289,15 @@ class TestLogErrorsWithStatus:
         assert status == Part("Stopped · last seen Thu 07:00", "good")
         text = render_text(view)
         assert "- journal-server: 30 · stopped, last seen Thu 07:00" in text
-        assert "- b: 10 · still happening (usual level)" in text
+        assert "- b: 10 · still happening\n" in text
         assert "Stopped · last seen Thu 07:00" in render_html(view)
 
     def test_text_rows(self) -> None:
         text = render_text(view_of(empty_data(loki_errors=fixture_20261208_logs())))
-        assert "- mikrotik_exporter: 7,510 · still happening (new)" in text
-        assert "- onecli: 2,495 · still happening (up 131%)" in text
-        assert "- slskd: 382 · still happening (usual level)" in text
+        assert "- mikrotik_exporter: 7,510 · still happening\n" in text
+        assert "- onecli: 2,495 · still happening\n" in text
+        assert "- slskd: 382 · still happening\n" in text
+        assert "usual level" not in text
         assert "6-hour blocks" not in text  # no strip, so no key, in plain text
 
     def test_fallback_without_timelines(self) -> None:
@@ -1307,16 +1305,15 @@ class TestLogErrorsWithStatus:
         view = view_of(fixture_20261201())
         text, page = render_text(view), render_html(view)
         assert "- onecli: 1,115\n" in text
-        errors = section(page, "Log errors <span", "Backups</div>")
+        errors = section(page, "Log errors <span", "Data storage</div>")
         assert errors.count(">—</td>") == 5
         assert "#d0d5dd" not in errors
-        assert html.escape(STRIP_KEY) not in errors
 
     def test_board_counts_red_services(self) -> None:
         loki = fixture_20261208_logs()
         total = f"{loki['total_errors']:,}"
         assert board(view_of(empty_data(loki_errors=loki)))["Log errors"] == ("act", f"{total} · 4 still happening")
-        row = view_of(empty_data(loki_errors=loki)).board[1]
+        row = next(r for r in view_of(empty_data(loki_errors=loki)).board if r.label == "Log errors")
         assert row.parts[1] == Part("4 still happening", "bad", bold=True)
 
     def test_board_green_when_nothing_is_red(self) -> None:
@@ -1397,7 +1394,7 @@ class TestErrorsFitAPhone:
 
     def test_strip_rows_have_no_fixed_columns_wider_than_a_phone(self) -> None:
         page = render_html(view_of(empty_data(loki_errors=fixture_20261208_logs())))
-        errors = section(page, "Log errors <span", "Backups</div>")
+        errors = section(page, "Log errors <span", "Data storage</div>")
         widths = [int(w) for w in re.findall(r"(?<![-\w])width:(\d+)px", errors)]
         # 28 strip cells of 7 px plus the count column must fit in about 330 px of content.
         assert max(w for w in widths if w != 7) <= 80
@@ -1406,7 +1403,7 @@ class TestErrorsFitAPhone:
 
     def test_status_sits_beside_the_strip(self) -> None:
         page = render_html(view_of(empty_data(loki_errors=fixture_20261208_logs())))
-        errors = section(page, "Log errors <span", "Backups</div>")
+        errors = section(page, "Log errors <span", "Data storage</div>")
         # The status follows the strip in one unbreakable span, so on a phone it drops under the strip whole.
         assert re.search(
             r'</tr></table><span style="display:inline-block;white-space:nowrap;">(<span[^>]*>)?Still happening', errors

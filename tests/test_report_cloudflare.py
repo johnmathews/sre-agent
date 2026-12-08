@@ -400,7 +400,7 @@ def _view(traffic: TrafficData | None) -> Any:
     return build_view(empty_data(), timezone="UTC", cost_warn_usd=50.0, traffic=traffic)
 
 
-SPLIT_NOTE = 'Counted from the Traefik log; "home" is your home connection.'
+SPLIT_NOTE = "Counted from the Traefik log, your home connection included."
 CF_NOTE = (
     "CF: counted by Cloudflare Web Analytics, in visits, not visitors. It misses ad blockers and never counts the "
     "household (AdGuard blocks its beacon)."
@@ -408,14 +408,14 @@ CF_NOTE = (
 
 
 class TestRendered:
-    def test_rows_changes_and_the_cf_mark(self) -> None:
+    def test_rows_and_the_cf_mark(self) -> None:
         view = _view(merge_traffic(_traefik(), CloudflareTraffic(state="ok", sites=_cf_sites())))
         assert view.traffic is not None
-        assert [(r.site, r.visitors, r.change, r.cloudflare) for r in view.traffic.rows] == [
-            ("journal", "30", "+50%", False),
-            ("apps", "12", "+4", False),
-            ("python-blog", "18", "about −57%", True),
-            ("parkahead", "0", "±0", True),
+        assert [(r.site, r.visitors, r.cloudflare) for r in view.traffic.rows] == [
+            ("journal", "30", False),
+            ("apps", "12", False),
+            ("python-blog", "18", True),
+            ("parkahead", "0", True),
         ]
         assert view.traffic.cloudflare_line is None
         assert view.traffic.note == f"{SPLIT_NOTE} {CF_NOTE}"
@@ -425,20 +425,19 @@ class TestRendered:
     def test_the_board_stays_traefiks(self) -> None:
         view = _view(merge_traffic(_traefik(), CloudflareTraffic(state="ok", sites=_cf_sites())))
         board = next(r for r in view.board if r.label == "Site traffic")
-        assert " · ".join(p.text for p in board.parts) == "36 visitors · up 44% · busiest: journal"
+        assert " · ".join(p.text for p in board.parts) == "36 visitors · busiest: journal"
 
     def test_estimated_this_week_reads_about(self) -> None:
         view = _view(merge_traffic(_traefik(), CloudflareTraffic(state="ok", sites=_cf_sites(True, False))))
         assert view.traffic is not None
         blog = next(r for r in view.traffic.rows if r.site == "python-blog")
-        # The change is worked out from a sampled figure, so it is an estimate too.
-        assert (blog.visitors, blog.page_loads, blog.change) == ("about 18", "about 18", "about −57%")
+        assert (blog.visitors, blog.page_loads) == ("about 18", "about 18")
 
     def test_plain_text(self) -> None:
         text = render_text(_view(merge_traffic(_traefik(), CloudflareTraffic(state="ok", sites=_cf_sites()))))
-        assert "- journal: 30 visitors, 55 pages (+50%)\n" in text
-        assert "- python-blog (CF): 18 visits, 18 pages (about −57%)\n" in text
-        assert "- parkahead (CF): 0 visits, 0 pages (±0)\n" in text
+        assert "- journal: 30 visitors, 55 pages\n" in text
+        assert "- python-blog (CF): 18 visits, 18 pages\n" in text
+        assert "- parkahead (CF): 0 visits, 0 pages\n" in text
         assert CF_NOTE in text
         assert "visitors, 18 pages" not in text
 
@@ -448,7 +447,7 @@ class TestRendered:
         assert ">python-blog <span" in table
         assert ">CF</span>" in table
         assert html.escape(CF_NOTE) in table
-        assert 'white-space:nowrap;padding-left:10px;color:#475467;">about −57%</td>' in table
+        assert "−57%" not in table  # no change column since 2026-12-08
 
     def test_not_configured_line(self) -> None:
         view = _view(merge_traffic(_traefik(), CloudflareTraffic(state="not_configured")))
@@ -579,10 +578,10 @@ class TestGenerateReportWithCloudflare:
             result = await generate_report(7)
 
         assert cf.call_count == 14
-        assert "- journal: 4 visitors (1 from home), 10 pages (+2)" in result.markdown
-        assert "- python-blog (CF): 0 visits, 0 pages (±0)" in result.markdown
-        assert "- parkahead (CF): 0 visits, 0 pages (±0)" in result.markdown
-        assert "[--] Site traffic: 5 visitors (2 home) · up 67% · busiest: journal" in result.markdown
+        assert "- journal: 4 visitors, 10 pages\n" in result.markdown
+        assert "- python-blog (CF): 0 visits, 0 pages\n" in result.markdown
+        assert "- parkahead (CF): 0 visits, 0 pages\n" in result.markdown
+        assert "[--] Site traffic: 5 visitors · busiest: journal" in result.markdown
         assert ">CF</span>" in result.html
         data, _ = archive.call_args.args
         written = json.loads(json.dumps(dict(data), default=_archivable))

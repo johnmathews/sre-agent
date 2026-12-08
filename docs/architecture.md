@@ -609,6 +609,10 @@ collect_report_data(lookback_days)
   +-- _collect_loki_errors()        → Loki (errors by service + week-over-week delta, then together: error samples
   |                                   and one hourly range query, the timelines of the top 5 and new sources)
   +-- _collect_backup_health()      → PBS (datastore usage + backup freshness)
+  +-- storage.collect_storage()     → TrueNAS pool.query (each pool's size and allocated) and Proxmox
+  |                                   /nodes/{node}/storage (the local guest storage: zfspool, lvmthin, lvm), together
+  +-- updates.collect_image_updates() → Prometheus (container_image_outdated, container_image_info) and the
+  |                                   Upgrade Advisor's store (its latest verdict per container), read-only
   +-- _collect_site_traffic()       → together, then merged:
   |     traffic.collect_traffic()   → Loki (page loads in the Traefik log: visitors and pages per site, this week
   |                                   and last, referrer hosts, visitors per IP for the home split and the
@@ -641,41 +645,53 @@ for that section, which then reads "No data" — the report is always generated,
 
 1. **Title and meta line** — `2 things need you` (or `1 thing needs you`, `Nothing needs you`); the report date and
    the period it covers in `USER_TIMEZONE`, e.g. "Tue 8 Dec · covers Tue 1 – Tue 8 Dec".
-2. **Status board** — five rows with a coloured dot: red = act on it, green = normal, grey = neutral or no data.
-   - Needs you: red with the item count, green "nothing".
-   - Log errors: red with the number of the top 5 services that are red ("17,653 · 4 still happening"), green "…
-     · none new or rising" when none is. Without timelines (the range query failed) it falls back to the week-on-week
-     row: red when a new source appeared (no errors last week, at least 10 this week) or the total rose more than 25%
-     on last week; green otherwise.
-   - Backups: red when any group is stale (older than 24 h) or a PBS datastore is above 85% full; green otherwise.
+2. **Status board** — one row per section with a coloured dot: red = act on it, green = normal, grey = neutral or
+   no data. Ordered green first, grey next, red last (John, 2026-12-08); within a colour, in section order. There is
+   no "Needs you" row: the title already counts those items.
+   - Image updates: grey "16 newer images · 12 to upgrade by hand"; red when the advisor waits for John's approval on
+     an outdated container ("1 waiting for your approval"); green when every image is up to date.
+   - Log errors: red with the number of rated services that are red ("17,653 · 4 still happening"), green "… · none
+     new or rising" when none is. Without timelines (the range query failed) it falls back to the week-on-week row:
+     red when a new source appeared (no errors last week, at least 10 this week) or the total rose more than 25% on
+     last week; green otherwise.
+   - Data storage: "18 of 18 backups fresh · fullest: local-zfs (Proxmox) 74%". Red when a backup group is stale
+     (older than 24 h), or a NAS pool, the Proxmox guest storage or a PBS datastore is above 85% full
+     (`render.DISK_FULL_PERCENT`); green otherwise.
    - Claude cost: red when the week's total across all apps is above `REPORT_COST_WARN_USD` (default $50).
-   - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors (3 home) · up 12% · busiest:
-     journal". Traefik's numbers only (Cloudflare counts visits, another unit); "(N home)" only when
-     `REPORT_TRAFFIC_HOME_IPS` is set and some visitors were home. The change is "new" when last week had no
-     visitors, and left out when last week's query failed; "no data" when Loki did not answer.
+   - Site traffic: always grey (fewer visitors is nothing to fix): "214 visitors · busiest: journal". Traefik's
+     numbers only (Cloudflare counts visits, another unit); "no data" when Loki did not answer.
 3. **Needs you** — the numbered list (LLM or rules).
-4. **Log errors** — the top 5 services by count, each with a strip of its week, the count and its status (below),
-   then a one-line key to the strip, "+ N more services, M errors" and the biggest drop outside the top 5. Without
-   timelines the rows show W2's grey bars and the status "—". The plain text has the same rows without the strip:
-   `- mikrotik_exporter: 7,469 · still happening (new)`, `- journal-server: 139 · stopped, last seen Thu 07:00`.
-5. **Backups** — all fresh (by type) or the stale groups in red; each PBS datastore's use.
-6. **Claude cost** — per app, largest first, grey bars, the total in the heading. The LLM gateway's
+4. **Image updates** — "N containers with a newer image", from the container-status exporter: first the ones to
+   upgrade by hand, one line per host (`media vm: bazarr, prowlarr (2.6 → 3.1), sonarr`; versions only when the
+   major version changes), then the ones the Upgrade Advisor deploys itself with its verdict ("dozzle (held: too
+   new)", "loki (upgrade approved)", "navidrome (waiting for you)" in red). The advisor's containers are those it has a
+   verdict for. It replaced the footer line "N image updates pending, in Monday's advisor digest.", which John found
+   hidden (2026-12-08) and which counted Grafana's image alerts: they covered 12 containers when the exporter had 16,
+   and the advisor deploys only 4 of them. Those Grafana alerts (`render.IMAGE_UPDATE_RULES`) are still never listed
+   as faults or given to the LLM.
+5. **Log errors** — the top 5 services by count, each with a strip of its week, the count and its status:
+   "Still happening" (red when new, rising or constant, grey otherwise) or "Stopped · last seen Thu 07:00" (green).
+   The reason (new, up 214%, usual level), the strip key and the line for the other services were cut on 2026-12-08:
+   they did not change what John does. Without timelines the rows show W2's grey bars and the status "—". The plain
+   text has the same rows without the strip: `- mikrotik_exporter: 7,469 · still happening`,
+   `- journal-server: 139 · stopped, last seen Thu 07:00`.
+6. **Data storage** — all backups fresh (by type) or the stale groups in red, then one row per disk with how full it
+   is (a bar on a light track, the percent, used of total): the NAS pools (largest first), the Proxmox guest storage,
+   the PBS datastores. Percentages are the ones each product's UI shows: TrueNAS's pool allocated over size, Proxmox's
+   storage used over total. A source that did not answer is named in a muted line.
+7. **Claude cost** — per app, largest first, grey bars, the total in the heading. The LLM gateway's
    `sum by (app) (increase(llm_gateway_cost_usd_total[7d]))` plus the agent's own
    `sre_assistant_llm_estimated_cost_dollars_total` as `sre-agent` (the agent does not call through the gateway). Apps
    under half a cent are left out; token counts are not shown. If one of the two queries fails, the other is kept and
    the missing source is named.
-7. **Site traffic** — per site, most visitors first: grey bars, visitors (with "N home" on a muted second line in the
-   cell), page loads and the change on last week in grey ("new" for a site with no visitors last week; a site with
-   visitors last week and none this week stays, at 0). The plain text reads `- apps: 3 visitors (2 from home), 186
-   pages (new)`. Then the Cloudflare rows, marked `CF`, in `REPORT_CLOUDFLARE_HOSTS` order: visits instead of
-   visitors. Then "Outside home": the outside visitors by country, and "Came from": the top 4 referrer hosts by
-   visitors. A grey note says where the counts come from and what "home" is; one muted line more when Cloudflare is
-   not configured or could not be read.
+8. **Site traffic** — per site, most visitors first: grey bars, visitors and page loads; the heading has the total
+   and last week's. Then the Cloudflare rows, marked `CF`, in `REPORT_CLOUDFLARE_HOSTS` order: visits instead of
+   visitors. A grey note says where the counts come from; one muted line more when Cloudflare is not configured or
+   could not be read. The change column, the home count, the outside visitors by country and "Came from" were cut on
+   2026-12-08 (they did not lead to a decision); the collectors still read them and the archive keeps them.
    See "Site traffic" and "Cloudflare Web Analytics" below. `render.TrafficData` is the contract between the
    collectors and the renderer (module docstring of `src/report/render.py`).
-8. **Footer** — "N image updates pending, in Monday's advisor digest." when Grafana's image-update rules (`Container
-   image stale`, `App update available`; `render.IMAGE_UPDATE_RULES`) are firing, then the sent-by line. Those alerts
-   are never listed as faults or given to the LLM.
+9. **Footer** — the sent-by line.
 
 The SLO and tool-usage tables are no longer in the email: the agent's SLIs feed the "Needs you" input instead, where a
 component counts as degraded below 99.95% (`render.DEGRADED_AVAILABILITY`). NaN and infinite values from Prometheus
@@ -741,13 +757,11 @@ counting itself is home-server's (`documentation/site-analytics.md`): Alloy labe
 - **Home and outside (`REPORT_TRAFFIC_HOME_IPS`):** the home connection's IPs, a Python regex matched against the whole
   address; alternatives for several (`203\.0\.113\.7|2001:db8:feed:.*`). List the IPv6 prefix too when the home
   connection has one: a phone on IPv6 otherwise counts as an outside visitor. Home visitors are counted like everyone
-  (the rows, the totals and the changes include them) and split out from the per-IP answer: each Traefik row says
-  how many of its visitors were home, and the board says how many in all ("4 visitors (2 home)"). Sites with none
-  from home say nothing. Empty (the default) tells no home apart: no "home" anywhere, the country line reads "By
-  country" over every visitor, and the note says the setting is empty. The public IP is not written in this public
-  repo; production sets it in home-server's `.env` template. An invalid regex is refused at startup. John asked for
-  it on 2026-12-08: most traffic to the apps is the family, mostly from home, and he wanted that quantified.
-- **Countries:** one line under the table, "Outside home: Netherlands 3, Germany 1, United States 1": the distinct
+  (the rows and the totals include them) and split out from the per-IP answer into each site's `home_visitors` and
+  the total. Since 2026-12-08 the email no longer shows the split (John: it did not lead to a decision); the archive
+  keeps it. The public IP is not written in this public repo; production sets it in home-server's `.env` template.
+  An invalid regex is refused at startup.
+- **Countries** (archived, not shown since 2026-12-08): "Netherlands 3, Germany 1, United States 1": the distinct
   outside IPs (one IP on two sites counts once) by country, the top 5 by visitors then by name, the rest as "N
   other", then "unknown N" for addresses with no registry country (private, reserved, or the tunnel's own LAN
   address when a request reaches Traefik without the client's). `src/report/countries.py` looks each address up
@@ -764,14 +778,13 @@ counting itself is home-server's (`documentation/site-analytics.md`): Alloy labe
   labelled `analytics="page"` (they are API calls, not page loads), and the pipeline's user-agent filter drops
   `claude` anyway. So the email has no "claude.ai" bucket.
 - **`REPORT_TRAFFIC_APPS_PAGE_HOST`:** the apps page's host. Its referrals read "apps page", and the other hosts of
-  its domain (a site referring to itself or to another of John's sites) are left out of "Came from", as the
-  dashboard leaves them out. Empty shows every referrer host as it is.
+  its domain (a site referring to itself or to another of John's sites) are left out of the archived referrers, as
+  the dashboard leaves them out. Empty keeps every referrer host as it is.
 - **Failure:** Loki not configured, or any of this week's counting queries failing (an HTTP error, a timeout, a
   non-vector or non-finite answer), leaves the section at "No data: Loki did not answer or is not configured." with a
   grey board dot. When only last week's queries fail, this week is shown without changes. When only the per-IP query
   fails, or answers more than 500 (site, IP) series (`traffic.MAX_IP_SERIES`, Loki's own `max_query_series`), the
-  rows and totals stay without "home", the country line is left out and the note says "Home and countries could not
-  be read this week."
+  rows and totals stay and the archive has no home split or countries.
 - **History:** counting began on 2026-12-07 (the access log had no user agent before), so the first report's last
   week is empty and every site shows "new". Loki keeps 31 days.
 - **Archive:** the data JSON saved with each report holds the traffic too (`report_data["traffic"]`).
@@ -789,8 +802,8 @@ time capsule, not the live one.
 - **What it counts:** page loads (`count`) and visits (`sum.visits`). Cloudflare has no unique-visitor count, so the
   rows say visits, never visitors, and their numbers are never added to the board's visitor total. The beacon never
   reaches the household (AdGuard blocks it) nor anyone with an ad blocker; the note under the table says so. So its
-  rows are outside visits only and carry no "home" count, and they are not in the country line (Cloudflare's GraphQL
-  has a country dimension, but the line is Traefik's distinct IPs).
+  rows are outside visits only and carry no "home" count, and they are not in the archived countries (Cloudflare's
+  GraphQL has a country dimension, but the countries are Traefik's distinct IPs).
 - **The query:** `POST https://api.cloudflare.com/client/v4/graphql` with `Authorization: Bearer
   <CLOUDFLARE_ANALYTICS_TOKEN>` (Account Analytics Read only):
   `viewer { accounts(filter: {accountTag: $a}) { rumPageloadEventsAdaptiveGroups(limit: 50, filter:

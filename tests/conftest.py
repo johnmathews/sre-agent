@@ -243,6 +243,8 @@ def mock_settings() -> Generator[Any]:
         "src.report.traffic.get_settings",
         "src.report.cloudflare.get_settings",
         "src.report.cloudflare_export.get_settings",
+        "src.report.storage.get_settings",
+        "src.report.updates.get_settings",
         "src.report.email.get_settings",
         "src.report.scheduler.get_settings",
         "src.memory.store.get_settings",

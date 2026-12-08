@@ -471,8 +471,9 @@ call count.
 
 ## Weekly Reliability Report
 
-A short weekly email: a five-line status board (needs you, log errors, backups, Claude cost, site traffic), then what
-needs John and one short section per area. Collectors query Prometheus, Grafana, Loki and PBS directly (site traffic:
+A short weekly email: a status board from green to red (image updates, log errors, data storage, Claude cost, site
+traffic), then what needs John and one short section per area. Collectors query Prometheus, Grafana, Loki, PBS,
+TrueNAS, Proxmox and the Upgrade Advisor's store directly (site traffic:
 page loads in the Traefik log, as Grafana's Site visitors dashboard counts them); one LLM call
 writes at most three "needs you" lines, and every number comes from the data. Details: `docs/architecture.md`.
 

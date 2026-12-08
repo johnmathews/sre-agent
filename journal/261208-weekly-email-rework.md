@@ -56,3 +56,30 @@ verbose and I never read it." Engineering-team run `manual-20261208T082027Z`, sc
   `src/report/cloudflare_export.py`). Loki rather than Prometheus: the dashboard counts over any range with
   `sum_over_time(... | unwrap ...)`, where sparse Prometheus counters would need `increase()`, which extrapolates
   wrongly on them. The stream's newest line is the watermark, so nothing is pushed twice.
+
+## Evening: the first email, and John's six changes
+
+The first new email went out at 20:00 CET and was archived (one row in `reports`). John read it and asked for six
+changes; all are in this branch:
+
+1. The board's "Needs you" row repeated the title: gone. The board now runs green, grey, red.
+2. Log errors lost the reason beside "Still happening" (new, up 214%, usual level). Red still marks the ones that are
+   new, rising or constant, so the colour keeps its meaning.
+3. The strip key and the "+ 36 more services ... Biggest drop" line are gone.
+4. Site traffic lost the "vs last" column, the "1 home" count, "Outside home" and "Came from". The collectors still
+   read them and the archive keeps them; the email does not show them.
+5. "Also: 12 image updates pending, in Monday's advisor digest." was hidden at the bottom, and wrong: it counted
+   Grafana's image alerts (12), while the container-status exporter had 16 outdated containers, and the advisor
+   reviews only 8 containers, 4 of them among the outdated. A new Image updates section after Needs you lists what to
+   upgrade by hand per host and what the advisor deploys itself, with its verdict (`src/report/updates.py`).
+6. Backups became Data storage: backup freshness, then how full each disk is: the NAS pools from TrueNAS, the Proxmox
+   guest storage from Proxmox, the PBS datastore (`src/report/storage.py`). Red above 85%. A full disk and an update
+   waiting for John's approval are new needs-you rules.
+
+**Parkahead showed 0 in tonight's email** although Cloudflare had 13 page loads for the week. Five reruns of the same
+collection for the same window (ending 19:00 UTC) inside the container all returned 7 visits / 14 page loads, and the
+20:00 run logged no failure. Not reproduced. The collector now logs its per-site totals on every run, so the next odd number can be
+checked against Cloudflare.
+
+The preview was rendered from live data inside the running container with this branch's code in `/tmp/preview`,
+reusing tonight's needs-you items: nothing sent, archived or deployed, no Claude call.

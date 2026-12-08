@@ -178,6 +178,13 @@ async def collect_cloudflare(lookback_days: int, end: datetime | None = None) ->
                 last_week_estimated=last.sampled,
             )
         )
+    # One line per run with what was read, so a week that shows 0 can be checked against Cloudflare afterwards.
+    logger.info(
+        "Site traffic: Cloudflare %s to %s: %s",
+        _iso(windows[0][0]),
+        _iso(end),
+        ", ".join(f"{s.site} {s.page_loads} page loads/{s.visitors} visits" for s in sites),
+    )
     return CloudflareTraffic(state="ok", sites=tuple(sites))
 
 

@@ -553,13 +553,17 @@ class TestCollectReportData:
         data = await collect_report_data(7)
 
         # All should be None due to failures, not crash
-        assert set(data) == {"alerts", "slo_status", "cost", "loki_errors", "backup_health", "traffic"}
+        assert set(data) == {
+            "alerts", "slo_status", "cost", "loki_errors", "backup_health", "storage", "image_updates", "traffic"
+        }  # fmt: skip
         assert data["alerts"] is None
         assert data["slo_status"] is None
         assert data["cost"] is None
         assert data["loki_errors"] is None
         assert data["backup_health"] is None
         assert data["traffic"] is None
+        assert data["storage"] is None
+        assert data["image_updates"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -627,8 +631,9 @@ class TestGenerateReport:
         assert result.subject.startswith("Week ")
         assert result.markdown.startswith("# 1 thing needs you")
         assert "HighCPU is firing on the media VM." in result.markdown
-        assert "1 image updates pending" not in result.markdown
-        assert "1 image update pending, in Monday's advisor digest." in result.markdown
+        # The Grafana image alert is not shown: the Image updates section reads the exporter instead.
+        assert "image update pending" not in result.markdown
+        assert "Container image stale" not in result.markdown
         assert result.html.startswith("<!DOCTYPE html>")
         assert "HighCPU is firing on the media VM." in result.html
         # The LLM gets the compact input, without the image-update alert.

@@ -817,6 +817,26 @@ time capsule, not the live one.
 - **Archive:** each Cloudflare row is in `report_data["traffic"]["sites"]` with `source: "cloudflare"`, and
   `report_data["traffic"]["cloudflare"]` holds the state (`ok`, `not_configured`, `failed`).
 
+### Cloudflare counts in Loki, every 3 hours
+
+The blog and Parkahead are not served through Traefik, so home-server's Site visitors dashboard cannot count them
+from the access log. `src/report/cloudflare_export.py` writes their Cloudflare counts into Loki, where that dashboard
+reads them over its own time range (John, 2026-12-08: "bring cloudflares numbers into grafana ... every 3 hours").
+
+- **What it writes:** one line per `REPORT_CLOUDFLARE_HOSTS` site per finished 3-hour UTC window (00, 03, ... 21 h),
+  stamped at the window's start, in `{service_name="cloudflare-analytics", site="<row name>"}` (the email's row
+  names: `blog`, `parkahead`), as logfmt: `page_loads=4 visits=3 sampled=false host=johnmathews.is`. A quiet window is
+  a line of zeros. `sampled=true` when Cloudflare sampled an hour of it.
+- **When:** `CLOUDFLARE_EXPORT_CRON`, in UTC whatever `USER_TIMEZONE` says (default `20 */3 * * *`: 20 minutes after
+  each window ends; a window counts once it is 15 minutes old). It runs only when the token, account, hosts and
+  `LOKI_URL` are all set; an empty cron turns it off. One manual run: `python -m src.report.cloudflare_export`.
+- **No double counts:** the stream's newest line is the watermark; each run exports only the windows after it. If
+  Loki cannot say, nothing is pushed. Every Cloudflare query (one per UTC day, grouped by host and hour) runs before
+  the one push, and any failure pushes nothing, so no gap is left behind the watermark.
+- **Backfill:** an empty stream starts 6 days back, because Loki refuses lines older than a week.
+- **Metrics:** `sre_assistant_cloudflare_export_runs_total{status}` (`ok`, `failed`, `error` for an exception) and
+  `sre_assistant_cloudflare_export_last_success_timestamp`.
+
 ### Delivery
 
 - **Subject** — `Week <ISO week>: N things need you` or `Week <n>: nothing needs you`, from `GeneratedReport.subject`;

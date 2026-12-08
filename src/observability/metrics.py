@@ -330,6 +330,21 @@ IMAGE_DIGEST_LAST_SUCCESS = Gauge(
 )
 
 # ---------------------------------------------------------------------------
+# Cloudflare Web Analytics export to Loki (src/report/cloudflare_export.py)
+# ---------------------------------------------------------------------------
+
+CLOUDFLARE_EXPORT_RUNS_TOTAL = Counter(
+    "sre_assistant_cloudflare_export_runs_total",
+    "Scheduled Cloudflare-to-Loki export runs by status (ok, failed, error)",
+    labelnames=["status"],
+)
+
+CLOUDFLARE_EXPORT_LAST_SUCCESS = Gauge(
+    "sre_assistant_cloudflare_export_last_success_timestamp",
+    "Unix timestamp of the last Cloudflare-to-Loki export run that finished ok",
+)
+
+# ---------------------------------------------------------------------------
 # Cost pricing (USD per token) — GPT-4o-mini as default
 # ---------------------------------------------------------------------------
 

@@ -132,6 +132,9 @@ class Settings(BaseSettings):
     cloudflare_analytics_token: str = ""
     cloudflare_account_id: str = ""
     report_cloudflare_hosts: str = ""
+    # The same counts into Loki every 3 hours for the Site visitors dashboard (src/report/cloudflare_export.py), in UTC
+    # because its windows end on UTC 3-hour boundaries. Runs only with the three settings above and LOKI_URL set.
+    cloudflare_export_cron: str = "20 */3 * * *"
 
     # Extra document directories for RAG ingestion (comma-separated absolute paths)
     extra_docs_dirs: str = ""

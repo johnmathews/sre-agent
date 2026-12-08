@@ -244,6 +244,7 @@ Optional settings. An empty value turns the feature off:
 | `REPORT_SCHEDULE_CRON`, `SMTP_*`            | Scheduled weekly report and its email                                         |
 | `REPORT_TRAFFIC_HOME_IPS`, `REPORT_TRAFFIC_APPS_PAGE_HOST` | The report's site traffic: the home connection's IPs, counted and shown as "home" (a regex; empty tells no home apart), and the apps page's host |
 | `CLOUDFLARE_ANALYTICS_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `REPORT_CLOUDFLARE_HOSTS` | The report's Cloudflare Web Analytics rows: an Account Analytics Read token, the account ID and the hostnames to show (comma-separated, each optionally `name=host` to name its row; any empty = not configured) |
+| `CLOUDFLARE_EXPORT_CRON` | When to push those Cloudflare counts into Loki for Grafana, one line per site per 3-hour window, in UTC (default `20 */3 * * *`; empty = off; also needs `LOKI_URL`) |
 | `UPGRADE_ADVISOR_*`                         | Upgrade Advisor                                                               |
 | `INCIDENT_*`, `GATUS_*`, `PUSHOVER_*`       | Incident explainer                                                            |
 

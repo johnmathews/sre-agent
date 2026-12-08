@@ -210,6 +210,7 @@ def mock_settings() -> Generator[Any]:
             "pushover_user_key": "u-fake-pushover-user-key",
             # Image digest (off by default: an empty cron schedules nothing)
             "image_digest_cron": "",
+            "cloudflare_export_cron": "",
             "image_digest_dashboard_url": "https://grafana.example.com/d/image-freshness",
             # Cloudflare Access check on /mcp (no AUD = nothing to verify against)
             "mcp_access_mode": "log",
@@ -241,6 +242,7 @@ def mock_settings() -> Generator[Any]:
         "src.report.generator.get_settings",
         "src.report.traffic.get_settings",
         "src.report.cloudflare.get_settings",
+        "src.report.cloudflare_export.get_settings",
         "src.report.email.get_settings",
         "src.report.scheduler.get_settings",
         "src.memory.store.get_settings",

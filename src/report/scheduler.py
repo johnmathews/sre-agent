@@ -13,6 +13,8 @@ from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped
 
 from src.config import get_settings
 from src.observability.metrics import (
+    CLOUDFLARE_EXPORT_LAST_SUCCESS,
+    CLOUDFLARE_EXPORT_RUNS_TOTAL,
     IMAGE_DIGEST_LAST_SUCCESS,
     IMAGE_DIGEST_RUNS_TOTAL,
     REPORT_DURATION,
@@ -149,6 +151,32 @@ async def _scheduled_image_digest_job() -> None:
         logger.exception("Scheduled image digest run failed")
 
 
+async def _scheduled_cloudflare_export_job() -> None:
+    """Push Cloudflare's finished 3-hour windows to Loki; an exception is logged and counted, never raised."""
+    try:
+        from src.report.cloudflare_export import export_cloudflare  # lazy, see _scheduled_advisor_job
+
+        result = await export_cloudflare()
+        CLOUDFLARE_EXPORT_RUNS_TOTAL.labels(status=result.state).inc()
+        if result.state == "ok":
+            CLOUDFLARE_EXPORT_LAST_SUCCESS.set(time.time())
+    except Exception:
+        CLOUDFLARE_EXPORT_RUNS_TOTAL.labels(status="error").inc()
+        logger.exception("Scheduled Cloudflare export failed")
+
+
+def _cloudflare_export_configured() -> bool:
+    settings = get_settings()
+    return all(
+        (
+            settings.cloudflare_analytics_token,
+            settings.cloudflare_account_id,
+            settings.report_cloudflare_hosts,
+            settings.loki_url,
+        )
+    )
+
+
 def _seed_image_digest_last_success(db_path: str) -> None:
     """Set the image digest's last-success gauge from its stored state, so a restart does not reset it to 0."""
     from src.digests import store  # lazy, see _scheduled_advisor_job
@@ -167,7 +195,7 @@ def _seed_image_digest_last_success(db_path: str) -> None:
 
 
 def start_scheduler() -> None:
-    """Start the APScheduler if the report, advisor or image digest cron expression is usable."""
+    """Start the APScheduler if the report, advisor, image digest or Cloudflare export cron expression is usable."""
     global _scheduler  # noqa: PLW0603
 
     from src.digests.job import is_image_digest_configured  # lazy, see _scheduled_advisor_job
@@ -188,8 +216,13 @@ def start_scheduler() -> None:
         )
     if digest_enabled:
         _seed_image_digest_last_success(settings.incident_db_path)
-    if not settings.report_schedule_cron and not advisor_enabled and not digest_enabled:
-        logger.info("Scheduler disabled (REPORT_SCHEDULE_CRON, UPGRADE_ADVISOR_CRON and IMAGE_DIGEST_CRON not usable)")
+    export_cron = settings.cloudflare_export_cron
+    export_enabled = bool(export_cron) and _cloudflare_export_configured()
+    if not settings.report_schedule_cron and not advisor_enabled and not digest_enabled and not export_enabled:
+        logger.info(
+            "Scheduler disabled (REPORT_SCHEDULE_CRON, UPGRADE_ADVISOR_CRON, IMAGE_DIGEST_CRON and "
+            "CLOUDFLARE_EXPORT_CRON not usable)"
+        )
         return
 
     _scheduler = AsyncIOScheduler()
@@ -220,6 +253,15 @@ def start_scheduler() -> None:
             replace_existing=True,
         )
         logger.info("Image digest job scheduled with cron: %s (%s)", digest_cron, settings.user_timezone)
+    if export_enabled:
+        _scheduler.add_job(
+            _scheduled_cloudflare_export_job,
+            trigger=cron_trigger(export_cron, "UTC"),
+            id="cloudflare_export",
+            name="Cloudflare export to Loki",
+            replace_existing=True,
+        )
+        logger.info("Cloudflare export job scheduled with cron: %s (UTC)", export_cron)
     _scheduler.start()
 
 

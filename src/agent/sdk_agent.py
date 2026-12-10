@@ -159,6 +159,9 @@ def build_sdk_options(
             "type": "http",
             "url": settings.documentation_mcp_url,
         }
+        docs_token = settings.documentation_mcp_token.strip()
+        if docs_token:
+            docs_server["headers"] = {"Authorization": f"Bearer {docs_token}"}
         mcp_servers["docs"] = docs_server
         allowed_tools.append("mcp__docs__*")
 

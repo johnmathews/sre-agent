@@ -93,6 +93,7 @@ class TestDemoSettings:
         assert view.conversation_history_dir == ""
         assert view.memory_db_path == ""
         assert view.documentation_mcp_url == ""
+        assert view.documentation_mcp_token == ""
         assert view.upgrade_advisor_db_path == ""
 
     def test_get_settings_switches_inside_a_demo_request(self, monkeypatch: pytest.MonkeyPatch) -> None:

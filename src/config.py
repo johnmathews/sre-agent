@@ -221,6 +221,10 @@ class Settings(BaseSettings):
     # Provides semantic search over indexed git repos (disk-status-exporter, etc.)
     # SDK/Anthropic path only — adds as an external MCP server alongside SRE tools.
     documentation_mcp_url: str = ""
+    # Bearer token for that server (optional — empty string sends no Authorization header). The documentation server
+    # names a LAN caller by a static token it stores only as a SHA-256; without one, the agent is anonymous there and,
+    # once that server enforces access, sees only its public sources.
+    documentation_mcp_token: str = ""
 
     # User's local timezone (IANA name, e.g. "Europe/Madrid", "America/Los_Angeles").
     # Used by the system prompt and the get_current_time tool so the agent can render

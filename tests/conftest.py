@@ -182,6 +182,7 @@ def mock_settings() -> Generator[Any]:
             "request_timeout_seconds": 120,
             # Documentation MCP server
             "documentation_mcp_url": "",
+            "documentation_mcp_token": "",
             # User timezone (used by clock tool and prompt time fields)
             "user_timezone": "UTC",
             "log_level": "INFO",

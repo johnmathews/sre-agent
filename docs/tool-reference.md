@@ -49,7 +49,9 @@ connection and logs one INFO line at startup naming its tools and the missing se
 
 With `DOCUMENTATION_MCP_URL` set, the SDK agent also connects to an external documentation MCP server and may call its
 tools (`mcp__docs__*`, such as `search_docs`). Those tools belong to that server. They are not in the registry and
-`/mcp` does not serve them.
+`/mcp` does not serve them. With `DOCUMENTATION_MCP_TOKEN` also set, every request to
+that server carries `Authorization: Bearer <token>`, which the server uses to name the agent as a trusted caller;
+without it the agent is anonymous there. The public demo never gets the documentation MCP or its token.
 
 ## MCP Server Endpoint
 

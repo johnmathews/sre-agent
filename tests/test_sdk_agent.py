@@ -172,6 +172,45 @@ class TestBuildSdkOptions:
             assert int(_STREAM_CLOSE_TIMEOUT_MS) >= 600_000
 
 
+class TestDocumentationMcp:
+    """The external documentation MCP server: added only when its URL is set; its token goes in a header."""
+
+    URL = "http://docs.test:8080/mcp"
+
+    def _options(self, mock_settings: Any, url: str, token: str) -> Any:
+        mock_settings.documentation_mcp_url = url
+        mock_settings.documentation_mcp_token = token
+        with patch("src.agent.sdk_agent.build_mcp_server") as mock_mcp:
+            mock_mcp.return_value = MagicMock()
+            return build_sdk_options(mock_settings)
+
+    def test_absent_without_a_url(self, mock_settings: Any) -> None:
+        options = self._options(mock_settings, "", "tok")
+        assert "docs" not in options.mcp_servers
+        assert "mcp__docs__*" not in options.allowed_tools
+
+    def test_no_header_without_a_token(self, mock_settings: Any) -> None:
+        options = self._options(mock_settings, self.URL, "")
+        assert options.mcp_servers["docs"] == {"type": "http", "url": self.URL}
+        assert "mcp__docs__*" in options.allowed_tools
+
+    def test_the_token_is_sent_as_a_bearer_header(self, mock_settings: Any) -> None:
+        options = self._options(mock_settings, self.URL, "docs-token-123")
+        assert options.mcp_servers["docs"] == {
+            "type": "http",
+            "url": self.URL,
+            "headers": {"Authorization": "Bearer docs-token-123"},
+        }
+
+    def test_surrounding_whitespace_is_dropped(self, mock_settings: Any) -> None:
+        options = self._options(mock_settings, self.URL, "  docs-token-123\n")
+        assert options.mcp_servers["docs"]["headers"] == {"Authorization": "Bearer docs-token-123"}
+
+    def test_a_blank_token_sends_no_header(self, mock_settings: Any) -> None:
+        options = self._options(mock_settings, self.URL, "   ")
+        assert "headers" not in options.mcp_servers["docs"]
+
+
 class TestToolDisplayName:
     """Test MCP prefix stripping for display."""
 

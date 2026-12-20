@@ -11,7 +11,10 @@
 //   - status      — transient status message
 //   - tool_start  — tool name that is about to run
 //   - tool_end    — tool name that just finished
-//   - answer      — final answer text (may include a session_id)
+//   - answer_delta — the next chunk of the model's text, shown while it is written
+//   - answer_reset — drop the text streamed so far (a tool call followed it)
+//   - answer      — final answer text (may include a session_id); replaces
+//                   any streamed text and is the source of truth
 //   - error       — error message
 //
 // Errors are surfaced as `StreamError` so callers can classify and route
@@ -26,6 +29,8 @@ export type StreamEventType =
   | 'status'
   | 'tool_start'
   | 'tool_end'
+  | 'answer_delta'
+  | 'answer_reset'
   | 'answer'
   | 'error'
 

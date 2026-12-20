@@ -10,6 +10,7 @@ import pytest
 from claude_agent_sdk.types import (
     AssistantMessage,
     ResultMessage,
+    StreamEvent,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -579,3 +580,265 @@ class TestSdkCallLines:
         summaries = [r.getMessage() for r in caplog.records if r.getMessage().startswith("sdk_request ")]
         assert len(summaries) == 1
         assert summaries[0].startswith("sdk_request calls=0 ")
+
+
+# ---------------------------------------------------------------------------
+# Answer text streamed as it is written: answer_delta and answer_reset (W4)
+# ---------------------------------------------------------------------------
+
+
+def _se(event: dict[str, Any]) -> StreamEvent:
+    """One raw Anthropic stream event, as the SDK wraps it with include_partial_messages."""
+    return StreamEvent(uuid="u", session_id="s", event=event)
+
+
+def _text_start(index: int) -> StreamEvent:
+    return _se({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})
+
+
+def _text_delta(index: int, text: str) -> StreamEvent:
+    return _se({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}})
+
+
+def _tool_start(index: int, tool_id: str, name: str) -> StreamEvent:
+    block = {"type": "tool_use", "id": tool_id, "name": name, "input": {}}
+    return _se({"type": "content_block_start", "index": index, "content_block": block})
+
+
+def _block_stop(index: int) -> StreamEvent:
+    return _se({"type": "content_block_stop", "index": index})
+
+
+_MESSAGE_END = [
+    _se({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}}),
+    _se({"type": "message_stop"}),
+]
+
+
+def _streamed_run(log: list[str] | None = None) -> Any:
+    """Two API calls as the CLI streams them: "Let me check" + a tool use, then the answer in two chunks.
+
+    Each AssistantMessage follows its block's content_block_stop, as the CLI emits them. ``log`` records
+    "user_message" right before the tool result is yielded, so a test can see what the consumer got before it.
+    """
+
+    async def fake_query(**kwargs: object):  # type: ignore[no-untyped-def]
+        yield _se({"type": "message_start", "message": {"id": "msg_1", "model": "claude-test"}})
+        yield _text_start(0)
+        yield _text_delta(0, "Let me ")
+        yield _text_delta(0, "check")
+        yield _block_stop(0)
+        yield AssistantMessage(
+            content=[TextBlock(text="Let me check")], model="claude-test", usage=_usage(500, 2), message_id="msg_1"
+        )
+        yield _tool_start(1, "tu_1", "mcp__sre__container_status")
+        yield _se(
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{"}}
+        )
+        yield _block_stop(1)
+        yield AssistantMessage(
+            content=[ToolUseBlock(id="tu_1", name="mcp__sre__container_status", input={"name": "minecraft"})],
+            model="claude-test",
+            usage=_usage(500, 9),
+            message_id="msg_1",
+        )
+        for ev in _MESSAGE_END:
+            yield ev
+        if log is not None:
+            log.append("user_message")
+        yield UserMessage(content=[ToolResultBlock(tool_use_id="tu_1", content="No containers")])
+        yield _se({"type": "message_start", "message": {"id": "msg_2", "model": "claude-test"}})
+        yield _text_start(0)
+        yield _text_delta(0, "Minecraft is ")
+        yield _text_delta(0, "**healthy**.")
+        yield _block_stop(0)
+        yield AssistantMessage(
+            content=[TextBlock(text="Minecraft is **healthy**.")],
+            model="claude-test",
+            usage=_usage(100, 20),
+            message_id="msg_2",
+        )
+        yield _se({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 20}})
+        yield _se({"type": "message_stop"})
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=10,
+            duration_api_ms=5,
+            is_error=False,
+            num_turns=2,
+            session_id="test",
+            result="Minecraft is **healthy**.",
+        )
+
+    return fake_query
+
+
+def _shown_text(events: list[dict[str, str]]) -> str:
+    """What a client shows as streamed answer text when the run ends: deltas since the last reset."""
+    text = ""
+    for ev in events:
+        if ev["type"] == "answer_delta":
+            text += ev["content"]
+        elif ev["type"] == "answer_reset":
+            text = ""
+    return text
+
+
+class TestPartialMessageOptions:
+    @pytest.fixture(autouse=True)
+    def _patch_settings(self, mock_settings: object) -> None:
+        pass
+
+    def test_build_sdk_options_asks_for_partial_messages(self) -> None:
+        with patch("src.agent.sdk_agent.build_mcp_server", return_value=MagicMock()):
+            assert build_sdk_options().include_partial_messages is True
+
+    def test_demo_options_do_not(self) -> None:
+        """The demo never streams model text (it hides the model's text behind DEMO_STATUS_MESSAGE)."""
+        with patch("src.agent.sdk_agent.build_mcp_server", return_value=MagicMock()):
+            assert build_sdk_options(demo=True).include_partial_messages is False
+
+    @staticmethod
+    async def _options_reaching_query(path: str, built: Any) -> Any:
+        seen: list[Any] = []
+
+        async def capture(**kwargs: Any):  # type: ignore[no-untyped-def]
+            seen.append(kwargs["options"])
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=1,
+                duration_api_ms=1,
+                is_error=False,
+                num_turns=1,
+                session_id="t",
+                result="ok",
+            )
+
+        with (
+            patch("src.agent.sdk_agent.query", side_effect=capture),
+            patch("src.agent.oauth_refresh.ensure_valid_token", new_callable=AsyncMock),
+            patch("src.agent.sdk_agent._build_system_prompt", return_value="fresh prompt"),
+            patch("src.agent.sdk_agent._post_response_actions", return_value=""),
+            patch("src.agent.sdk_agent.record_sdk_metrics"),
+        ):
+            if path == "stream":
+                _ = [ev async for ev in stream_sdk_agent(built, "hi")]
+            else:
+                await invoke_sdk_agent(built, "hi")
+        [options] = seen
+        return options
+
+    @pytest.mark.integration
+    async def test_stream_rebuild_carries_every_field_build_sdk_options_sets(self) -> None:
+        """stream_sdk_agent rebuilds ClaudeAgentOptions field by field; a field it forgets is silently dropped."""
+        import dataclasses
+
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        with patch("src.agent.sdk_agent.build_mcp_server", return_value=MagicMock()):
+            built = build_sdk_options()
+        got = await self._options_reaching_query("stream", built)
+
+        defaults = ClaudeAgentOptions()
+        set_fields = [
+            f.name
+            for f in dataclasses.fields(ClaudeAgentOptions)
+            if f.name != "system_prompt" and getattr(built, f.name) != getattr(defaults, f.name)
+        ]
+        assert "include_partial_messages" in set_fields
+        dropped = [name for name in set_fields if getattr(got, name) != getattr(built, name)]
+        assert not dropped, f"stream_sdk_agent drops {dropped}"
+        assert got.system_prompt == "fresh prompt"
+
+    @pytest.mark.integration
+    async def test_invoke_does_not_stream_partial_messages(self) -> None:
+        """invoke_sdk_agent wants only the finished messages: no StreamEvent traffic for /ask, the report or evals."""
+        with patch("src.agent.sdk_agent.build_mcp_server", return_value=MagicMock()):
+            built = build_sdk_options()
+        got = await self._options_reaching_query("invoke", built)
+        assert got.include_partial_messages is False
+
+
+class TestAnswerDeltas:
+    @pytest.mark.integration
+    async def test_text_deltas_stream_before_the_answer(self, mock_settings: Any) -> None:
+        with _sdk_patches(_streamed_run(), _options()):
+            events = [ev async for ev in stream_sdk_agent(_options(), "is minecraft ok?")]
+
+        types = [ev["type"] for ev in events]
+        deltas = [ev["content"] for ev in events if ev["type"] == "answer_delta"]
+        assert deltas == ["Let me ", "check", "Minecraft is ", "**healthy**."]
+        assert types[-1] == "answer"
+        assert max(i for i, t in enumerate(types) if t == "answer_delta") < types.index("answer")
+        assert events[-1]["content"] == "Minecraft is **healthy**."
+
+    @pytest.mark.integration
+    async def test_text_before_a_tool_call_is_reset(self, mock_settings: Any) -> None:
+        """Pre-tool text ("Let me check") is withdrawn as soon as the tool use starts; it stays a status line."""
+        with _sdk_patches(_streamed_run(), _options()):
+            events = [ev async for ev in stream_sdk_agent(_options(), "is minecraft ok?")]
+
+        types = [ev["type"] for ev in events]
+        assert types.count("answer_reset") == 1
+        reset = types.index("answer_reset")
+        assert types.index("answer_delta") < reset < types.index("tool_start")
+        assert events[reset] == {"type": "answer_reset", "content": ""}
+        assert _shown_text(events) == "Minecraft is **healthy**."
+        assert {"type": "status", "content": "Let me check"} in events
+
+    @pytest.mark.integration
+    async def test_a_tool_use_without_stream_events_still_resets(self, mock_settings: Any) -> None:
+        """The ToolUseBlock itself resets streamed text when no content_block_start came for it."""
+
+        async def fake_query(**kwargs: object):  # type: ignore[no-untyped-def]
+            yield _text_delta(0, "Looking")
+            yield AssistantMessage(
+                content=[ToolUseBlock(id="t", name="mcp__sre__get_current_time", input={})], model="m"
+            )
+            yield UserMessage(content=[ToolResultBlock(tool_use_id="t", content="now")])
+            yield AssistantMessage(content=[TextBlock(text="Done")], model="m")
+
+        with _sdk_patches(fake_query, _options()):
+            events = [ev async for ev in stream_sdk_agent(_options(), "hi")]
+
+        types = [ev["type"] for ev in events]
+        assert types.index("answer_delta") < types.index("answer_reset") < types.index("tool_start")
+        assert _shown_text(events) == ""
+
+    @pytest.mark.integration
+    async def test_stream_events_do_not_end_a_tool(self, mock_settings: Any) -> None:
+        """tool_end waits for the next whole message; the stream events after a tool use come before the tool runs."""
+        log: list[str] = []
+        with _sdk_patches(_streamed_run(log), _options()):
+            async for ev in stream_sdk_agent(_options(), "is minecraft ok?"):
+                log.append(ev["type"])
+
+        assert log.index("tool_start") < log.index("user_message") < log.index("tool_end")
+
+    @pytest.mark.integration
+    async def test_demo_streams_no_model_text(self, mock_settings: Any) -> None:
+        demo = MagicMock()
+        demo.get.return_value = True
+        with _sdk_patches(_streamed_run(), _options()), patch("src.agent.sdk_agent.demo_request", demo):
+            events = [ev async for ev in stream_sdk_agent(_options(), "is minecraft ok?")]
+
+        types = [ev["type"] for ev in events]
+        assert "answer_delta" not in types
+        assert "answer_reset" not in types
+        assert types[-1] == "answer"
+
+    @pytest.mark.integration
+    async def test_stream_events_keep_one_sdk_call_line_per_api_call(
+        self, mock_settings: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """StreamEvents between the blocks of one response must not split it into several sdk_call lines."""
+        caplog.set_level(logging.INFO, logger=_SDK_LOGGER)
+        with _sdk_patches(_streamed_run(), _options()):
+            _ = [ev async for ev in stream_sdk_agent(_options(), "is minecraft ok?")]
+
+        lines = [r.getMessage() for r in caplog.records if r.name == _SDK_LOGGER]
+        calls = [line for line in lines if line.startswith("sdk_call ")]
+        assert len(calls) == 2, calls
+        assert " output=9 " in calls[0]
+        assert " output=20 " in calls[1]
+        assert "Let me" not in caplog.text

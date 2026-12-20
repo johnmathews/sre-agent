@@ -45,6 +45,8 @@ export interface SessionStreamState {
   messages: ChatMessage[]
   isStreaming: boolean
   currentStatus: string
+  /** The answer's text so far, from `answer_delta` events; '' when none is streaming. */
+  streamingText: string
   completedTools: CompletedTool[]
   abortController: AbortController | null
   toolStartTime: number // Date.now() when current tool started
@@ -60,6 +62,7 @@ function createEmptySession(): SessionStreamState {
     messages: [],
     isStreaming: false,
     currentStatus: '',
+    streamingText: '',
     completedTools: [],
     abortController: null,
     toolStartTime: 0,
@@ -99,6 +102,9 @@ export const useChatStore = defineStore('chat', () => {
   )
   const currentStatus = computed(
     () => getOrCreateSession(activeSessionId.value).currentStatus,
+  )
+  const streamingText = computed(
+    () => getOrCreateSession(activeSessionId.value).streamingText,
   )
   const completedTools = computed<CompletedTool[]>(
     () => getOrCreateSession(activeSessionId.value).completedTools,
@@ -175,6 +181,7 @@ export const useChatStore = defineStore('chat', () => {
     // Reset streaming state for a freshly loaded conversation
     s.isStreaming = false
     s.currentStatus = ''
+    s.streamingText = ''
     s.completedTools = []
     activeSessionId.value = id
     triggerRef(sessions)
@@ -214,6 +221,7 @@ export const useChatStore = defineStore('chat', () => {
     // Reset streaming state for this session
     s.isStreaming = true
     s.currentStatus = ''
+    s.streamingText = ''
     s.completedTools = []
     s.toolStartTime = 0
     triggerRef(sessions)
@@ -287,9 +295,12 @@ export const useChatStore = defineStore('chat', () => {
       triggerRef(sessions)
       return
     } finally {
+      // The streamed text gives way to the `answer` (pushed below), an error
+      // bubble, or nothing (Stop): `answer` is the source of truth.
       s.abortController = null
       s.isStreaming = false
       s.currentStatus = ''
+      s.streamingText = ''
       triggerRef(sessions)
     }
 
@@ -377,6 +388,13 @@ export const useChatStore = defineStore('chat', () => {
         s.toolStartTime = 0
         return
       }
+      case 'answer_delta':
+        s.streamingText += event.content
+        return
+      case 'answer_reset':
+        // The streamed text preceded a tool call (or a dropped attempt): drop it.
+        s.streamingText = ''
+        return
       case 'answer':
       case 'error':
         // Terminal events handled by the caller
@@ -390,6 +408,7 @@ export const useChatStore = defineStore('chat', () => {
     messages,
     isStreaming,
     currentStatus,
+    streamingText,
     completedTools,
     streamingSessions,
     localSessions,

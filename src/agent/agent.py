@@ -395,7 +395,8 @@ async def stream_agent(
     Dispatches to the SDK streaming path for Anthropic or LangGraph for OpenAI.
 
     Yields dicts with keys:
-      - type: "status" | "tool_start" | "tool_end" | "answer" | "error"
+      - type: "status" | "tool_start" | "tool_end" | "answer_delta" | "answer_reset" | "answer" | "error"
+        ("answer_delta" and "answer_reset" come from the SDK path only; see stream_sdk_agent)
       - content: human-readable text
       - tool_name (optional): raw tool name for tool events
       - session_id (only on "answer"): the effective session ID

@@ -62,12 +62,13 @@ async function scrollToBottom() {
   if (el) el.scrollTop = el.scrollHeight
 }
 
-// Auto-scroll on new message or tool progress
+// Auto-scroll on new message, tool progress or streamed answer text
 watch(
   () => [
     chat.messages.length,
     chat.completedTools?.length ?? 0,
     chat.currentStatus,
+    chat.streamingText.length,
   ],
   () => {
     void scrollToBottom()
@@ -310,6 +311,14 @@ function handleKeydown(e: KeyboardEvent) {
           :retry-disabled="chat.isStreaming"
           @retry="chat.retryMessage(i)"
         />
+        <!-- The answer as it is written (answer_delta). The closing `answer`
+             replaces it with a normal message. -->
+        <div
+          v-if="chat.isStreaming && chat.streamingText"
+          data-testid="streaming-answer"
+        >
+          <ChatMessage :message="{ role: 'assistant', content: chat.streamingText }" />
+        </div>
         <ToolProgress />
       </div>
     </div>

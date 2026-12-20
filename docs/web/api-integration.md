@@ -66,6 +66,8 @@ Content-Type: text/event-stream
 data: {"type": "status", "content": "Thinking..."}\n\n
 data: {"type": "tool_start", "content": "prometheus_query"}\n\n
 data: {"type": "tool_end", "content": "prometheus_query"}\n\n
+data: {"type": "answer_delta", "content": "CPU is "}\n\n
+data: {"type": "answer_delta", "content": "at 73%..."}\n\n
 data: {"type": "answer", "content": "CPU is at 73%...", "session_id": "abc12345"}\n\n
 ```
 
@@ -80,8 +82,35 @@ server holds the connection open until it finishes or errors.
 | `status`     | transient status line                | shown in `ToolProgress` as ⏳      |
 | `tool_start` | tool name                            | shown in `ToolProgress` as ⏳      |
 | `tool_end`   | tool name                            | appended to completed list (✓)     |
-| `answer`     | final answer text (may include `session_id`) | terminal: appended to messages |
-| `error`      | error message                        | terminal: appended as error bubble |
+| `answer_delta` | the next chunk of the model's text | appended to the streamed answer bubble |
+| `answer_reset` | empty                              | streamed answer bubble cleared     |
+| `answer`     | final answer text (may include `session_id`) | terminal: replaces the streamed text, appended to messages |
+| `error`      | error message                        | terminal: streamed text dropped, appended as error bubble |
+
+### Streamed answer text
+
+The Anthropic (SDK) path streams the model's text as it is written, so the
+answer starts to show long before the run ends. The server cannot tell
+whether a text block is the answer or a preamble to a tool call ("Let me
+check the exporter…") until the block ends, so it streams every text block as
+`answer_delta` and sends `answer_reset` when a tool use starts after streamed
+text. The preamble then shows only as a `status` line, as before.
+
+- The store keeps the text in `streamingText` (per session): `answer_delta`
+  appends, `answer_reset` clears. `ChatWindow.vue` shows it as an assistant
+  bubble (`data-testid="streaming-answer"`) above `ToolProgress` while the
+  stream runs. Partial markdown renders through `renderMarkdown` like any
+  other message; an unclosed `**` or fence just renders as text until it closes.
+- The closing `answer` is the source of truth: the streamed text is dropped
+  and the `answer` text is pushed as a normal message. An `error`, a Stop or
+  a failed stream drops it too.
+- `streamWithRecovery` treats deltas as progress, not as an answer: a stream
+  that drops after deltas but before `answer` goes through recovery and
+  retry as before. Before a retry it yields an `answer_reset`, so the new
+  attempt's text does not append to the dead attempt's.
+- The LangGraph (OpenAI) path and the public demo send no deltas; the UI
+  shows the answer when `answer` arrives, as before. An older UI ignores the
+  two new types and shows the answer at the end.
 
 ### Error event fields
 

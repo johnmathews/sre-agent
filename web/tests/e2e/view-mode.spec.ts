@@ -156,3 +156,38 @@ test.describe('view-mode toggle (lg+ only)', () => {
     await expect(page.locator('.document-block')).toHaveCount(0)
   })
 })
+
+test.describe('composer width', () => {
+  // The input row spans the same width as the message column above it, in
+  // both view modes (document mode's column is wider).
+  async function expectComposerMatchesColumn(page: Page): Promise<void> {
+    const column = await page.getByTestId('message-column').boundingBox()
+    const composer = await page.getByTestId('composer-form').boundingBox()
+    expect(column).not.toBeNull()
+    expect(composer).not.toBeNull()
+    expect(Math.abs(composer!.x - column!.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(composer!.width - column!.width)).toBeLessThanOrEqual(1)
+  }
+
+  test('the input row is as wide as the message column', async ({
+    page,
+  }, testInfo) => {
+    await mockBackend(page, {
+      streamBody: buildSseBody([
+        { type: 'answer', content: wideTableAnswer, session_id: 'wid00001' },
+      ]),
+    })
+    await page.goto('/')
+    await send(page)
+    await expect(page.getByText('Done.').last()).toBeVisible({
+      timeout: 10_000,
+    })
+
+    await expectComposerMatchesColumn(page)
+
+    if (testInfo.project.name.startsWith('mobile-')) return
+    await page.getByRole('button', { name: /document view/i }).click()
+    await expect(page.locator('.document-block').first()).toBeVisible()
+    await expectComposerMatchesColumn(page)
+  })
+})

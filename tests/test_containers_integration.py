@@ -246,8 +246,8 @@ class TestContainerStatus:
         lines = text.splitlines()
         assert lines[0] == "No containers match name 'minecraft'."
         assert lines[1] == (
-            "Proxmox guest 'minecraft' (lxc 118 on node proxmox, running) exists but has no container-status "
-            "coverage: only hosts with a Portainer agent are covered."
+            "Proxmox guest 'minecraft' (lxc 118 on node proxmox, running) exists but is not among the hosts "
+            "container_status reports (only hosts with a running Portainer agent report)."
         )
         assert lines[2] == "Covered hosts: infra vm, media vm, tubearchivist lxc."
         assert lines[3].startswith("Exporter: up")

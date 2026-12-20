@@ -101,8 +101,8 @@ def extract_tool_names(messages: list[SdkMessage]) -> list[str]:
             for block in msg.content:
                 if isinstance(block, ToolUseBlock):
                     name = block.name
-                    if name.startswith("mcp__sre__"):
-                        name = name[len("mcp__sre__") :]
+                    if name.startswith(SRE_PREFIX):
+                        name = name[len(SRE_PREFIX) :]
                     tool_names.append(name)
     return tool_names
 
@@ -111,7 +111,10 @@ def extract_tool_names(messages: list[SdkMessage]) -> list[str]:
 # Per-call usage and documentation-MCP tool calls, one request at a time
 # ---------------------------------------------------------------------------
 
-_DOCS_PREFIX = "mcp__docs__"
+DOCS_PREFIX = "mcp__docs__"
+"""Tool-name prefix of the documentation MCP server's tools, as the CLI names them."""
+SRE_PREFIX = "mcp__sre__"
+"""Tool-name prefix of the in-process ``sre`` tool server's tools."""
 _USAGE_KEYS = (
     ("input", "input_tokens"),
     ("cache_read", "cache_read_input_tokens"),
@@ -267,8 +270,8 @@ class SdkRequestTrace:
             self._open_id = msg.message_id
             self._open = _Call(model=msg.model, usage=msg.usage, last_ms=now_ms)
         for block in msg.content:
-            if isinstance(block, ToolUseBlock) and block.name.startswith(_DOCS_PREFIX):
-                name = block.name[len(_DOCS_PREFIX) :]
+            if isinstance(block, ToolUseBlock) and block.name.startswith(DOCS_PREFIX):
+                name = block.name[len(DOCS_PREFIX) :]
                 self._docs[block.id] = _DocsUse(name=name, arguments=dict(block.input or {}), started=self._clock())
 
     def _close_call(self) -> None:

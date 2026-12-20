@@ -574,8 +574,8 @@ async def ask(request: AskRequest, visitor: CurrentVisitor, http_request: Reques
 async def ask_stream(request: AskRequest, visitor: CurrentVisitor, http_request: Request) -> StreamingResponse:
     """Stream agent progress as Server-Sent Events.
 
-    Events are JSON objects with ``type`` (status/tool_start/tool_end/answer/error)
-    and ``content`` fields, sent in SSE ``data:`` format.
+    Events are JSON objects with ``type`` (status/tool_start/tool_end/answer_delta/
+    answer_reset/answer/error) and ``content`` fields, sent in SSE ``data:`` format.
     """
     agent, session_id, acting_as = _route_question(request, visitor, http_request)
     REQUESTS_IN_PROGRESS.labels(endpoint="/ask").inc()

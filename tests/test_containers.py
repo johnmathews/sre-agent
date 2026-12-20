@@ -69,6 +69,11 @@ class TestInput:
         with pytest.raises(ValidationError):
             ContainerStatusInput(name="a" * 129)
 
+    @pytest.mark.parametrize("name", ["mine\ncraft", "mine\tcraft", "mine\x00craft"])
+    def test_name_rejects_control_characters(self, name: str) -> None:
+        with pytest.raises(ValidationError):
+            ContainerStatusInput(name=name)
+
     def test_defaults(self) -> None:
         model = ContainerStatusInput()
         assert model.host is None and model.name is None and model.only_problems is False
@@ -252,7 +257,7 @@ class TestGuestLookup:
             "Proxmox guest 'media' (qemu 101 on node proxmox) is the covered host 'media vm'; "
             "filter with host='media vm' to list its containers."
         ) in text
-        assert "no container-status coverage" not in text
+        assert "not among the hosts container_status reports" not in text
         assert "Covered hosts: infra vm, media vm." in text
 
     def test_several_guests_named_on_one_line(self) -> None:
@@ -260,7 +265,8 @@ class TestGuestLookup:
         text = format_report(_empty_report(name="mine"), False, NOW, guests=guests)
         assert (
             "Proxmox guests 'minecraft' (lxc 118 on node proxmox), 'minecraft-test' (lxc 119 on node proxmox) "
-            "exist but have no container-status coverage: only hosts with a Portainer agent are covered."
+            "exist but are not among the hosts container_status reports "
+            "(only hosts with a running Portainer agent report)."
         ) in text
 
     def test_guest_list_capped(self) -> None:
@@ -277,7 +283,7 @@ class TestGuestLookup:
 
     def test_guest_with_only_a_name_label(self) -> None:
         text = format_report(_empty_report(), False, NOW, guests=[({"name": "minecraft"}, 1.0)])
-        assert "Proxmox guest 'minecraft' exists but has no container-status coverage" in text
+        assert "Proxmox guest 'minecraft' exists but is not among the hosts container_status reports" in text
 
     def test_lookup_failure_line(self) -> None:
         failure = httpx.ConnectError("Connection refused")

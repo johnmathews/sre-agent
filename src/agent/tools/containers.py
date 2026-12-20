@@ -106,6 +106,7 @@ class ContainerStatusInput(BaseModel):
         description="Only containers whose name contains this text (case-insensitive), e.g. 'jellyfin'.",
         min_length=1,
         max_length=128,
+        pattern=r"^[^\x00-\x1f\x7f]+$",
     )
     only_problems: bool = Field(
         default=False,
@@ -473,7 +474,7 @@ def _guest_label(labels: dict[str, str]) -> str:
     """``'minecraft' (lxc 118 on node proxmox, running, tags docker, games)`` from the labels present.
 
     No parentheses without any. The Proxmox tags are shown because they are evidence (``docker`` says the guest
-    runs Docker), so the answer need not guess why the guest has no container-status coverage.
+    runs Docker), so the answer need not guess why container_status has no data for the guest.
     """
     ident = labels.get("id", "")
     kind = labels.get("type") or (ident.split("/", 1)[0] if "/" in ident else "")
@@ -512,11 +513,11 @@ def _guest_lines(report: ContainerReport, guests: list[Sample]) -> list[str]:
                 f"Proxmox guest {_guest_label(labels)} is the covered host '{host}'; "
                 f"filter with host='{host}' to list its containers."
             )
-    reason = "no container-status coverage: only hosts with a Portainer agent are covered."
+    reason = "container_status reports (only hosts with a running Portainer agent report)."
     if len(uncovered) == 1:
-        lines.append(f"Proxmox guest {uncovered[0]} exists but has {reason}")
+        lines.append(f"Proxmox guest {uncovered[0]} exists but is not among the hosts {reason}")
     elif uncovered:
-        lines.append(f"Proxmox guests {', '.join(uncovered)} exist but have {reason}")
+        lines.append(f"Proxmox guests {', '.join(uncovered)} exist but are not among the hosts {reason}")
     if len(found) > len(shown):
         lines.append(f"({len(found) - len(shown)} more Proxmox guests match; see proxmox_list_guests.)")
     return lines

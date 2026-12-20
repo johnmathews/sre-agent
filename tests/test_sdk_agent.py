@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +19,7 @@ from claude_agent_sdk.types import (
 )
 from prometheus_client import REGISTRY
 
+from src.agent.demo import DEMO_STATUS_MESSAGE
 from src.agent.sdk_agent import (
     _BLOCKED_BUILTINS,
     _STREAM_CLOSE_TIMEOUT_MS,
@@ -29,7 +31,26 @@ from src.agent.sdk_agent import (
     invoke_sdk_agent,
     stream_sdk_agent,
 )
-from src.agent.tool_registry import TOOL_SPECS, input_schema
+from src.agent.tool_registry import TOOL_SPECS, input_schema, tool_label
+from tests.sdk_stream_fixtures import (
+    GET_TIME,
+    SEARCH_METRICS,
+    End,
+    Hook,
+    Start,
+    Step,
+    Text,
+    Thinking,
+    ToolUse,
+    as_query,
+    build_stream,
+    init,
+    parallel_tools_run,
+    rate_limit,
+    result,
+    status,
+    tool_result,
+)
 from tests.test_tool_calls import LOGGER as TOOL_CALL_LOGGER
 from tests.test_tool_calls import fields, tool_call_records
 
@@ -690,6 +711,50 @@ def _shown_text(events: list[dict[str, str]]) -> str:
     return text
 
 
+_PHASE_STATUSES = {"Initializing...", "Thinking...", "Synthesizing response..."}
+
+
+def _model_statuses(events: list[dict[str, str]]) -> list[str]:
+    """The status lines that come from model text, not from the run's phases."""
+    return [ev["content"] for ev in events if ev["type"] == "status" and ev["content"] not in _PHASE_STATUSES]
+
+
+def _marker(log: list[str]) -> Callable[[str], Hook]:
+    """A ``Hook`` factory: ``mark("x")`` in a stream logs "x" when the stream reaches it, among the logged events."""
+    return lambda name: Hook(lambda: log.append(name))
+
+
+def _answer(message_id: str, text: str) -> list[Step]:
+    """The closing API call: one text block, then the ResultMessage carrying the same text."""
+    return [status(), Start(message_id, start_output=1), Text(text), End(20, "end_turn"), result(31, text=text)]
+
+
+def _preamble_run() -> list[Step]:
+    """A two-line preamble streamed in two chunks, a tool use, then the answer."""
+    return [
+        init(),
+        status(),
+        Start("msg_a"),
+        Text("Checking the clock first.\nThen the load.", ("Checking the clock", " first.\nThen the load.")),
+        ToolUse("toolu_time", GET_TIME),
+        End(11),
+        rate_limit(),
+        tool_result("toolu_time", "22:00"),
+        *_answer("msg_b", "It is 22:00."),
+    ]
+
+
+async def _run_steps(steps: list[Step], log: list[str] | None = None, *, partial: bool = True) -> list[dict[str, str]]:
+    """``stream_sdk_agent`` over a ``build_stream`` run; ``log`` gets "tool_start <name>" / "tool_end <name>" lines."""
+    events: list[dict[str, str]] = []
+    with _sdk_patches(as_query(build_stream(steps, partial=partial)), _options()):
+        async for ev in stream_sdk_agent(_options(), "q"):
+            events.append(ev)
+            if log is not None and ev["type"] in ("tool_start", "tool_end"):
+                log.append(f"{ev['type']} {ev['tool_name']}")
+    return events
+
+
 class TestPartialMessageOptions:
     @pytest.fixture(autouse=True)
     def _patch_settings(self, mock_settings: object) -> None:
@@ -783,7 +848,7 @@ class TestAnswerDeltas:
 
     @pytest.mark.integration
     async def test_text_before_a_tool_call_is_reset(self, mock_settings: Any) -> None:
-        """Pre-tool text ("Let me check") is withdrawn as soon as the tool use starts; it stays a status line."""
+        """Pre-tool text ("Let me check") is withdrawn as soon as the tool use starts, then shown as a status line."""
         with _sdk_patches(_streamed_run(), _options()):
             events = [ev async for ev in stream_sdk_agent(_options(), "is minecraft ok?")]
 
@@ -793,7 +858,49 @@ class TestAnswerDeltas:
         assert types.index("answer_delta") < reset < types.index("tool_start")
         assert events[reset] == {"type": "answer_reset", "content": ""}
         assert _shown_text(events) == "Minecraft is **healthy**."
-        assert {"type": "status", "content": "Let me check"} in events
+        # The preamble's status comes right after its reset, once: not while it is still in the answer bubble.
+        assert events[reset + 1] == {"type": "status", "content": "Let me check"}
+        assert _model_statuses(events) == ["Let me check"]
+
+    @pytest.mark.integration
+    async def test_the_streamed_answer_is_not_repeated_as_a_status(self, mock_settings: Any) -> None:
+        """#112: the answer already streamed as answer_delta; its finished TextBlock adds no status line."""
+        with _sdk_patches(_streamed_run(), _options()):
+            events = [ev async for ev in stream_sdk_agent(_options(), "is minecraft ok?")]
+
+        statuses = [ev["content"] for ev in events if ev["type"] == "status"]
+        assert "Minecraft is **healthy**." not in statuses
+        assert "Let me check" in statuses
+
+    @pytest.mark.integration
+    async def test_a_withdrawn_preamble_shows_its_first_line(self, mock_settings: Any) -> None:
+        """On the realistic stream: the preamble's first line is the only model status, right after its reset."""
+        events = await _run_steps(_preamble_run())
+
+        reset = [ev["type"] for ev in events].index("answer_reset")
+        assert events[reset + 1] == {"type": "status", "content": "Checking the clock first."}
+        assert _model_statuses(events) == ["Checking the clock first."]
+        assert _shown_text(events) == "It is 22:00."
+
+    @pytest.mark.integration
+    async def test_without_streamed_text_every_text_block_is_a_status(self, mock_settings: Any) -> None:
+        """Pin: with no partial messages nothing streams, so each finished TextBlock is a status, as before #112."""
+        events = await _run_steps(_preamble_run(), partial=False)
+
+        types = [ev["type"] for ev in events]
+        assert "answer_delta" not in types
+        assert "answer_reset" not in types
+        assert _model_statuses(events) == ["Checking the clock first.", "It is 22:00."]
+
+    @pytest.mark.integration
+    async def test_demo_text_blocks_stay_demo_statuses(self, mock_settings: Any) -> None:
+        """Pin: the demo streams no text, and each finished TextBlock is DEMO_STATUS_MESSAGE, never the model's text."""
+        demo = MagicMock()
+        demo.get.return_value = True
+        with patch("src.agent.sdk_agent.demo_request", demo):
+            events = await _run_steps(_preamble_run())
+
+        assert _model_statuses(events) == [DEMO_STATUS_MESSAGE, DEMO_STATUS_MESSAGE]
 
     @pytest.mark.integration
     async def test_a_tool_use_without_stream_events_still_resets(self, mock_settings: Any) -> None:
@@ -811,18 +918,32 @@ class TestAnswerDeltas:
             events = [ev async for ev in stream_sdk_agent(_options(), "hi")]
 
         types = [ev["type"] for ev in events]
-        assert types.index("answer_delta") < types.index("answer_reset") < types.index("tool_start")
+        reset = types.index("answer_reset")
+        assert types.index("answer_delta") < reset < types.index("tool_start")
+        assert events[reset + 1] == {"type": "status", "content": "Looking"}
         assert _shown_text(events) == ""
 
     @pytest.mark.integration
-    async def test_stream_events_do_not_end_a_tool(self, mock_settings: Any) -> None:
-        """tool_end waits for the next whole message; the stream events after a tool use come before the tool runs."""
-        log: list[str] = []
-        with _sdk_patches(_streamed_run(log), _options()):
-            async for ev in stream_sdk_agent(_options(), "is minecraft ok?"):
-                log.append(ev["type"])
+    async def test_stream_events_and_other_messages_do_not_end_a_tool(self, mock_settings: Any) -> None:
+        """Only the tool's result ends it: not the stream events after its block, a RateLimitEvent or a status message.
 
-        assert log.index("tool_start") < log.index("user_message") < log.index("tool_end")
+        All of these arrive before the tool has run (probe 2).
+        """
+        log: list[str] = []
+        mark = _marker(log)
+        steps = [
+            Start("msg_a"),
+            ToolUse("toolu_time", GET_TIME),
+            End(11),
+            rate_limit(),
+            status(),
+            mark("result"),
+            tool_result("toolu_time", "22:00"),
+            *_answer("msg_b", "It is 22:00."),
+        ]
+        await _run_steps(steps, log)
+
+        assert log == ["tool_start get_current_time", "result", "tool_end get_current_time"]
 
     @pytest.mark.integration
     async def test_demo_streams_no_model_text(self, mock_settings: Any) -> None:
@@ -851,6 +972,136 @@ class TestAnswerDeltas:
         assert " output=9 " in calls[0]
         assert " output=20 " in calls[1]
         assert "Let me" not in caplog.text
+
+
+class TestToolEnds:
+    """#110: a tool ends when its own result arrives, whatever else the CLI sends in between."""
+
+    @pytest.mark.integration
+    async def test_parallel_tools_end_on_their_own_results(self, mock_settings: Any) -> None:
+        """Probe 2's order: both blocks, a RateLimitEvent, then A's result, then B's. A does not end at B's block."""
+        log: list[str] = []
+        mark = _marker(log)
+        steps = [
+            init(),
+            status(),
+            Start("msg_a", cache_read=12423, cache_creation=11132),
+            Thinking(),
+            ToolUse("toolu_time", GET_TIME),
+            ToolUse("toolu_search", SEARCH_METRICS, {"search_term": "node_load"}),
+            End(11),
+            rate_limit(),
+            mark("result time"),
+            tool_result("toolu_time", "22:00"),
+            mark("result search"),
+            tool_result("toolu_search", "node_load1"),
+            *_answer("msg_b", "It is 22:00 and the load is low."),
+        ]
+        await _run_steps(steps, log)
+
+        assert log == [
+            "tool_start get_current_time",
+            "tool_start prometheus_search_metrics",
+            "result time",
+            "tool_end get_current_time",
+            "result search",
+            "tool_end prometheus_search_metrics",
+        ]
+
+    @pytest.mark.integration
+    async def test_probe_one_order(self, mock_settings: Any) -> None:
+        """Probe 1's order: A's result between the two blocks, a RateLimitEvent before B's result."""
+        log: list[str] = []
+        mark = _marker(log)
+        steps: list[Step] = []
+        for step in parallel_tools_run():
+            if isinstance(step, UserMessage):
+                [block] = step.content
+                assert isinstance(block, ToolResultBlock)
+                steps.append(mark(f"result {block.tool_use_id}"))
+            steps.append(step)
+        await _run_steps(steps, log)
+
+        assert log == [
+            "tool_start get_current_time",
+            "result toolu_time",
+            "tool_end get_current_time",
+            "tool_start prometheus_search_metrics",
+            "result toolu_search",
+            "tool_end prometheus_search_metrics",
+        ]
+
+    @pytest.mark.integration
+    async def test_an_error_result_ends_its_tool_in_result_order(self, mock_settings: Any) -> None:
+        """B's error result arrives first: B ends then, A only on its own result."""
+        log: list[str] = []
+        mark = _marker(log)
+        steps = [
+            Start("msg_a"),
+            ToolUse("toolu_time", GET_TIME),
+            ToolUse("toolu_search", SEARCH_METRICS, {"search_term": "node_load"}),
+            End(11),
+            mark("result search"),
+            tool_result("toolu_search", "boom", is_error=True),
+            mark("result time"),
+            tool_result("toolu_time", "22:00"),
+            *_answer("msg_b", "It is 22:00."),
+        ]
+        await _run_steps(steps, log)
+
+        assert log == [
+            "tool_start get_current_time",
+            "tool_start prometheus_search_metrics",
+            "result search",
+            "tool_end prometheus_search_metrics",
+            "result time",
+            "tool_end get_current_time",
+        ]
+
+    @pytest.mark.integration
+    async def test_one_message_with_two_results_ends_both_in_order(self, mock_settings: Any) -> None:
+        log: list[str] = []
+        steps = [
+            Start("msg_a"),
+            ToolUse("toolu_time", GET_TIME),
+            ToolUse("toolu_search", SEARCH_METRICS),
+            End(11),
+            UserMessage(
+                content=[
+                    ToolResultBlock(tool_use_id="toolu_search", content="node_load1"),
+                    ToolResultBlock(tool_use_id="toolu_time", content="22:00"),
+                ]
+            ),
+            *_answer("msg_b", "It is 22:00."),
+        ]
+        events = await _run_steps(steps, log)
+
+        assert log[2:] == ["tool_end prometheus_search_metrics", "tool_end get_current_time"]
+        assert [ev["content"] for ev in events if ev["type"] == "tool_end"] == [
+            tool_label("prometheus_search_metrics"),
+            tool_label("get_current_time"),
+        ]
+
+    @pytest.mark.integration
+    async def test_an_unanswered_tool_ends_after_the_stream(self, mock_settings: Any) -> None:
+        """A result for another id, or a UserMessage of plain text, ends nothing; the tool ends after the stream."""
+        log: list[str] = []
+        mark = _marker(log)
+        steps = [
+            Start("msg_a"),
+            ToolUse("toolu_time", GET_TIME),
+            End(11),
+            rate_limit(),
+            tool_result("toolu_other", "not ours"),
+            UserMessage(content="plain text"),
+            result(11, text="Stopped."),
+            mark("stream over"),
+        ]
+        events = await _run_steps(steps, log)
+
+        assert log == ["tool_start get_current_time", "stream over", "tool_end get_current_time"]
+        types = [ev["type"] for ev in events]
+        assert types.index("tool_end") < types.index("answer")
 
 
 # ---------------------------------------------------------------------------

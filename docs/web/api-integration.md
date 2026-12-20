@@ -94,7 +94,13 @@ answer starts to show long before the run ends. The server cannot tell
 whether a text block is the answer or a preamble to a tool call ("Let me
 check the exporter…") until the block ends, so it streams every text block as
 `answer_delta` and sends `answer_reset` when a tool use starts after streamed
-text. The preamble then shows only as a `status` line, as before.
+text. Right after the reset comes a `status` with the withdrawn text's first
+line, so the preamble shows as a status line once it leaves the bubble. The
+streamed answer itself is never repeated as a `status`.
+
+`tool_end` on this path goes out when that tool's result arrives, so with
+parallel tool calls each tool ends on its own result ("Tool ends" in
+[code-flow.md](../code-flow.md#streaming-flow-sse)).
 
 - The store keeps the text in `streamingText` (per session): `answer_delta`
   appends, `answer_reset` clears. `ChatWindow.vue` shows it as an assistant

@@ -22,7 +22,9 @@ from claude_agent_sdk.types import (
     ResultMessage,
     StreamEvent,
     TextBlock,
+    ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
 from src.agent.agent_errors import classify_agent_failure
@@ -428,10 +430,24 @@ def _text_delta(event: dict[str, Any]) -> str:
     return text if isinstance(text, str) else ""
 
 
+def _status_line(text: str) -> str:
+    """A model text's status line: its first line, within its first 120 characters."""
+    return text[:120].split("\n")[0].strip()
+
+
 def _starts_tool_use(event: dict[str, Any]) -> bool:
     """Whether a raw stream event starts a ``tool_use`` content block."""
     block = event.get("content_block")
     return event.get("type") == "content_block_start" and isinstance(block, dict) and block.get("type") == "tool_use"
+
+
+def _withdraw(streamed_text: str) -> list[dict[str, str]]:
+    """``answer_reset`` for streamed text that preceded a tool use, then its first line as a ``status`` (#112)."""
+    events = [{"type": "answer_reset", "content": ""}]
+    line = _status_line(streamed_text)
+    if line:
+        events.append({"type": "status", "content": line})
+    return events
 
 
 async def stream_sdk_agent(
@@ -451,8 +467,14 @@ async def stream_sdk_agent(
 
     Text streams as ``answer_delta`` while the model writes it, for every text block: whether a tool call follows is
     known only once the block ends. When a tool use starts after streamed text, ``answer_reset`` withdraws that text
-    (it was "Let me check...", which stays a status line). The closing ``answer`` carries the full text and is the
-    source of truth; a client replaces the streamed text with it. The demo streams no model text.
+    (it was "Let me check..."), and a ``status`` with its first line follows. A finished text block becomes a
+    ``status`` only when its text was not streamed, so the streamed answer is never repeated as one; without streamed
+    text (the demo, or no partial messages) every text block gives one, the demo's ``DEMO_STATUS_MESSAGE``. The
+    closing ``answer`` carries the full text and is the source of truth; a client replaces the streamed text with it.
+
+    Each tool use is pending under its id until the ``ToolResultBlock`` with that ``tool_use_id`` arrives (an error
+    result too), and its ``tool_end`` goes out then. No other message ends a tool: with parallel tool calls, the next
+    tool's block or a ``RateLimitEvent`` can arrive before a tool has run. A tool with no result ends after the stream.
     """
     from src.agent.oauth_refresh import ensure_valid_token
 
@@ -478,9 +500,9 @@ async def stream_sdk_agent(
     all_messages: list[Message] = []
     result_msg: ResultMessage | None = None
     last_text_block = ""
-    pending_tools: list[str] = []
+    pending_tools: dict[str, str] = {}  # tool-use id -> short name, until that tool's result arrives
     stream_text = not demo_request.get()  # the demo's model text may carry an API error: never streamed
-    streamed = False  # answer_delta text sent since the last answer_reset
+    streamed_text = ""  # answer_delta text sent since the last answer_reset
 
     try:
         async for msg in query(prompt=full_prompt, options=options):
@@ -492,36 +514,40 @@ async def stream_sdk_agent(
                     continue
                 text = _text_delta(msg.event)
                 if text:
-                    streamed = True
+                    streamed_text += text
                     yield {"type": "answer_delta", "content": text}
-                elif streamed and _starts_tool_use(msg.event):
-                    streamed = False
-                    yield {"type": "answer_reset", "content": ""}
+                elif streamed_text and _starts_tool_use(msg.event):
+                    for ev in _withdraw(streamed_text):
+                        yield ev
+                    streamed_text = ""
                 continue
 
-            if pending_tools:
-                for name in pending_tools:
-                    end_label = tool_label(name)
-                    yield {"type": "tool_end", "content": end_label, "tool_name": name}
-                pending_tools = []
-
             all_messages.append(msg)
-            if isinstance(msg, AssistantMessage):
+            if isinstance(msg, UserMessage) and isinstance(msg.content, list):
+                # A tool ends on its own result, in the order the results arrive; nothing else ends one (#110).
+                for result_block in msg.content:
+                    if isinstance(result_block, ToolResultBlock) and result_block.tool_use_id in pending_tools:
+                        name = pending_tools.pop(result_block.tool_use_id)
+                        yield {"type": "tool_end", "content": tool_label(name), "tool_name": name}
+            elif isinstance(msg, AssistantMessage):
                 for block in msg.content:
                     if isinstance(block, ToolUseBlock):
-                        if streamed:  # no content_block_start came for this tool use
-                            streamed = False
-                            yield {"type": "answer_reset", "content": ""}
+                        if streamed_text:  # no content_block_start came for this tool use
+                            for ev in _withdraw(streamed_text):
+                                yield ev
+                            streamed_text = ""
                         short_name = _tool_display_name(block.name)
                         label = tool_label(short_name)
                         summary = _summarize_sdk_tool_input(block.input if hasattr(block, "input") else None)
                         if summary:
                             label = f"{label} — {summary}"
                         yield {"type": "tool_start", "content": label, "tool_name": short_name}
-                        pending_tools.append(short_name)
+                        pending_tools[block.id] = short_name
                     elif isinstance(block, TextBlock) and block.text:
                         last_text_block = block.text
-                        short_text = block.text[:120].split("\n")[0].strip()
+                        # Streamed text went out as answer_delta: the answer, or a preamble whose status comes at
+                        # its reset (#112).
+                        short_text = "" if streamed_text else _status_line(block.text)
                         if short_text and demo_request.get():  # the model's text may carry an API error
                             yield {"type": "status", "content": DEMO_STATUS_MESSAGE}
                         elif short_text:
@@ -551,7 +577,7 @@ async def stream_sdk_agent(
     finally:
         trace.finish()
 
-    for name in pending_tools:
+    for name in pending_tools.values():  # tools that never got a result
         yield {"type": "tool_end", "content": tool_label(name), "tool_name": name}
 
     yield {"type": "status", "content": "Synthesizing response..."}

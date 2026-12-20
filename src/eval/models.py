@@ -1,15 +1,47 @@
 """Pydantic models for eval cases, scores, and results."""
 
-from pydantic import BaseModel, Field
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class MockResponse(BaseModel):
-    """A mocked HTTP response for a specific URL pattern."""
+    """A mocked HTTP response for a specific URL pattern.
+
+    Most mocks return ``body`` as written. The options below make a mock answer from the request instead
+    (``docs/eval-quality.md``, "Mock guidelines" 4-7); a string ``{{now}}`` anywhere in ``body`` becomes the request
+    time.
+    """
+
+    model_config = ConfigDict(extra="forbid")  # a misspelt option must fail to load, not be ignored
 
     url: str
     method: str = "GET"
     status: int = 200
     body: list[dict[str, object]] | dict[str, object] | str = Field(default_factory=dict)
+    params: dict[str, str] = Field(default_factory=dict)
+    """Match only requests whose query string has these parameters with these values; others (``start``, ``end``,
+    ``step``, ``time``) are ignored. Installed before mocks without ``params``."""
+    relative_times: bool = False
+    """Matrix body: spread each series' values over the request's ``start``..``end``, one point per ``step``
+    (the listed timestamps give relative positions). Vector body: stamp samples with the request's ``time`` or now."""
+    filter_by_match: bool = False
+    """Label-values body (``data`` is a list of names): return only the names the request's ``match[]`` selects."""
+
+    @model_validator(mode="after")
+    def _options_fit_the_body(self) -> Self:
+        if self.params and "?" in self.url:
+            raise ValueError(f"{self.url}: a mock with params cannot also have a query string in its url")
+        if self.relative_times and self.filter_by_match:
+            raise ValueError(f"{self.url}: relative_times and filter_by_match cannot both be set")
+        data = self.body.get("data") if isinstance(self.body, dict) else None
+        if self.relative_times and not (
+            isinstance(data, dict) and data.get("resultType") in ("matrix", "vector") and "result" in data
+        ):
+            raise ValueError(f"{self.url}: relative_times needs a Prometheus matrix or vector body")
+        if self.filter_by_match and not (isinstance(data, list) and all(isinstance(n, str) for n in data)):
+            raise ValueError(f"{self.url}: filter_by_match needs a label-values body whose data is a list of names")
+        return self
 
 
 class ExpectedTools(BaseModel):
@@ -80,6 +112,17 @@ class EvalCase(BaseModel):
     "Method does not exist" error."""
     rubric: str
     memory_seed: MemorySeed | None = None
+
+    @model_validator(mode="after")
+    def _params_urls_have_a_fallback(self) -> Self:
+        """A URL keyed on ``params`` also needs a bare mock: it answers every other query (else the 503 catch-all)."""
+        keyed = {(m.method.upper(), m.url) for m in self.mocks if m.params}
+        bare = {(m.method.upper(), m.url) for m in self.mocks if not m.params}
+        missing = sorted(keyed - bare)
+        if missing:
+            listed = ", ".join(f"{method} {url}" for method, url in missing)
+            raise ValueError(f"{self.id}: mocks keyed on params need a bare mock for the same URL too: {listed}")
+        return self
 
 
 class ToolScore(BaseModel):

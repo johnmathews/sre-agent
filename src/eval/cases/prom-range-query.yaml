@@ -9,11 +9,15 @@ expected_tools:
   may_call: [prometheus_instant_query]
   must_not_call: []
 
+# The jellyfin CPU query is answered in both quote styles (the tool descriptions show {hostname='jellyfin'});
+# every other query gets an empty result from the bare URL. The range series is fitted to the request's own window
+# (relative_times), so its timestamps are recent: the offsets below only place the values along it.
 mocks:
   - url: "http://prometheus.test:9090/api/v1/query_range"
-    method: GET
-    status: 200
-    body:
+    params:
+      query: "pve_cpu_usage_ratio{hostname='jellyfin'}"
+    relative_times: true
+    body: &jellyfin_cpu_range
       status: "success"
       data:
         resultType: "matrix"
@@ -21,12 +25,45 @@ mocks:
           - metric:
               __name__: "pve_cpu_usage_ratio"
               hostname: "jellyfin"
+              id: "qemu/105"
             values:
-              - [1705309200, "0.15"]
-              - [1705310100, "0.22"]
-              - [1705311000, "0.45"]
-              - [1705311900, "0.38"]
-              - [1705312800, "0.42"]
+              - [0, "0.15"]
+              - [900, "0.22"]
+              - [1800, "0.45"]
+              - [2700, "0.38"]
+              - [3600, "0.42"]
+  - url: "http://prometheus.test:9090/api/v1/query_range"
+    params:
+      query: 'pve_cpu_usage_ratio{hostname="jellyfin"}'
+    relative_times: true
+    body: *jellyfin_cpu_range
+  - url: "http://prometheus.test:9090/api/v1/query_range"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "matrix"
+        result: []
+  - url: "http://prometheus.test:9090/api/v1/query"
+    params:
+      query: "pve_cpu_usage_ratio{hostname='jellyfin'}"
+    relative_times: true
+    body: &jellyfin_cpu_now
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric:
+              __name__: "pve_cpu_usage_ratio"
+              hostname: "jellyfin"
+              id: "qemu/105"
+            value: [0, "0.42"]
+  - url: "http://prometheus.test:9090/api/v1/query"
+    params:
+      query: 'pve_cpu_usage_ratio{hostname="jellyfin"}'
+    relative_times: true
+    body: *jellyfin_cpu_now
   - url: "http://prometheus.test:9090/api/v1/query"
     method: GET
     status: 200
@@ -35,6 +72,17 @@ mocks:
       data:
         resultType: "vector"
         result: []
+  - url: "http://prometheus.test:9090/api/v1/label/__name__/values"
+    filter_by_match: true
+    body:
+      status: "success"
+      data:
+        - "pve_cpu_usage_ratio"
+        - "pve_memory_usage_bytes"
+        - "pve_memory_size_bytes"
+        - "pve_up"
+        - "pve_guest_info"
+        - "up"
   - url: "http://prometheus.test:9090/api/v1/metadata"
     method: GET
     status: 200
@@ -45,6 +93,32 @@ mocks:
           - type: "gauge"
             help: "CPU usage ratio"
             unit: ""
+  - url: "http://prometheus.test:9090/api/v1/targets"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        activeTargets:
+          - labels:
+              job: "pve"
+              instance: "pve-exporter:9221"
+            scrapePool: "pve"
+            scrapeUrl: "http://pve-exporter:9221/pve"
+            lastError: ""
+            lastScrape: "{{now}}"
+            lastScrapeDuration: 0.412
+            health: "up"
+          - labels:
+              job: "prometheus"
+              instance: "localhost:9090"
+            scrapePool: "prometheus"
+            scrapeUrl: "http://localhost:9090/metrics"
+            lastError: ""
+            lastScrape: "{{now}}"
+            lastScrapeDuration: 0.008
+            health: "up"
+        droppedTargets: []
 
 rubric: |
   The answer should:

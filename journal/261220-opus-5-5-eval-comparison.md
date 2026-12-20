@@ -41,6 +41,14 @@ suite took 1677 s against 1571 s (+7%), so the switch would not have helped answ
 `COST_PER_TOKEN`; its `claude-opus-4` entry ($15 / $75) is a LangChain-path estimate and the SDK path uses the cost the
 CLI reports.
 
+**Correction (2026-12-20, later the same day, #111):** the cause given above is wrong. 503s did not make 5.5
+distrust the tools; the mock data did. In `prom-range-query` the only 503 was `scrape_targets`: the range mock
+returned the same jellyfin series for every query, stamped January 2024 against a December 2026 clock, and 5.5 said
+the data "doesn't line up" (the judge quoted "old timestamps"). In `prom-search-metrics` the search mock returned
+the same four names for every term, so 5.5 decided the search was broken and only then called
+`prometheus_instant_query`, which hit the 503 fallback. Both mocks now answer from the request (`docs/eval-quality.md`,
+the #111 history entry), and the comparison is to be run again on them. The decision above stands until that re-run.
+
 ## 4. Next step if wanted
 
 Either accept the two failures as mock noise and switch (the pass count favours 5.5), or add mocks for the extra

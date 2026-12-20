@@ -5,11 +5,16 @@ the eval pipeline (settings patching, respx mock setup, tool call extraction, sc
 judge parsing) works end-to-end.
 """
 
+import json
+import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+import respx
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatResult
@@ -619,3 +624,321 @@ class TestRunEvalStopsWhenTheJudgeCannotSignIn:
         assert exited.value.code == 2
         case_runner.assert_not_called()
         assert "sign in first" in capsys.readouterr().err
+
+
+# --- Mock options that answer from the request (#111) ---
+
+PROM = "http://prometheus.test:9090"
+RANGE_URL = f"{PROM}/api/v1/query_range"
+QUERY_URL = f"{PROM}/api/v1/query"
+NAMES_URL = f"{PROM}/api/v1/label/__name__/values"
+
+_JELLYFIN_CPU = 'pve_cpu_usage_ratio{hostname="jellyfin"}'
+
+
+def _matrix(*values: tuple[float, str]) -> dict[str, Any]:
+    series = {
+        "metric": {"__name__": "pve_cpu_usage_ratio", "hostname": "jellyfin"},
+        "values": [list(v) for v in values],
+    }
+    return {"status": "success", "data": {"resultType": "matrix", "result": [series]}}
+
+
+def _empty(result_type: str) -> dict[str, Any]:
+    return {"status": "success", "data": {"resultType": result_type, "result": []}}
+
+
+def _rising_series() -> MockResponse:
+    return MockResponse(
+        url=RANGE_URL,
+        relative_times=True,
+        body=_matrix((0, "0.15"), (900, "0.22"), (1800, "0.45"), (2700, "0.38"), (3600, "0.42")),
+    )
+
+
+def _get(url: str, **params: Any) -> httpx.Response:
+    return httpx.get(url, params=params)
+
+
+def _install(*mocks: MockResponse) -> respx.MockRouter:
+    from src.eval.runner import _install_mocks  # pyright: ignore[reportPrivateUsage]
+
+    router = respx.mock(assert_all_called=False)
+    _install_mocks(router, list(mocks))
+    router.route().mock(return_value=httpx.Response(503, json={"error": "unmocked"}))
+    return router
+
+
+@pytest.mark.integration
+class TestMockOptions:
+    """The runner's mock options answer from the request: params, relative_times, filter_by_match and {{now}}."""
+
+    def test_a_range_mock_s_timestamps_fall_inside_the_request_s_window(self) -> None:
+        start, end, step = 1_766_260_000, 1_766_263_600, 15
+        with _install(_rising_series()):
+            body = _get(RANGE_URL, query=_JELLYFIN_CPU, start=start, end=end, step=step).json()
+
+        values = body["data"]["result"][0]["values"]
+        stamps = [point[0] for point in values]
+        assert stamps[0] == start
+        assert stamps[-1] == end
+        assert all(start <= t <= end for t in stamps)
+        assert len(values) == (end - start) // step + 1  # one point per step, as Prometheus returns them
+        numbers = [float(point[1]) for point in values]
+        assert numbers[0] == pytest.approx(0.15)
+        assert numbers[-1] == pytest.approx(0.42)
+        # The listed peak sits at the middle of the window; every point is within the 4% jitter of the line.
+        assert numbers[len(numbers) // 2] == pytest.approx(0.45, rel=0.04)
+        assert max(numbers) == pytest.approx(0.45, rel=0.04)
+        assert len(set(numbers[1:4])) == 3  # not a ruler-straight line
+
+    def test_a_range_mock_follows_another_window_too(self) -> None:
+        with _install(_rising_series()):
+            body = _get(RANGE_URL, query=_JELLYFIN_CPU, start=1000, end=1060, step=30).json()
+
+        assert [p[0] for p in body["data"]["result"][0]["values"]] == [1000, 1030, 1060]
+
+    def test_a_range_request_without_a_window_gets_prometheus_s_bad_data_error(self) -> None:
+        with _install(_rising_series()):
+            response = _get(RANGE_URL, query=_JELLYFIN_CPU)
+
+        assert response.status_code == 400
+        assert response.json()["errorType"] == "bad_data"
+
+    def test_a_range_over_11000_points_is_refused_like_prometheus(self) -> None:
+        with _install(_rising_series()):
+            response = _get(RANGE_URL, query=_JELLYFIN_CPU, start=0, end=200_000, step=1)
+
+        assert response.status_code == 400
+        assert "11,000" in response.json()["error"]
+
+    def test_a_vector_sample_is_stamped_with_the_request_s_time(self) -> None:
+        mock = MockResponse(
+            url=QUERY_URL,
+            relative_times=True,
+            body={
+                "status": "success",
+                "data": {
+                    "resultType": "vector",
+                    "result": [{"metric": {"hostname": "jellyfin"}, "value": [0, "0.42"]}],
+                },
+            },
+        )
+        with _install(mock):
+            at_time = _get(QUERY_URL, query="x", time=1_766_263_600).json()
+            now = _get(QUERY_URL, query="x").json()
+
+        assert at_time["data"]["result"][0]["value"] == [1_766_263_600, "0.42"]
+        stamped = now["data"]["result"][0]["value"][0]
+        assert abs(stamped - time.time()) < 60
+
+    def test_a_query_range_mock_matches_on_query_despite_start_end_and_step(self) -> None:
+        keyed = MockResponse(url=RANGE_URL, params={"query": _JELLYFIN_CPU}, body=_matrix((1, "0.5")))
+        bare = MockResponse(url=RANGE_URL, body=_empty("matrix"))
+        with _install(keyed, bare):
+            body = _get(RANGE_URL, query=_JELLYFIN_CPU, start=1, end=2, step=15).json()
+
+        assert body["data"]["result"][0]["metric"]["hostname"] == "jellyfin"
+
+    def test_an_unexpected_query_on_a_params_endpoint_gets_an_empty_result(self) -> None:
+        keyed = MockResponse(url=RANGE_URL, params={"query": _JELLYFIN_CPU}, body=_matrix((1, "0.5")))
+        bare = MockResponse(url=RANGE_URL, body=_empty("matrix"))
+        with _install(keyed, bare):
+            response = _get(RANGE_URL, query='node_load1{hostname="jellyfin"}', start=1, end=2, step=15)
+
+        assert response.status_code == 200
+        assert response.json()["data"]["result"] == []
+
+    def test_params_mocks_win_even_when_the_bare_url_is_listed_first(self) -> None:
+        bare = MockResponse(url=RANGE_URL, body=_empty("matrix"))
+        keyed = MockResponse(url=RANGE_URL, params={"query": _JELLYFIN_CPU}, body=_matrix((1, "0.5")))
+        with _install(bare, keyed):
+            body = _get(RANGE_URL, query=_JELLYFIN_CPU, start=1, end=2, step=15).json()
+
+        assert body["data"]["result"] != []
+
+    def test_a_label_values_search_returns_only_the_matching_names(self) -> None:
+        mock = MockResponse(
+            url=NAMES_URL,
+            filter_by_match=True,
+            body={"status": "success", "data": ["node_memory_MemFree_bytes", "node_load1", "go_memstats_alloc_bytes"]},
+        )
+        with _install(mock):
+            memory = _get(NAMES_URL, **{"match[]": '{__name__=~".*memory.*"}'}).json()
+            mem = _get(NAMES_URL, **{"match[]": '{__name__=~".*mem.*"}'}).json()
+            dotted = _get(NAMES_URL, **{"match[]": '{__name__=~".*node\\\\.load.*"}'}).json()
+            everything = _get(NAMES_URL).json()
+
+        assert memory["data"] == ["node_memory_MemFree_bytes"]
+        assert mem["data"] == ["node_memory_MemFree_bytes", "go_memstats_alloc_bytes"]
+        assert dotted["data"] == []  # the escaped '.' is a literal dot, which no name has
+        assert len(everything["data"]) == 3
+
+    def test_a_match_without_a_name_matcher_is_a_bad_request(self) -> None:
+        mock = MockResponse(url=NAMES_URL, filter_by_match=True, body={"status": "success", "data": ["up"]})
+        with _install(mock):
+            response = _get(NAMES_URL, **{"match[]": '{job="node"}'})
+
+        assert response.status_code == 400
+
+    async def test_the_search_tool_gets_only_matching_names(self, mock_settings: Any) -> None:
+        from src.agent.tools.prometheus import prometheus_search_metrics
+
+        mock = MockResponse(
+            url=NAMES_URL,
+            filter_by_match=True,
+            body={"status": "success", "data": ["node_memory_MemFree_bytes", "node_load1", "pve_memory_usage_bytes"]},
+        )
+        with _install(mock):
+            result = await prometheus_search_metrics.ainvoke({"search_term": "memory"})
+
+        assert 'Found 2 metrics matching "memory"' in result
+        assert "node_load1" not in result
+
+    def test_now_is_replaced_with_the_request_time(self) -> None:
+        mock = MockResponse(url=f"{PROM}/api/v1/targets", body={"data": {"activeTargets": [{"lastScrape": "{{now}}"}]}})
+        with _install(mock):
+            body = _get(f"{PROM}/api/v1/targets").json()
+
+        scraped = datetime.fromisoformat(body["data"]["activeTargets"][0]["lastScrape"])
+        assert abs(scraped.timestamp() - time.time()) < 60
+
+    def test_an_exact_name_matcher_picks_that_name_only(self) -> None:
+        mock = MockResponse(url=NAMES_URL, filter_by_match=True, body={"status": "success", "data": ["up", "up_total"]})
+        with _install(mock):
+            body = _get(NAMES_URL, **{"match[]": '{__name__="up"}'}).json()
+
+        assert body["data"] == ["up"]
+
+    def test_a_zero_step_is_refused_like_prometheus(self) -> None:
+        with _install(_rising_series()):
+            response = _get(RANGE_URL, query=_JELLYFIN_CPU, start=1, end=2, step=0)
+
+        assert response.status_code == 400
+
+    def test_now_works_in_a_text_body(self) -> None:
+        with _install(MockResponse(url=f"{PROM}/ready", body="ready at {{now}}")):
+            text = _get(f"{PROM}/ready").text
+
+        assert "{{now}}" not in text
+        assert text.startswith(f"ready at {datetime.now(UTC):%Y-}")
+
+    def test_the_judge_summary_says_how_each_mock_answers(self) -> None:
+        from src.eval.loader import load_eval_cases
+        from src.eval.runner import _summarize_available_data  # pyright: ignore[reportPrivateUsage]
+
+        summary = _summarize_available_data(load_eval_cases(case_ids=["prom-range-query"])[0])
+
+        assert f"query_range when query={_JELLYFIN_CPU} (timestamps fitted to the request's time window)" in summary
+        assert "(only the names matching the search are returned)" in summary
+
+    def test_the_judge_summary_names_the_unmocked_answer(self) -> None:
+        """The judge must know an unmocked request gets a 503, or it reads a true report of one as made up."""
+        from src.eval.loader import load_eval_cases
+        from src.eval.runner import _summarize_available_data  # pyright: ignore[reportPrivateUsage]
+
+        summary = _summarize_available_data(load_eval_cases(case_ids=["prom-search-metrics"])[0])
+
+        assert summary.endswith('HTTP 503 {"error": "unmocked"}')
+
+
+@pytest.mark.integration
+class TestMockOptionValidation:
+    """A case cannot use a mock option on the wrong body, or key a URL on params with no answer for other queries."""
+
+    def test_a_params_mock_cannot_also_carry_a_query_string(self) -> None:
+        with pytest.raises(ValueError, match="query string"):
+            MockResponse(url=f"{QUERY_URL}?query=up", params={"query": "up"})
+
+    def test_relative_times_needs_a_matrix_or_vector_body(self) -> None:
+        with pytest.raises(ValueError, match="relative_times"):
+            MockResponse(url=QUERY_URL, relative_times=True, body={"status": "success", "data": ["up"]})
+
+    def test_filter_by_match_needs_a_list_of_names(self) -> None:
+        with pytest.raises(ValueError, match="filter_by_match"):
+            MockResponse(url=NAMES_URL, filter_by_match=True, body=_empty("vector"))
+
+    def test_a_url_keyed_on_params_needs_a_bare_fallback(self) -> None:
+        with pytest.raises(ValueError, match="bare"):
+            EvalCase(
+                id="no-fallback",
+                description="d",
+                question="q",
+                expected_tools=ExpectedTools(),
+                mocks=[MockResponse(url=RANGE_URL, params={"query": "up"}, body=_matrix((1, "1")))],
+                rubric="1. something",
+            )
+
+
+@pytest.mark.integration
+class TestShippedCasesOnTheirMocks:
+    """Every case's mocks install, and the two #111 cases give their tools realistic answers."""
+
+    def test_every_plain_mock_still_answers_its_own_url(self) -> None:
+        from src.eval.loader import load_eval_cases
+
+        for case in load_eval_cases():
+            plain = [m for m in case.mocks if not (m.params or m.relative_times or m.filter_by_match)]
+            with _install(*case.mocks):
+                for mock in plain:
+                    response = httpx.request(mock.method, mock.url)
+                    assert response.status_code == mock.status, f"{case.id}: {mock.method} {mock.url}"
+                    if not isinstance(mock.body, str) and "{{now}}" not in json.dumps(mock.body):
+                        assert response.json() == mock.body, f"{case.id}: {mock.method} {mock.url}"
+
+    async def test_prom_range_query_gives_a_recent_rising_series(self, mock_settings: Any) -> None:
+        from src.agent.tools.prometheus import prometheus_range_query
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-range-query"])
+        with _install(*case.mocks):
+            single = await prometheus_range_query.ainvoke({"query": "pve_cpu_usage_ratio{hostname='jellyfin'}"})
+            double = await prometheus_range_query.ainvoke({"query": _JELLYFIN_CPU})
+            other = await prometheus_range_query.ainvoke(
+                {"query": 'rate(node_cpu_seconds_total{hostname="jellyfin"}[5m])'}
+            )
+
+        today = datetime.now(UTC).strftime("%Y-%m-%d")
+        for result in (single, double):
+            assert "series count: 1" in result
+            assert "min: 0.1" in result  # about 0.15, give or take the jitter
+            assert "max: 0.4" in result  # about 0.45
+            assert today in result
+            assert "2024" not in result
+        assert "Query returned no results" in other
+
+    async def test_prom_range_query_answers_targets_and_the_current_value(self, mock_settings: Any) -> None:
+        from src.agent.tools.prometheus import prometheus_instant_query
+        from src.agent.tools.prometheus_targets import scrape_targets
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-range-query"])
+        with _install(*case.mocks):
+            targets = await scrape_targets.ainvoke({})
+            current = await prometheus_instant_query.ainvoke({"query": _JELLYFIN_CPU})
+            other = await prometheus_instant_query.ainvoke({"query": "up"})
+
+        assert "0 down" in targets
+        assert "job=pve" in targets
+        assert "s ago)" in targets  # scraped seconds ago, not years
+        assert "=> 0.42" in current
+        assert "Query returned no results" in other
+
+    async def test_prom_search_metrics_finds_different_names_for_different_terms(self, mock_settings: Any) -> None:
+        from src.agent.tools.prometheus import prometheus_search_metrics
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-search-metrics"])
+        with _install(*case.mocks):
+            memory = await prometheus_search_metrics.ainvoke({"search_term": "memory"})
+            swap = await prometheus_search_metrics.ainvoke({"search_term": "Swap"})  # case-sensitive, as in Prometheus
+            cpu = await prometheus_search_metrics.ainvoke({"search_term": "cpu"})
+
+        assert "node_memory_MemAvailable_bytes" in memory
+        assert "container_memory_working_set_bytes" in memory
+        assert "node_cpu_seconds_total" not in memory
+        assert "node_memory_SwapFree_bytes" in swap
+        assert "node_memory_SwapTotal_bytes" in swap
+        assert "container_memory_swap" not in swap
+        assert "node_cpu_seconds_total" in cpu
+        assert "memory" not in cpu.split("\n", 1)[1]

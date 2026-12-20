@@ -6,9 +6,13 @@ Runs on either agent path ``build_agent`` builds: LangGraph (``LLM_PROVIDER=open
 
 import asyncio
 import contextlib
+import copy
+import itertools
 import json
 import logging
 import os
+import random
+import re
 import sys
 import tempfile
 import time
@@ -27,7 +31,7 @@ from src.agent.agent import SREAgent, build_agent
 from src.agent.tools.truenas_fake import FakeTruenas
 from src.config import Settings
 from src.eval.judge import JUDGE_MODELS, judge_answer
-from src.eval.models import EvalCase, EvalResult, JudgeScore, MemorySeed, ToolScore
+from src.eval.models import EvalCase, EvalResult, JudgeScore, MemorySeed, MockResponse, ToolScore
 from src.observability.sdk_metrics import extract_tool_names
 
 logger = logging.getLogger(__name__)
@@ -229,6 +233,159 @@ def _seed_memory_db(db_path: str, seed: MemorySeed) -> None:
         conn.close()
 
 
+# --- Mocks that answer from the request (docs/eval-quality.md, "Mock guidelines" 4-7; #111) ---
+
+_NOW_TOKEN = "{{now}}"
+_MAX_RANGE_POINTS = 11000  # Prometheus refuses a range query over this many points per series
+_JITTER = 0.04  # a fitted series' points move by up to 4% of their value, as real samples wobble
+# A __name__ matcher inside match[]: {__name__=~"..."} or {__name__="..."}, the value a PromQL double-quoted string.
+_NAME_MATCHER = re.compile(r'__name__\s*(=~|=)\s*"((?:[^"\\]|\\.)*)"')
+_PROMQL_ESCAPE = re.compile(r"\\(.)")
+
+
+def _bad_data(message: str) -> httpx.Response:
+    """Prometheus's answer to a request it cannot run."""
+    return httpx.Response(400, json={"status": "error", "errorType": "bad_data", "error": message})
+
+
+def _with_now(value: object, now: str) -> object:
+    """``value`` with every ``{{now}}`` inside its strings replaced by ``now``."""
+    if isinstance(value, str):
+        return value.replace(_NOW_TOKEN, now)
+    if isinstance(value, list):
+        return [_with_now(item, now) for item in value]
+    if isinstance(value, dict):
+        return {key: _with_now(item, now) for key, item in value.items()}
+    return value
+
+
+def _epoch(value: float) -> float | int:
+    """A timestamp as Prometheus writes it: whole seconds as an int, else milliseconds."""
+    return int(value) if float(value).is_integer() else round(value, 3)
+
+
+def _interpolate(knots: list[tuple[float, float]], position: float) -> float:
+    """The value at ``position`` (0..1) on the line through ``knots`` (position, value), sorted by position."""
+    if position <= knots[0][0]:
+        return knots[0][1]
+    for (x0, y0), (x1, y1) in itertools.pairwise(knots):
+        if position <= x1:
+            return y0 if x1 == x0 else y0 + (y1 - y0) * (position - x0) / (x1 - x0)
+    return knots[-1][1]
+
+
+def _fit_series(values: list[Any], start: float, end: float, step: float) -> list[list[object]]:
+    """One point per ``step`` from ``start`` to ``end``, following the shape of ``values`` ([t, "v"] pairs).
+
+    The listed timestamps place each value along the window (first at ``start``, last at ``end``); points between
+    them are interpolated linearly, then moved by up to ``_JITTER`` of their value (seeded, so the same request gets
+    the same series) so the line does not read as ruler-straight. The first and last points keep their listed values.
+    """
+    if not values:
+        return []
+    stamps = [float(point[0]) for point in values]
+    numbers = [float(point[1]) for point in values]
+    span = stamps[-1] - stamps[0]
+    knots = sorted(((t - stamps[0]) / span if span else 0.0, v) for t, v in zip(stamps, numbers, strict=True))
+    count = int((end - start) // step) + 1
+    rng = random.Random(count)  # noqa: S311 - test data, not security
+    points: list[list[object]] = []
+    for i in range(count):
+        t = start + i * step
+        position = (t - start) / (end - start) if end > start else 1.0
+        value = _interpolate(knots, position)
+        if 0 < i < count - 1:
+            value *= 1 + rng.uniform(-_JITTER, _JITTER)
+        points.append([_epoch(t), str(round(value, 6))])
+    return points
+
+
+def _relative_time_response(mock: MockResponse, request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
+    """``body`` (a matrix or vector) with its timestamps moved into the request's own window or time."""
+    data: dict[str, Any] = body["data"]
+    params = request.url.params
+    if data["resultType"] == "vector":
+        try:
+            at = float(params["time"]) if "time" in params else time.time()
+        except ValueError:
+            return _bad_data(f"invalid parameter 'time': {params['time']!r}")
+        for sample in data["result"]:
+            sample["value"] = [_epoch(round(at, 3)), sample["value"][1]]
+        return httpx.Response(mock.status, json=body)
+    try:
+        start, end, step = (float(params[name]) for name in ("start", "end", "step"))
+    except (KeyError, ValueError):
+        return _bad_data("invalid parameter 'start', 'end' or 'step': a range query needs all three as numbers")
+    if step <= 0 or end < start:
+        return _bad_data("zero or negative query resolution step widths, or end before start, are not accepted")
+    if (end - start) / step > _MAX_RANGE_POINTS:
+        return _bad_data(
+            "exceeded maximum resolution of 11,000 points per timeseries. "
+            "Try decreasing the query resolution (?step=XX)"
+        )
+    for series in data["result"]:
+        series["values"] = _fit_series(series["values"], start, end, step)
+    return httpx.Response(mock.status, json=body)
+
+
+def _filtered_names_response(mock: MockResponse, request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
+    """``body`` (label values) holding only the names the request's ``match[]`` selectors pick, as Prometheus does."""
+    selectors = request.url.params.get_list("match[]")
+    if not selectors:
+        return httpx.Response(mock.status, json=body)
+    names: list[str] = body["data"]
+    chosen: set[str] = set()
+    for selector in selectors:
+        matcher = _NAME_MATCHER.search(selector)
+        if matcher is None:
+            return _bad_data(f"the eval mock reads only a __name__ matcher in match[], got {selector!r}")
+        operator, quoted = matcher.groups()
+        value = _PROMQL_ESCAPE.sub(r"\1", quoted)
+        if operator == "=":
+            chosen.update(name for name in names if name == value)
+        else:
+            pattern = re.compile(value)
+            chosen.update(name for name in names if pattern.fullmatch(name))  # Prometheus anchors =~ at both ends
+    body["data"] = [name for name in names if name in chosen]
+    return httpx.Response(mock.status, json=body)
+
+
+def _answer_from_request(mock: MockResponse) -> Callable[[httpx.Request], httpx.Response]:
+    """A respx side effect: a fresh copy of the mock's body, fitted to the request."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body = _with_now(copy.deepcopy(mock.body), now)
+        if isinstance(body, str):
+            return httpx.Response(mock.status, text=body)
+        if isinstance(body, dict) and mock.relative_times:
+            return _relative_time_response(mock, request, body)
+        if isinstance(body, dict) and mock.filter_by_match:
+            return _filtered_names_response(mock, request, body)
+        return httpx.Response(mock.status, json=body)
+
+    return answer
+
+
+def _install_mocks(router: respx.Router, mocks: list[MockResponse]) -> None:
+    """Add a respx route per mock: mocks keyed on ``params`` first, then the rest, each group in the case's order.
+
+    The first matching route wins, so a mock keyed on ``params`` beats the bare URL whatever the listing order.
+    A mock with a fixed body returns it as written; ``relative_times``, ``filter_by_match`` and ``{{now}}`` answer
+    from the request.
+    """
+    for mock in sorted(mocks, key=lambda m: not m.params):
+        method_fn = getattr(router, mock.method.lower())
+        route = method_fn(url=mock.url, params__contains=mock.params) if mock.params else method_fn(url=mock.url)
+        from_request = mock.relative_times or mock.filter_by_match or _NOW_TOKEN in json.dumps(mock.body)
+        if from_request:
+            route.mock(side_effect=_answer_from_request(mock))
+        elif isinstance(mock.body, str):
+            route.mock(return_value=httpx.Response(mock.status, text=mock.body))
+        else:
+            route.mock(return_value=httpx.Response(mock.status, json=mock.body))  # pyright: ignore[reportArgumentType]
+
+
 def _truncated_json(value: object) -> str:
     text = json.dumps(value, indent=None, default=str)
     return text[:2000] + "..." if len(text) > 2000 else text
@@ -240,10 +397,17 @@ def _summarize_available_data(case: EvalCase) -> str:
 
     for mock in case.mocks:
         body = mock.body
+        target = f"{mock.method} {mock.url}"
+        if mock.params:
+            target += " when " + ", ".join(f"{key}={value}" for key, value in mock.params.items())
+        if mock.relative_times:
+            target += " (timestamps fitted to the request's time window)"
+        if mock.filter_by_match:
+            target += " (only the names matching the search are returned)"
         if isinstance(body, str):
-            parts.append(f"- {mock.method} {mock.url}: {body[:200]}")
+            parts.append(f"- {target}: {body[:200]}")
         else:
-            parts.append(f"- {mock.method} {mock.url}: {_truncated_json(body)}")
+            parts.append(f"- {target}: {_truncated_json(body)}")
 
     for method, result in case.truenas.items():
         parts.append(f"- TrueNAS {method}: {_truncated_json(result)}")
@@ -267,7 +431,9 @@ def _summarize_available_data(case: EvalCase) -> str:
                 preview = rpt.report_markdown[:300].replace("\n", " ")
                 parts.append(f"- Archived report: {preview}...")
 
-    return "\n".join(parts) if parts else "No mock data configured for this case."
+    # The catch-all in run_eval_case: without this line the judge reads a true report of that failure as made up.
+    parts.append('- Any other HTTP request (a URL or query no mock above answers): HTTP 503 {"error": "unmocked"}')
+    return "\n".join(parts)
 
 
 def _extract_tool_calls(messages: list[Any]) -> list[str]:
@@ -394,16 +560,7 @@ async def run_eval_case(
             FakeTruenas(answers=case.truenas).installed(),
             respx.mock(assert_all_called=False) as router,
         ):
-            for mock_def in case.mocks:
-                method_fn = getattr(router, mock_def.method.lower())
-                if isinstance(mock_def.body, str):
-                    response = httpx.Response(mock_def.status, text=mock_def.body)
-                else:
-                    response = httpx.Response(
-                        mock_def.status,
-                        json=mock_def.body,  # pyright: ignore[reportArgumentType]
-                    )
-                method_fn(url=mock_def.url).mock(return_value=response)
+            _install_mocks(router, case.mocks)
             # Let real LLM traffic pass through (evals use a real LLM)
             router.route(host="api.openai.com").pass_through()
             router.route(host="api.anthropic.com").pass_through()

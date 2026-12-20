@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -14,6 +15,7 @@ from src.agent.tools.containers import (
     Sample,
     build_report,
     format_report,
+    guest_query,
 )
 
 NOW = datetime(2026, 11, 11, 12, 0, 0, tzinfo=UTC)
@@ -196,3 +198,84 @@ class TestFormat:
         text = format_report(report, only_problems=False, now=NOW)
         assert "PROBLEM (not running, outdated image) media vm/app: exited" in text
         assert "1.0 -> 1.1 available" in text
+
+
+def _empty_report(name: str | None = "minecraft", host: str | None = None, **kwargs: object) -> ContainerReport:
+    fields: dict[str, object] = {
+        "containers": [],
+        "known_hosts": ["infra vm", "media vm"],
+        "unknown_host": False,
+        "unavailable": {},
+        "exporter": ExporterStatus(1.0, NOW_TS - 20, False, []),
+        "host_filter": host,
+        "name_filter": name,
+    }
+    fields.update(kwargs)
+    return ContainerReport(**fields)  # type: ignore[arg-type]
+
+
+def _guest(name: str, ident: str = "lxc/118", **extra: str) -> Sample:
+    return ({"id": ident, "name": name, "node": "proxmox", "type": ident.split("/")[0], **extra}, 1.0)
+
+
+class TestGuestLookup:
+    def test_query_is_case_insensitive_substring(self) -> None:
+        assert guest_query("minecraft") == 'pve_guest_info{name=~"(?i).*minecraft.*"}'
+
+    def test_query_escapes_regex_and_quotes(self) -> None:
+        assert guest_query('mc.server(1)"') == r'pve_guest_info{name=~"(?i).*mc\\.server\\(1\\)\".*"}'
+
+    def test_needs_lookup_only_on_an_empty_name_match(self) -> None:
+        assert _empty_report().needs_guest_lookup is True
+        assert _empty_report(host="media").needs_guest_lookup is True
+        assert _empty_report(name=None).needs_guest_lookup is False
+        assert _empty_report(containers=[_record("minecraft")]).needs_guest_lookup is False
+        assert _empty_report(unknown_host=True, host="nope").needs_guest_lookup is False
+        assert _empty_report(known_hosts=[]).needs_guest_lookup is False  # no exporter data: coverage unknown
+        assert _empty_report(host="media", name_elsewhere=["infra vm"]).needs_guest_lookup is False
+
+    def test_build_report_lists_hosts_where_the_name_matches_outside_the_host_filter(self) -> None:
+        state = [(_exporter_labels("infra vm", "grafana"), 1.0), (_exporter_labels("media vm", "jellyfin"), 1.0)]
+        report = build_report(_results(state=state), "media", "graf", NOW)
+        assert report.containers == []
+        assert report.name_elsewhere == ["infra vm"]
+        assert build_report(_results(state=state), None, "graf", NOW).name_elsewhere == []
+
+    def test_without_lookup_result_the_old_output_stands(self) -> None:
+        lines = format_report(_empty_report(), only_problems=False, now=NOW).splitlines()
+        assert lines[0] == "No containers match name 'minecraft'."
+        assert lines[1].startswith("Exporter: up")
+
+    def test_guest_on_a_covered_host_points_to_the_host_filter(self) -> None:
+        text = format_report(_empty_report(name="media"), False, NOW, guests=[_guest("media", "qemu/101")])
+        assert (
+            "Proxmox guest 'media' (qemu 101 on node proxmox) is the covered host 'media vm'; "
+            "filter with host='media vm' to list its containers."
+        ) in text
+        assert "no container-status coverage" not in text
+        assert "Covered hosts: infra vm, media vm." in text
+
+    def test_several_guests_named_on_one_line(self) -> None:
+        guests = [_guest("minecraft-test", "lxc/119"), _guest("minecraft", "lxc/118"), _guest("minecraft", "lxc/118")]
+        text = format_report(_empty_report(name="mine"), False, NOW, guests=guests)
+        assert (
+            "Proxmox guests 'minecraft' (lxc 118 on node proxmox), 'minecraft-test' (lxc 119 on node proxmox) "
+            "exist but have no container-status coverage: only hosts with a Portainer agent are covered."
+        ) in text
+
+    def test_guest_list_capped(self) -> None:
+        guests = [_guest(f"game{i:02d}", f"lxc/{200 + i}") for i in range(13)]
+        text = format_report(_empty_report(name="game"), False, NOW, guests=guests)
+        assert "'game09'" in text
+        assert "'game10'" not in text
+        assert "(3 more Proxmox guests match; see proxmox_list_guests.)" in text
+
+    def test_guest_with_only_a_name_label(self) -> None:
+        text = format_report(_empty_report(), False, NOW, guests=[({"name": "minecraft"}, 1.0)])
+        assert "Proxmox guest 'minecraft' exists but has no container-status coverage" in text
+
+    def test_lookup_failure_line(self) -> None:
+        failure = httpx.ConnectError("Connection refused")
+        lines = format_report(_empty_report(), False, NOW, guests=failure).splitlines()
+        assert lines[1] == "Proxmox guest lookup failed: cannot connect to Prometheus: Connection refused"
+        assert lines[2] == "Covered hosts: infra vm, media vm."

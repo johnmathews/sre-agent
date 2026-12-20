@@ -8,7 +8,9 @@ host to ``exported_hostname`` (``"media vm"``, ``"jellyfin lxc"``). So this modu
 ``(host_key(hostname), name)`` to that key.
 
 ``collect_containers`` returns structured records for other tools (``service_health``);
-``container_status`` formats them for clients.
+``container_status`` formats them for clients. When a name filter matches no container anywhere,
+``container_status`` also looks the name up in ``pve_guest_info``, so the answer says whether a
+Proxmox guest by that name exists outside the exporter's coverage.
 """
 
 import asyncio
@@ -22,11 +24,12 @@ from langchain_core.tools import ToolException, tool  # pyright: ignore[reportUn
 from pydantic import BaseModel, Field
 
 from src.agent.tools import prometheus
-from src.agent.tools._common import format_age, format_utc, host_key
+from src.agent.tools._common import format_age, format_utc, host_key, promql_string, regex_literal
 
 logger = logging.getLogger(__name__)
 
 MAX_CONTAINERS_SHOWN = 150
+MAX_GUESTS_SHOWN = 10
 STALE_AFTER_SECONDS = 300  # the exporter collects every 30s; 5 minutes without one means it is stuck
 DEFAULT_RESTART_WINDOW_SECONDS = 86400  # container_status always reports restarts over 24h
 
@@ -176,6 +179,8 @@ class ContainerReport:
     - ``unavailable``: failed sources, ``{source key: reason}``; keys are those of ``QUERIES``.
     - ``exporter``: whether the data is current.
     - ``restart_window_seconds``: the window ``ContainerRecord.restarts_in_window`` counts over.
+    - ``name_elsewhere``: with both filters, the hosts outside the host filter that have a container
+      matching the name filter, sorted.
     """
 
     containers: list[ContainerRecord]
@@ -186,7 +191,23 @@ class ContainerReport:
     host_filter: str | None = None
     name_filter: str | None = None
     restart_window_seconds: int = DEFAULT_RESTART_WINDOW_SECONDS
+    name_elsewhere: list[str] = field(default_factory=list)
     problem_count: int = field(init=False)
+
+    @property
+    def needs_guest_lookup(self) -> bool:
+        """True when the name filter matches no container on any known host.
+
+        Then ``container_status`` runs ``guest_query``. Not on an unknown host, not without exporter
+        data (coverage is unknown then), and not when the name matches on a host outside the host filter.
+        """
+        return (
+            bool(self.name_filter)
+            and not self.containers
+            and bool(self.known_hosts)
+            and not self.unknown_host
+            and not self.name_elsewhere
+        )
 
     def __post_init__(self) -> None:
         self.problem_count = sum(1 for record in self.containers if record.problems)
@@ -341,6 +362,13 @@ def build_report(
         if (wanted_host is None or key[0] == wanted_host) and (needle is None or needle in record.name.lower())
     ]
     matching.sort(key=lambda r: (not r.problems, r.host, r.name))
+    name_elsewhere = (
+        sorted(
+            {record.host for key, record in records.items() if key[0] != wanted_host and needle in record.name.lower()}
+        )
+        if wanted_host is not None and needle is not None
+        else []
+    )
 
     return ContainerReport(
         containers=matching,
@@ -350,6 +378,7 @@ def build_report(
         exporter=_exporter_status(results, unavailable, now),
         host_filter=host,
         name_filter=name,
+        name_elsewhere=name_elsewhere,
     )
 
 
@@ -431,8 +460,83 @@ def _scope(report: ContainerReport) -> str:
     return " and ".join(parts)
 
 
-def format_report(report: ContainerReport, only_problems: bool, now: datetime) -> str:
-    """Render a report: summary, exporter state, failed sources, then one line per container, problems first."""
+def guest_query(name: str) -> str:
+    """The instant query for Proxmox guests whose name contains ``name``, case-insensitively.
+
+    ``guest_query("minecraft")`` is ``pve_guest_info{name=~"(?i).*minecraft.*"}``. Regex characters in
+    ``name`` match only themselves.
+    """
+    return "pve_guest_info{name=~" + promql_string(f"(?i).*{regex_literal(name)}.*") + "}"
+
+
+def _guest_label(labels: dict[str, str]) -> str:
+    """``'minecraft' (lxc 118 on node proxmox, running)`` from the labels present; no parentheses without any."""
+    ident = labels.get("id", "")
+    kind = labels.get("type") or (ident.split("/", 1)[0] if "/" in ident else "")
+    vmid = ident.split("/", 1)[1] if "/" in ident else ident
+    where = " ".join(part for part in (kind, vmid) if part)
+    if node := labels.get("node"):
+        where = f"{where} on node {node}" if where else f"node {node}"
+    details = ", ".join(part for part in (where, labels.get("status", "")) if part)
+    name = f"'{labels.get('name', '')}'"
+    return f"{name} ({details})" if details else name
+
+
+def _guest_lines(report: ContainerReport, guests: list[Sample]) -> list[str]:
+    """What the ``pve_guest_info`` lookup found, for a name filter that matches no container."""
+    unique: dict[tuple[str, str, str], dict[str, str]] = {}
+    for labels, _ in guests:
+        unique.setdefault((labels.get("name", ""), labels.get("id", ""), labels.get("node", "")), labels)
+    found = [unique[key] for key in sorted(unique)]
+    if not found:
+        return [
+            f"No Proxmox guest name contains '{report.name_filter}' either; try truenas_apps or proxmox_list_guests."
+        ]
+
+    shown = found[:MAX_GUESTS_SHOWN]
+    covered = {host_key(host): host for host in report.known_hosts}
+    lines: list[str] = []
+    uncovered: list[str] = []
+    for labels in shown:
+        host = covered.get(host_key(labels.get("name", "")))
+        if host is None:
+            uncovered.append(_guest_label(labels))
+        else:
+            lines.append(
+                f"Proxmox guest {_guest_label(labels)} is the covered host '{host}'; "
+                f"filter with host='{host}' to list its containers."
+            )
+    reason = "no container-status coverage: only hosts with a Portainer agent are covered."
+    if len(uncovered) == 1:
+        lines.append(f"Proxmox guest {uncovered[0]} exists but has {reason}")
+    elif uncovered:
+        lines.append(f"Proxmox guests {', '.join(uncovered)} exist but have {reason}")
+    if len(found) > len(shown):
+        lines.append(f"({len(found) - len(shown)} more Proxmox guests match; see proxmox_list_guests.)")
+    return lines
+
+
+def _no_match_lines(report: ContainerReport, guests: list[Sample] | BaseException | None) -> list[str]:
+    """The lines after 'No containers match ...': where the name does match, or what the guest lookup found."""
+    if report.name_elsewhere:
+        return [f"Name '{report.name_filter}' matches containers on other hosts: {', '.join(report.name_elsewhere)}."]
+    if guests is None:
+        return []
+    covered_hosts = f"Covered hosts: {', '.join(report.known_hosts)}."
+    if isinstance(guests, BaseException):
+        return [f"Proxmox guest lookup failed: {_failure_reason(guests)}", covered_hosts]
+    return [*_guest_lines(report, guests), covered_hosts]
+
+
+def format_report(
+    report: ContainerReport, only_problems: bool, now: datetime, guests: list[Sample] | BaseException | None = None
+) -> str:
+    """Render a report: summary, exporter state, failed sources, then one line per container, problems first.
+
+    When no container matches, the summary is followed by the hosts where the name does match (with a host
+    filter), or by what the ``guest_query`` lookup found: ``guests`` is its samples, or the exception it
+    raised, or ``None`` when no lookup ran.
+    """
     scope = _scope(report)
     total = len(report.containers)
     shown = [r for r in report.containers if r.problems] if only_problems else report.containers
@@ -450,7 +554,10 @@ def format_report(report: ContainerReport, only_problems: bool, now: datetime) -
     else:
         summary = _containers(total) + (f" ({scope})" if scope else "") + f", {report.problem_count} with problems."
 
-    lines = [summary, _exporter_line(report.exporter, now)]
+    lines = [summary]
+    if total == 0 and not report.unknown_host and report.known_hosts:
+        lines.extend(_no_match_lines(report, guests))
+    lines.append(_exporter_line(report.exporter, now))
     lines.extend(f"{SOURCE_LABELS[key]}: unavailable: {reason}" for key, reason in report.unavailable.items())
     if report.unknown_host:
         return "\n".join(lines)
@@ -469,7 +576,8 @@ TOOL_DESCRIPTION = (
     "Filter with host (e.g. 'media', 'jellyfin'; 'media vm' works too) and/or name (substring of the container "
     "name). only_problems=true lists only containers that are not running, unhealthy, restarted in 24h or "
     "outdated. An unknown host lists the known hosts. If a data source fails its line says 'unavailable' and the "
-    "rest still prints; a stale exporter is flagged."
+    "rest still prints; a stale exporter is flagged. When name matches no container, the output names any Proxmox "
+    "guest with that name, says whether it is a covered host, and lists the covered hosts."
 )
 
 
@@ -484,7 +592,19 @@ async def container_status(host: str | None = None, name: str | None = None, onl
             f"{SOURCE_LABELS[key]}: unavailable: {reason}" for key, reason in report.unavailable.items()
         )
         raise ToolException(f"Cannot list containers. {failures}")
-    return format_report(report, only_problems, now)
+    guests: list[Sample] | BaseException | None = None
+    if name and report.needs_guest_lookup:
+        guests = await _lookup_guests(name)
+    return format_report(report, only_problems, now, guests)
+
+
+async def _lookup_guests(name: str) -> list[Sample] | BaseException:
+    """The ``guest_query`` samples, or the expected error it raised (logged at WARNING); others propagate."""
+    try:
+        return await _fetch(guest_query(name))
+    except _EXPECTED_ERRORS as exc:
+        logger.warning("container_status Proxmox guest lookup for %r failed: %s", name, _failure_reason(exc))
+        return exc
 
 
 container_status.description = TOOL_DESCRIPTION

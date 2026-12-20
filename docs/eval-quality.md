@@ -69,9 +69,9 @@ Mock rule 4 (an exact `?query=` URL beats the bare URL) could not have helped: t
 
 The cases now:
 
-- `prom-range-query` keys the range and instant mocks on the jellyfin CPU query, in both quote styles; the range
-  series fits the request's window and still rises from 15% to 42% over the hour, with a 45% peak, so the rubric is
-  unchanged. Any other query gets an empty result. A filtering label-values mock lists the metric names the
+- `prom-range-query` keys the range and instant mocks on the jellyfin CPU query, in both quote styles (a regex
+  since the follow-up below); the range series fits the request's window and still rises from 15% to 42% over the
+  hour, with a 45% peak, so the rubric is unchanged. Any other query gets an empty result. A filtering label-values mock lists the metric names the
   case can answer, and a `/api/v1/targets` mock shows the `pve` and `prometheus` jobs up, scraped `{{now}}`.
 - `prom-search-metrics` filters a list of 44 metric names (node_exporter, cadvisor, pve, process and Go runtime),
   21 with `memory` in the name and 23 with `mem`, so "memory", "mem" and "Swap" each find a different, plausible
@@ -89,6 +89,37 @@ The cases now:
   case, so a true report of an unmocked failure no longer reads as fabricated.
 
 No paid run in this change. The comparison is to be run again on these mocks, separately.
+
+#### 2026-12-21 follow-up: prom-range-query answers the query variants models send
+
+The first re-run on these mocks failed `prom-range-query` on Opus 4.6. The case matched exact query text, and 4.6
+sent none of the listed spellings: range `pve_cpu_usage_ratio{name="jellyfin"}` and
+`1 - avg(rate(node_cpu_seconds_total{hostname="jellyfin", mode="idle"}[5m]))`; instant
+`node_cpu_seconds_total{hostname="jellyfin", mode="idle", cpu="0"}`, `pve_cpu_usage_ratio{name="jellyfin"}`,
+`{name=~".*jellyfin.*"}`, the bare `pve_cpu_usage_ratio`, `pve_guest_info` and `pve_up`; `scrape_targets` with
+`job='node_exporter'`; and `container_status host='jellyfin'`. Every query got an empty result, even the bare
+metric, which a real Prometheus answers, and the targets showed only `pve` and `prometheus`. 4.6 answered "monitoring
+is severely degraded", and the judge failed it for contradicting the mock data. The mocks were now unrealistic the
+other way.
+
+Changes:
+
+- `params` values are regular expressions (`re.search`) instead of exact text (mock rule 4). The runner matches them
+  with a respx pattern of its own (`_ParamsRegex` in `src/eval/runner.py`), because respx keeps one route per
+  distinct pattern. The judge's summary says "when query matches the regular expression ...".
+- `prom-range-query` keys the range and instant mocks on `\bpve_cpu_usage_ratio\b` (labels `__name__`, `hostname`,
+  `name`, `id: qemu/105`) and `\bnode_cpu_seconds_total\b` (node_exporter's view: `hostname`, `instance`, `job`,
+  no `__name__`, as after `rate()`). Both give the same 15% to 42% shape with the 45% peak, so the rubric is
+  unchanged. Instant `pve_guest_info` and `pve_up` show the jellyfin guest (`qemu/105` on node `proxmox`) with value
+  1. The targets add a `node_exporter` job with `jellyfin:9100` up, and the metric list and metadata add
+  `node_cpu_seconds_total`. Any other query still gets an empty result.
+- `tests/test_eval_integration.py::TestPromRangeQueryAnswersTheVariantsModelsSend` runs each query above through the
+  case's mocks and the real tools, and `up{job="nope"}` and `pve_uptime_seconds` still get no results.
+
+Still simplified: a raw counter query such as `node_cpu_seconds_total{cpu="0", mode="idle"}` gets the 0.42 ratio,
+not a counter value. A query for another guest's CPU, such as `{name="plex"}`, also gets jellyfin's series.
+`container_status` still reports no container-status series and a STALE exporter: the case has no container-status
+job, and the bare `/api/v1/query` mock answers its queries. No paid run in this change.
 
 ### 2026-12-20: service-location-not-guessed, and a grounding rule in the prompt
 
@@ -274,15 +305,20 @@ Lessons learned from debugging these failures:
    `sharing.nfs.query` and `sharing.smb.query` (and `smb.status` with `include_sessions`). The tools' own calls
    are in `src/agent/tools/truenas.py`. The case also needs `required_services: [truenas]`.
 4. **Answer each Prometheus query on its own with `params:`**, never with one body for every query. A mock with
-   `params: {query: "<exact PromQL>"}` matches a request that carries those parameters with those values and
-   ignores the rest, so it works on `/api/v1/query_range`, where the tool always adds `start`, `end` and `step`,
-   and on an instant query with `time`. A URL with `?query=...` in it matches only a request with exactly those
-   parameters and nothing else: it never matches a range query (#111). The runner installs `params` mocks before
-   the others, whatever order the case lists them in. A case that keys a URL on `params` must also list the bare
-   URL with the same method (the loader refuses it otherwise): that mock answers every other query, so give it an
-   empty result (`result: []`). The match is exact text, so list each spelling the agent is likely to send, for
-   example both quote styles of `{hostname='jellyfin'}` (`prom-range-query` does this). The older
-   `?query=` URLs in `service-location-not-guessed` still work, because its tools send `query` alone.
+   `params: {query: '<regex>'}` matches a request whose `query` parameter the regular expression finds
+   (`re.search`, case-sensitive, anywhere in the value unless anchored with `^` or `$`) and ignores the other
+   parameters, so it works on `/api/v1/query_range`, where the tool always adds `start`, `end` and `step`, and on
+   an instant query with `time`. Key on the metric name with word boundaries, not on one spelling of the query:
+   `'\bpve_cpu_usage_ratio\b'` answers `pve_cpu_usage_ratio{name="jellyfin"}`, `{name=~".*jellyfin.*"}`, the
+   bare metric and `avg_over_time(...)` alike, and leaves `pve_cpu_usage_ratio_total` out. Models do not send the
+   query in the tool description (#111, 2026-12-21 below). Escape PromQL's `(`, `[`, `.`, `|`, `*` and `+` to match
+   them as text; a value that does not compile fails to load. A URL with `?query=...` in it matches only a request
+   with exactly those parameters and nothing else: it never matches a range query. The runner installs `params`
+   mocks before the others, and among them the first in the case's order that matches answers, so list a narrower
+   regex before a wider one. A case that keys a URL on `params` must also list the bare URL with the same method
+   (the loader refuses it otherwise): that mock answers every other query, so give it an empty result
+   (`result: []`). The older `?query=` URLs in `service-location-not-guessed` still work, because its tools send
+   `query` alone.
 5. **Make time series fit the request's window with `relative_times: true`.** On a matrix body each series'
    values are spread over the request's own `start` to `end`, one point per `step`, interpolated linearly
    between the listed values and moved by up to 4% of their value (seeded, so a repeated request gets the same

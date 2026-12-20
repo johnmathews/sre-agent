@@ -1,5 +1,6 @@
 """Pydantic models for eval cases, scores, and results."""
 
+import re
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -20,8 +21,10 @@ class MockResponse(BaseModel):
     status: int = 200
     body: list[dict[str, object]] | dict[str, object] | str = Field(default_factory=dict)
     params: dict[str, str] = Field(default_factory=dict)
-    """Match only requests whose query string has these parameters with these values; others (``start``, ``end``,
-    ``step``, ``time``) are ignored. Installed before mocks without ``params``."""
+    """Match only requests whose query string has each of these parameters with a value the regular expression
+    finds (``re.search``, case-sensitive: anywhere in the value unless anchored); other parameters (``start``,
+    ``end``, ``step``, ``time``) are ignored. Installed before mocks without ``params``; among them the first in the
+    case's order that matches wins."""
     relative_times: bool = False
     """Matrix body: spread each series' values over the request's ``start``..``end``, one point per ``step``
     (the listed timestamps give relative positions). Vector body: stamp samples with the request's ``time`` or now."""
@@ -32,6 +35,12 @@ class MockResponse(BaseModel):
     def _options_fit_the_body(self) -> Self:
         if self.params and "?" in self.url:
             raise ValueError(f"{self.url}: a mock with params cannot also have a query string in its url")
+        for key, pattern in self.params.items():
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                message = f"{self.url}: params {key}={pattern!r} is not a valid regular expression: {exc}"
+                raise ValueError(message) from exc
         if self.relative_times and self.filter_by_match:
             raise ValueError(f"{self.url}: relative_times and filter_by_match cannot both be set")
         data = self.body.get("data") if isinstance(self.body, dict) else None

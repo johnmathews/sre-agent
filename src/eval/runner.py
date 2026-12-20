@@ -367,16 +367,39 @@ def _answer_from_request(mock: MockResponse) -> Callable[[httpx.Request], httpx.
     return answer
 
 
+class _ParamsRegex(respx.patterns.Pattern):
+    """Matches a request when, for each ``params`` key, the regex finds a value of that query parameter.
+
+    A pattern of its own, not a side effect: respx keeps one route per distinct pattern, so routes on the same URL
+    must differ in their pattern to coexist.
+    """
+
+    key = "eval_params_regex"
+    lookups = (respx.patterns.Lookup.REGEX,)
+
+    def clean(self, value: dict[str, str]) -> tuple[tuple[str, re.Pattern[str]], ...]:
+        return tuple((key, re.compile(pattern)) for key, pattern in sorted(value.items()))
+
+    def parse(self, request: httpx.Request) -> httpx.QueryParams:
+        return request.url.params
+
+    def _regex(self, value: httpx.QueryParams) -> respx.patterns.Match:  # type: ignore[override]
+        found = all(any(pattern.search(v) for v in value.get_list(key)) for key, pattern in self.value)
+        return respx.patterns.Match(found)
+
+
 def _install_mocks(router: respx.Router, mocks: list[MockResponse]) -> None:
     """Add a respx route per mock: mocks keyed on ``params`` first, then the rest, each group in the case's order.
 
-    The first matching route wins, so a mock keyed on ``params`` beats the bare URL whatever the listing order.
-    A mock with a fixed body returns it as written; ``relative_times``, ``filter_by_match`` and ``{{now}}`` answer
-    from the request.
+    The first matching route wins, so a mock keyed on ``params`` beats the bare URL whatever the listing order, and
+    of two ``params`` mocks whose regexes both match, the one listed first answers. A mock with a fixed body returns
+    it as written; ``relative_times``, ``filter_by_match`` and ``{{now}}`` answer from the request.
     """
     for mock in sorted(mocks, key=lambda m: not m.params):
-        method_fn = getattr(router, mock.method.lower())
-        route = method_fn(url=mock.url, params__contains=mock.params) if mock.params else method_fn(url=mock.url)
+        pattern = respx.patterns.M(method=mock.method.upper(), url=mock.url)
+        if mock.params:
+            pattern &= _ParamsRegex(mock.params)
+        route = router.route(pattern)
         from_request = mock.relative_times or mock.filter_by_match or _NOW_TOKEN in json.dumps(mock.body)
         if from_request:
             route.mock(side_effect=_answer_from_request(mock))
@@ -399,7 +422,9 @@ def _summarize_available_data(case: EvalCase) -> str:
         body = mock.body
         target = f"{mock.method} {mock.url}"
         if mock.params:
-            target += " when " + ", ".join(f"{key}={value}" for key, value in mock.params.items())
+            target += " when " + " and ".join(
+                f"{key} matches the regular expression {value}" for key, value in mock.params.items()
+            )
         if mock.relative_times:
             target += " (timestamps fitted to the request's time window)"
         if mock.filter_by_match:

@@ -118,5 +118,7 @@ class TestToolDescription:
         (tmp_path / "a.md").write_text("# A\n")
         assert "runbooks/" not in tool_description([tmp_path])
 
-    def test_the_tool_carries_the_description_of_its_source_dirs(self) -> None:
+    def test_the_tool_carries_the_description_of_its_source_dirs(self, request: pytest.FixtureRequest) -> None:
+        if request.config.getoption("--run-e2e"):
+            pytest.skip("with --run-e2e the description is built from .env at import, but each test runs without it")
         assert runbook_search.description == tool_description(runbooks.source_dirs())

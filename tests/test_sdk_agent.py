@@ -537,18 +537,21 @@ class TestSdkCallLines:
     async def test_one_sdk_call_line_per_api_call(
         self, mock_settings: Any, path: str, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Each distinct API call (message_id) writes one sdk_call line with its four token counts."""
+        """Each distinct API call (message_id) writes one sdk_call line with its token counts.
+
+        The run has no StreamEvents, so no final output count exists: output is "-" (tests/test_sdk_metrics.py).
+        """
         caplog.set_level(logging.INFO, logger=_SDK_LOGGER)
         with _sdk_patches(_docs_run_query, _options()):
             await _run(path, _options())
 
         lines = [r.getMessage() for r in caplog.records if r.name == _SDK_LOGGER]
         calls = [line for line in lines if line.startswith("sdk_call ")]
-        pattern = r"sdk_call n={} model=claude-test input=4 cache_read=1000 cache_creation={} output={} elapsed_ms=\d+$"
+        pattern = r"sdk_call n={} model=claude-test input=4 cache_read=1000 cache_creation={} output=- elapsed_ms=\d+$"
         assert len(calls) == 3
-        assert re.match(pattern.format(1, 50000, 30), calls[0]), calls[0]
-        assert re.match(pattern.format(2, 800, 20), calls[1]), calls[1]
-        assert re.match(pattern.format(3, 300, 150), calls[2]), calls[2]
+        assert re.match(pattern.format(1, 50000), calls[0]), calls[0]
+        assert re.match(pattern.format(2, 800), calls[1]), calls[1]
+        assert re.match(pattern.format(3, 300), calls[2]), calls[2]
         [summary] = [line for line in lines if line.startswith("sdk_request ")]
         assert re.match(r"sdk_request calls=3 elapsed_ms=\d+ first_message_ms=\d+$", summary), summary
         assert "Let me look" not in caplog.text

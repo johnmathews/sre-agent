@@ -123,12 +123,21 @@ _USAGE_KEYS = (
 )
 
 
-def format_sdk_call_line(n: int, model: str, usage: Mapping[str, Any] | None, elapsed_ms: int) -> str:
+def format_sdk_call_line(
+    n: int, model: str, usage: Mapping[str, Any] | None, elapsed_ms: int, *, output_known: bool = True
+) -> str:
     """``sdk_call n=… model=… input=… cache_read=… cache_creation=… output=… elapsed_ms=…`` for one API call.
 
-    A key missing from ``usage`` counts as 0; no usage at all shows each count as ``-``.
+    A key missing from ``usage`` counts as 0; no usage at all shows each count as ``-``. ``output_known=False`` shows
+    ``output=-``: the call's final output count is not known, only the start-of-message placeholder.
     """
-    counts = " ".join(f"{label}={'-' if usage is None else int(usage.get(key) or 0)}" for label, key in _USAGE_KEYS)
+
+    def value(label: str, key: str) -> str:
+        if usage is None or (label == "output" and not output_known):
+            return "-"
+        return str(int(usage.get(key) or 0))
+
+    counts = " ".join(f"{label}={value(label, key)}" for label, key in _USAGE_KEYS)
     return f"sdk_call n={n} model={model} {counts} elapsed_ms={elapsed_ms}"
 
 
@@ -193,13 +202,21 @@ class SdkRequestTrace:
     - One ``sdk_init`` line from the CLI's init ``SystemMessage``: how many tools the model sees, the MCP servers
       and their status, and the skill and plugin counts. It shows the CLI isolation (``src/agent/sdk_isolation.py``)
       holding in production.
-    - One ``sdk_call`` line per API call, from ``AssistantMessage.usage``. The CLI splits one API response into one
-      ``AssistantMessage`` per content block, all with the same ``message_id``, so they are folded into one call: its
-      usage is the last block's (the most complete ``output`` count) and ``elapsed_ms`` is when that block arrived,
-      counted from the trace's creation. A message with no ``message_id`` is a call of its own. A call's line is
-      written when a message from another call arrives, or at ``finish()``. A ``StreamEvent`` (the partial-message
-      events ``include_partial_messages`` adds, which arrive between the blocks of one response) is ignored: it
-      neither opens nor closes a call.
+    - One ``sdk_call`` line per API call, keyed on its message id. The CLI splits one API response into one
+      ``AssistantMessage`` per content block, all with the response's ``message_id``. It runs a tool as soon as that
+      tool's block is complete, so the tool's result (a ``UserMessage``), a ``RateLimitEvent`` or a status
+      ``SystemMessage`` can arrive between two blocks of one response. None of them closes a call: a call's line is
+      written when an ``AssistantMessage`` with another ``message_id`` arrives, or at ``finish()``. A message with no
+      ``message_id`` is a call of its own. ``elapsed_ms`` is when the call's last block arrived, counted from the
+      trace's creation.
+    - The counts: every block carries the start-of-message usage, so ``input`` and the cache counts come from the
+      blocks, but their ``output_tokens`` is a placeholder. With ``include_partial_messages`` (``stream_sdk_agent``)
+      the raw stream events come too: ``message_start`` names the call being streamed, and that call's
+      ``message_delta`` carries the final, cumulative usage, whose four token counts replace the blocks'. A streamed
+      call without a ``message_delta`` with usage (a cut-off stream) keeps the blocks' counts. A call that saw no
+      stream event (``invoke_sdk_agent``, the demo) logs ``output=-``: no final count exists. The request's total is
+      in ``ResultMessage.usage``, which ``record_sdk_metrics`` counts. Every other stream event is ignored.
+    - Messages from a subagent (``parent_tool_use_id`` set) neither open nor close a call. The agent has no subagents.
     - One ``sdk_request`` line at ``finish()``: the number of calls, the elapsed time and the time to the first
       assistant message.
     - The standard ``tool_call`` line and tool metrics (``observe_tool_call``) for each documentation-MCP tool use
@@ -216,6 +233,9 @@ class SdkRequestTrace:
         self._first_ms: int | None = None
         self._open_id: str | None = None
         self._open: _Call | None = None
+        # Calls named by a message_start, by message id: the final token counts their message_delta gave, once it came
+        self._streaming_id: str | None = None
+        self._streamed: dict[str, dict[str, int]] = {}
         self._docs: dict[str, _DocsUse] = {}
         self._finished = False
 
@@ -226,17 +246,16 @@ class SdkRequestTrace:
         """Take one message from the SDK stream, in order."""
         try:
             if isinstance(msg, StreamEvent):
-                return
-            if isinstance(msg, AssistantMessage):
+                if msg.parent_tool_use_id is None:
+                    self._on_stream_event(msg.event)
+            elif isinstance(msg, AssistantMessage):
                 self._on_assistant(msg)
-            else:
-                if isinstance(msg, SystemMessage) and msg.subtype == "init":
-                    logger.info(format_sdk_init_line(msg.data))
-                self._close_call()
-                if isinstance(msg, UserMessage) and isinstance(msg.content, list):
-                    for block in msg.content:
-                        if isinstance(block, ToolResultBlock):
-                            self._on_tool_result(block)
+            elif isinstance(msg, SystemMessage) and msg.subtype == "init":
+                logger.info(format_sdk_init_line(msg.data))
+            elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
+                for block in msg.content:
+                    if isinstance(block, ToolResultBlock):
+                        self._on_tool_result(block)
         except Exception:
             logger.warning("Failed to trace an SDK message", exc_info=True)
 
@@ -257,7 +276,29 @@ class SdkRequestTrace:
         except Exception:
             logger.warning("Failed to finish the SDK request trace", exc_info=True)
 
+    def _on_stream_event(self, event: Mapping[str, Any]) -> None:
+        """``message_start`` names the call being streamed; its ``message_delta`` gives the final token counts."""
+        kind = event.get("type")
+        if kind == "message_start":
+            self._streaming_id = event["message"]["id"]
+            self._streamed[self._streaming_id] = {}
+        elif kind == "message_delta" and self._streaming_id in self._streamed:
+            usage = event.get("usage")
+            if not isinstance(usage, Mapping):
+                return
+            final = self._streamed[self._streaming_id]
+            for _label, key in _USAGE_KEYS:
+                count = usage.get(key)
+                if isinstance(count, int):
+                    final[key] = count
+
     def _on_assistant(self, msg: AssistantMessage) -> None:
+        for block in msg.content:
+            if isinstance(block, ToolUseBlock) and block.name.startswith(DOCS_PREFIX):
+                name = block.name[len(DOCS_PREFIX) :]
+                self._docs[block.id] = _DocsUse(name=name, arguments=dict(block.input or {}), started=self._clock())
+        if msg.parent_tool_use_id is not None:
+            return
         now_ms = self._ms()
         if self._first_ms is None:
             self._first_ms = now_ms
@@ -269,16 +310,19 @@ class SdkRequestTrace:
             self._close_call()
             self._open_id = msg.message_id
             self._open = _Call(model=msg.model, usage=msg.usage, last_ms=now_ms)
-        for block in msg.content:
-            if isinstance(block, ToolUseBlock) and block.name.startswith(DOCS_PREFIX):
-                name = block.name[len(DOCS_PREFIX) :]
-                self._docs[block.id] = _DocsUse(name=name, arguments=dict(block.input or {}), started=self._clock())
 
     def _close_call(self) -> None:
         if self._open is None:
             return
         self._calls += 1
-        logger.info(format_sdk_call_line(self._calls, self._open.model, self._open.usage, self._open.last_ms))
+        usage = self._open.usage
+        final = self._streamed.pop(self._open_id, None) if self._open_id is not None else None
+        if final:
+            usage = {**(usage or {}), **final}
+        line = format_sdk_call_line(
+            self._calls, self._open.model, usage, self._open.last_ms, output_known=final is not None
+        )
+        logger.info(line)
         self._open = None
         self._open_id = None
 

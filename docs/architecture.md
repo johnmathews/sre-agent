@@ -439,9 +439,21 @@ sdk_request calls=3 elapsed_ms=64210 first_message_ms=8102
   server with its status (spaces in a name become `_`), and the skill and plugin counts. It shows the CLI isolation
   holding (see "Agent CLI isolation" below): only `sre` and `docs`, no skills. The plugins counted are the CLI's own
   built-ins.
-- **`sdk_call`** comes from `AssistantMessage.usage`. The CLI splits one API response into one `AssistantMessage` per
-  content block, all with the same `message_id`; they count as one call, with the last block's usage. `elapsed_ms` is
-  when that last block arrived, from the start of the request.
+- **`sdk_call`** is one model API call, keyed on its message id. The CLI splits one API response into one
+  `AssistantMessage` per content block, all with the same `message_id`. It runs a tool as soon as that tool's block is
+  complete, so the tool's result (a `UserMessage`), a `RateLimitEvent` or a status `SystemMessage` can arrive between
+  two blocks of one response. None of these closes a call: a call's line is written only when an `AssistantMessage`
+  with another message id arrives, or when the request ends. A message with no `message_id` is a call of its own.
+  - `input`, `cache_read` and `cache_creation` come from the blocks' `usage`.
+  - `output` is the final count, from the call's `message_delta` stream event, whose `usage` is cumulative. The blocks
+    carry only the start-of-message value (often 1 to 14 tokens). A stream cut off before `message_delta`, or a
+    `message_delta` without usage, falls back to the last block's count.
+  - Without stream events no final count exists, so the line shows `output=-`. That is `invoke_sdk_agent()` (the
+    `/ask` route and the CLI), which leaves `include_partial_messages` out, and the demo. The request's total output is
+    still counted, from the `ResultMessage`, in `sre_assistant_llm_token_usage{type="completion"}`.
+  - `elapsed_ms` is when the call's last block arrived, from the start of the request.
+  - Messages from a subagent (`parent_tool_use_id` set) are not counted. The agent has no subagents: it has no
+    built-in tools.
 - **`sdk_request`** is written when the query loop ends, also when it raises: the number of calls, the request's
   elapsed time and the time to the first assistant message (`-` when none came).
 - No message text is logged, only counts and times.

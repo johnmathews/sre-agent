@@ -79,8 +79,11 @@ src/api/main.py::ask()
 `stream_sdk_agent()` runs the same trace in its loop. The lines are described in
 [architecture.md](architecture.md#sdk-call-and-request-lines). Its options carry `include_partial_messages=True` (set
 by `build_sdk_options`, except for the demo), so its `query()` also yields `StreamEvent`s, the raw API stream events
-(see [Streaming Flow](#streaming-flow-sse)). The trace ignores them, so the blocks of one response still make one
-`sdk_call` line. `invoke_sdk_agent()` leaves the option out of its rebuilt options: it returns only the final text.
+(see [Streaming Flow](#streaming-flow-sse)). The trace keys each call on its message id, so the blocks of one
+response make one `sdk_call` line, whatever arrives between them (tool results, rate-limit events, stream events). It
+reads two stream events: `message_start` names the call being streamed, and that call's `message_delta` carries the
+final `output` count. `invoke_sdk_agent()` leaves the option out of its rebuilt options, since it returns only the
+final text, so its `sdk_call` lines show `output=-`.
 
 The same `ensure_valid_token()` also runs from a background task, `oauth_refresh.keep_fresh()`, which the FastAPI
 lifespan starts when `LLM_PROVIDER=anthropic`. It runs every `CLAUDE_CREDENTIALS_CHECK_INTERVAL_S` (default 900 s),

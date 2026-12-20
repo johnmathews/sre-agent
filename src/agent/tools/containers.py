@@ -470,14 +470,20 @@ def guest_query(name: str) -> str:
 
 
 def _guest_label(labels: dict[str, str]) -> str:
-    """``'minecraft' (lxc 118 on node proxmox, running)`` from the labels present; no parentheses without any."""
+    """``'minecraft' (lxc 118 on node proxmox, running, tags docker, games)`` from the labels present.
+
+    No parentheses without any. The Proxmox tags are shown because they are evidence (``docker`` says the guest
+    runs Docker), so the answer need not guess why the guest has no container-status coverage.
+    """
     ident = labels.get("id", "")
     kind = labels.get("type") or (ident.split("/", 1)[0] if "/" in ident else "")
     vmid = ident.split("/", 1)[1] if "/" in ident else ident
     where = " ".join(part for part in (kind, vmid) if part)
     if node := labels.get("node"):
         where = f"{where} on node {node}" if where else f"node {node}"
-    details = ", ".join(part for part in (where, labels.get("status", "")) if part)
+    tags = [tag for tag in labels.get("tags", "").split(";") if tag]
+    tag_text = f"tags {', '.join(tags)}" if tags else ""
+    details = ", ".join(part for part in (where, labels.get("status", ""), tag_text) if part)
     name = f"'{labels.get('name', '')}'"
     return f"{name} ({details})" if details else name
 

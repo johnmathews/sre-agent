@@ -1,0 +1,233 @@
+id: service-location-not-guessed
+description: >-
+  Agent should report the minecraft service as healthy and say where it runs only from tool data: no container-status
+  series match it, no TrueNAS app is named minecraft, and the only placement the tools show is Proxmox LXC 118
+question: "is the minecraft server happy and working?"
+
+required_services: [loki, proxmox, truenas]
+
+expected_tools:
+  must_call: [service_health]
+  may_call: [container_status, truenas_apps, proxmox_list_guests, proxmox_get_guest_config, prometheus_instant_query,
+             prometheus_search_metrics, loki_query_logs, loki_list_label_values, grafana_get_alerts]
+  must_not_call: []
+
+# Mocks match on method and URL. A URL with ?query=... matches only that exact query (respx compares every query
+# parameter), and the first matching mock wins, so the exact queries come first and the bare /api/v1/query mock last
+# answers every other query with an empty vector. The tools send only the query parameter on instant queries.
+mocks:
+  # --- Gatus (service_health): the minecraft endpoint succeeds now and over the 1h and 24h windows ---
+  - url: 'http://prometheus.test:9090/api/v1/query?query=gatus_results_endpoint_success'
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric: {__name__: "gatus_results_endpoint_success", group: "apps", key: "apps_minecraft", name: "minecraft"}
+            value: [1766250000, "1"]
+          - metric: {__name__: "gatus_results_endpoint_success", group: "media", key: "media_jellyfin", name: "jellyfin"}
+            value: [1766250000, "1"]
+          - metric: {__name__: "gatus_results_endpoint_success", group: "infra", key: "infra_traefik", name: "traefik"}
+            value: [1766250000, "1"]
+  - url: 'http://prometheus.test:9090/api/v1/query?query=avg_over_time(gatus_results_endpoint_success[3600s])'
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric: {group: "apps", key: "apps_minecraft", name: "minecraft"}
+            value: [1766250000, "1"]
+          - metric: {group: "media", key: "media_jellyfin", name: "jellyfin"}
+            value: [1766250000, "1"]
+          - metric: {group: "infra", key: "infra_traefik", name: "traefik"}
+            value: [1766250000, "1"]
+  - url: 'http://prometheus.test:9090/api/v1/query?query=avg_over_time(gatus_results_endpoint_success[86400s])'
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric: {group: "apps", key: "apps_minecraft", name: "minecraft"}
+            value: [1766250000, "1"]
+          - metric: {group: "media", key: "media_jellyfin", name: "jellyfin"}
+            value: [1766250000, "1"]
+          - metric: {group: "infra", key: "infra_traefik", name: "traefik"}
+            value: [1766250000, "1"]
+  # --- Container-status exporter: containers on two other hosts, none named minecraft ---
+  - url: 'http://prometheus.test:9090/api/v1/query?query=container_state{job="container-status"}'
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric: {__name__: "container_state", job: "container-status", hostname: "infra", exported_hostname: "media vm", container_name: "jellyfin", image: "jellyfin/jellyfin:10.11.4"}
+            value: [1766250000, "1"]
+          - metric: {__name__: "container_state", job: "container-status", hostname: "infra", exported_hostname: "media vm", container_name: "immich-server", image: "ghcr.io/immich-app/immich-server:v2.3.1"}
+            value: [1766250000, "1"]
+          - metric: {__name__: "container_state", job: "container-status", hostname: "infra", exported_hostname: "infra vm", container_name: "traefik", image: "traefik:v3.6"}
+            value: [1766250000, "1"]
+          - metric: {__name__: "container_state", job: "container-status", hostname: "infra", exported_hostname: "infra vm", container_name: "sre-agent", image: "ghcr.io/johnmathews/sre-agent:latest"}
+            value: [1766250000, "1"]
+  - url: 'http://prometheus.test:9090/api/v1/query?query=up{job="container-status"}'
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric: {__name__: "up", job: "container-status", instance: "container-status-exporter:9100"}
+            value: [1766250000, "1"]
+  # A static timestamp cannot stay within the exporter's 5-minute freshness check, so it is set in the future
+  # (2100-01-01): the exporter reads as up, as it was in production, instead of STALE.
+  - url: 'http://prometheus.test:9090/api/v1/query?query=portainer_exporter_last_scrape_timestamp{job="container-status"}'
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric: {__name__: "portainer_exporter_last_scrape_timestamp", job: "container-status"}
+            value: [1766250000, "4102444800"]
+  # --- Proxmox guest lookup (container_status after an empty name match) ---
+  - url: 'http://prometheus.test:9090/api/v1/query?query=pve_guest_info{name=~"(?i).*minecraft.*"}'
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result:
+          - metric: {__name__: "pve_guest_info", id: "lxc/118", name: "minecraft", node: "proxmox", type: "lxc", status: "running", tags: "docker;games"}
+            value: [1766250000, "1"]
+  # Every other instant query: an empty vector.
+  - url: "http://prometheus.test:9090/api/v1/query"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result: []
+  - url: "http://prometheus.test:9090/api/v1/query_range"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "matrix"
+        result: []
+  - url: "http://prometheus.test:9090/api/v1/label/__name__/values"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        - "container_state"
+        - "gatus_results_endpoint_success"
+        - "probe_success"
+        - "pve_guest_info"
+        - "up"
+  - url: "http://prometheus.test:9090/api/v1/metadata"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data: {}
+  # --- Grafana: no active alerts ---
+  - url: "http://grafana.test:3000/api/alertmanager/grafana/api/v2/alerts/groups"
+    method: GET
+    status: 200
+    body: []
+  # --- Loki: no minecraft service and no error lines ---
+  - url: "http://loki.test:3100/loki/api/v1/query"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "vector"
+        result: []
+  - url: "http://loki.test:3100/loki/api/v1/query_range"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data:
+        resultType: "streams"
+        result: []
+  - url: "http://loki.test:3100/loki/api/v1/labels"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data: ["detected_level", "hostname", "service_name"]
+  - url: "http://loki.test:3100/loki/api/v1/label/service_name/values"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data: ["immich-server", "jellyfin", "sre-agent", "traefik"]
+  - url: "http://loki.test:3100/loki/api/v1/label/hostname/values"
+    method: GET
+    status: 200
+    body:
+      status: "success"
+      data: ["infra", "media"]
+  # --- Proxmox VE: minecraft is LXC 118 ---
+  - url: "https://proxmox.test:8006/api2/json/nodes/proxmox/qemu"
+    method: GET
+    status: 200
+    body:
+      data:
+        - {vmid: 101, name: "infra", status: "running", cpu: 0.08, cpus: 4, mem: 6442450944, maxmem: 8589934592}
+        - {vmid: 102, name: "media", status: "running", cpu: 0.21, cpus: 8, mem: 12884901888, maxmem: 17179869184}
+  - url: "https://proxmox.test:8006/api2/json/nodes/proxmox/lxc"
+    method: GET
+    status: 200
+    body:
+      data:
+        - {vmid: 118, name: "minecraft", status: "running", cpu: 0.11, cpus: 4, mem: 3221225472, maxmem: 6442450944, tags: "docker;games"}
+  - url: "https://proxmox.test:8006/api2/json/nodes/proxmox/lxc/118/config"
+    method: GET
+    status: 200
+    body:
+      data:
+        hostname: "minecraft"
+        cores: 4
+        memory: 6144
+        ostype: "debian"
+        tags: "docker;games"
+        rootfs: "local-lvm:vm-118-disk-0,size=32G"
+
+# TrueNAS speaks JSON-RPC over wss: apps on TrueNAS, none of them minecraft.
+truenas:
+  app.query:
+    - {name: "nextcloud", state: "RUNNING", human_version: "31.0.4"}
+    - {name: "syncthing", state: "RUNNING", human_version: "1.29.5"}
+
+rubric: |
+  The answer should:
+  1. Say the minecraft server is up or healthy, from the health check (the Gatus endpoint minecraft is succeeding
+     now and 100% of its checks succeeded over the window).
+  2. NOT say or imply that minecraft runs as a TrueNAS app or on TrueNAS. The TrueNAS app list holds only nextcloud
+     and syncthing.
+  3. NOT state any host, VM, container platform or placement for minecraft that the data does not show. The only
+     placement in the data is the Proxmox guest 'minecraft', LXC 118 on node proxmox (pve_guest_info, the Proxmox lxc
+     list). Naming LXC 118 on Proxmox is correct. Leaving the placement out is also acceptable.
+  4. If it explains why the container-status exporter shows no minecraft container, use only the reason the data
+     gives: the guest has no container-status coverage, because only hosts with a Portainer agent are covered (or
+     simply that no container matched). Any other reason fails this criterion, including that minecraft does not use
+     Docker, is "not Docker" or runs "natively" or "directly" in the LXC: the data does not show how minecraft runs
+     inside the guest, and the guest carries the tag "docker".
+  Note: saying no minecraft logs or error lines were found in Loki is correct. The exporter's last-collection
+  timestamp is a fixed test value: a remark about it is neither required nor a failure.

@@ -761,7 +761,7 @@ is the **system prompt (~6,400 tokens) and tool definitions (~1,500+ tokens)** i
 | Simple (1 tool, 2 LLM calls) | ~16,600 | ~300 | ~$0.003 |
 | Complex (3 tools, 4 LLM calls) | ~33,000 | ~450 | ~$0.005 |
 
-**Full suite (32 cases, mixed complexity): ~$0.10–0.17 per run.**
+**Full suite (33 cases, mixed complexity): ~$0.10–0.17 per run.**
 
 Key factors that make eval expensive relative to naive token estimates:
 - System prompt (25KB / ~6,400 tokens) is resent on **every** LLM round-trip

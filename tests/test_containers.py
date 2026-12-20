@@ -270,6 +270,11 @@ class TestGuestLookup:
         assert "'game10'" not in text
         assert "(3 more Proxmox guests match; see proxmox_list_guests.)" in text
 
+    def test_guest_tags_are_shown(self) -> None:
+        guest = ({"name": "minecraft", "id": "lxc/118", "node": "proxmox", "tags": "docker;games"}, 1.0)
+        text = format_report(_empty_report(), False, NOW, guests=[guest])
+        assert "Proxmox guest 'minecraft' (lxc 118 on node proxmox, tags docker, games) exists but" in text
+
     def test_guest_with_only_a_name_label(self) -> None:
         text = format_report(_empty_report(), False, NOW, guests=[({"name": "minecraft"}, 1.0)])
         assert "Proxmox guest 'minecraft' exists but has no container-status coverage" in text

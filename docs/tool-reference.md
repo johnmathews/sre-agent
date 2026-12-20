@@ -188,9 +188,9 @@ Report Docker container state across hosts from the container-status exporter, w
   the exporter's view (the Minecraft server is Proxmox LXC 118, with no agent). When `name` matches no container on
   any covered host, the tool runs one more instant query, `pve_guest_info{name=~"(?i).*<name>.*"}` (the name
   regex-escaped), and prints, under `No containers match name '<name>'.`:
-  - for a matching guest: `Proxmox guest 'minecraft' (lxc 118 on node proxmox, running) exists but has no
-    container-status coverage: only hosts with a Portainer agent are covered.` (type, id, node and status come from
-    the series' labels; several guests share one line, at most 10 print). A guest whose name is a covered host says
+  - for a matching guest: `Proxmox guest 'minecraft' (lxc 118 on node proxmox, running, tags docker, games) exists
+    but has no container-status coverage: only hosts with a Portainer agent are covered.` (type, id, node, status and
+    the Proxmox tags come from the series' labels; several guests share one line, at most 10 print). A guest whose name is a covered host says
     so and names the `host=` filter that lists its containers.
   - for no matching guest: `No Proxmox guest name contains '<name>' either; try truenas_apps or
     proxmox_list_guests.`

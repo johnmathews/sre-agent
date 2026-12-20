@@ -757,6 +757,43 @@ class TestMockOptions:
 
         assert body["data"]["result"] != []
 
+    def test_params_values_match_as_a_regular_expression_anywhere_in_the_value(self) -> None:
+        keyed = MockResponse(url=RANGE_URL, params={"query": r"pve_cpu_usage_ratio\b"}, body=_matrix((1, "0.5")))
+        bare = MockResponse(url=RANGE_URL, body=_empty("matrix"))
+        spellings = [
+            'pve_cpu_usage_ratio{name="jellyfin"}',
+            'pve_cpu_usage_ratio{name=~".*jellyfin.*"}',
+            "pve_cpu_usage_ratio",
+            'avg_over_time(pve_cpu_usage_ratio{hostname="jellyfin"}[5m])',
+        ]
+        with _install(keyed, bare):
+            answered = [_get(RANGE_URL, query=q, start=1, end=2, step=15).json() for q in spellings]
+            longer_name = _get(RANGE_URL, query="pve_cpu_usage_ratio_total", start=1, end=2, step=15).json()
+            other_case = _get(RANGE_URL, query="PVE_CPU_USAGE_RATIO", start=1, end=2, step=15).json()
+
+        assert all(body["data"]["result"] != [] for body in answered)
+        assert longer_name["data"]["result"] == []  # \b keeps a longer metric name out
+        assert other_case["data"]["result"] == []  # case-sensitive, as PromQL names are
+
+    def test_the_first_matching_params_mock_wins(self) -> None:
+        first = MockResponse(url=QUERY_URL, params={"query": "cpu"}, body=_matrix((1, "0.1")))
+        second = MockResponse(url=QUERY_URL, params={"query": "pve"}, body=_matrix((1, "0.2")))
+        bare = MockResponse(url=QUERY_URL, body=_empty("vector"))
+        with _install(first, second, bare):
+            both = _get(QUERY_URL, query="pve_cpu_usage_ratio").json()
+            only_second = _get(QUERY_URL, query="pve_up").json()
+
+        assert both["data"]["result"][0]["values"] == [[1, "0.1"]]
+        assert only_second["data"]["result"][0]["values"] == [[1, "0.2"]]
+
+    def test_a_request_without_the_keyed_parameter_falls_through(self) -> None:
+        keyed = MockResponse(url=QUERY_URL, params={"query": ".*"}, body=_matrix((1, "0.1")))
+        bare = MockResponse(url=QUERY_URL, body=_empty("vector"))
+        with _install(keyed, bare):
+            body = _get(QUERY_URL, time=1).json()
+
+        assert body["data"]["result"] == []
+
     def test_a_label_values_search_returns_only_the_matching_names(self) -> None:
         mock = MockResponse(
             url=NAMES_URL,
@@ -829,7 +866,8 @@ class TestMockOptions:
 
         summary = _summarize_available_data(load_eval_cases(case_ids=["prom-range-query"])[0])
 
-        assert f"query_range when query={_JELLYFIN_CPU} (timestamps fitted to the request's time window)" in summary
+        assert "query_range when query matches the regular expression " in summary
+        assert "(timestamps fitted to the request's time window)" in summary
         assert "(only the names matching the search are returned)" in summary
 
     def test_the_judge_summary_names_the_unmocked_answer(self) -> None:
@@ -849,6 +887,12 @@ class TestMockOptionValidation:
     def test_a_params_mock_cannot_also_carry_a_query_string(self) -> None:
         with pytest.raises(ValueError, match="query string"):
             MockResponse(url=f"{QUERY_URL}?query=up", params={"query": "up"})
+
+    def test_a_params_value_must_be_a_valid_regular_expression(self) -> None:
+        with pytest.raises(ValueError, match="regular expression"):
+            MockResponse(url=QUERY_URL, params={"query": "node_cpu_seconds_total[5m"}, body=_empty("vector"))
+        with pytest.raises(ValueError, match="regular expression"):
+            MockResponse(url=QUERY_URL, params={"query": "rate(x[5m]"}, body=_empty("vector"))
 
     def test_relative_times_needs_a_matrix_or_vector_body(self) -> None:
         with pytest.raises(ValueError, match="relative_times"):
@@ -894,9 +938,7 @@ class TestShippedCasesOnTheirMocks:
         with _install(*case.mocks):
             single = await prometheus_range_query.ainvoke({"query": "pve_cpu_usage_ratio{hostname='jellyfin'}"})
             double = await prometheus_range_query.ainvoke({"query": _JELLYFIN_CPU})
-            other = await prometheus_range_query.ainvoke(
-                {"query": 'rate(node_cpu_seconds_total{hostname="jellyfin"}[5m])'}
-            )
+            other = await prometheus_range_query.ainvoke({"query": 'node_load1{hostname="jellyfin"}'})
 
         today = datetime.now(UTC).strftime("%Y-%m-%d")
         for result in (single, double):
@@ -942,3 +984,94 @@ class TestShippedCasesOnTheirMocks:
         assert "container_memory_swap" not in swap
         assert "node_cpu_seconds_total" in cpu
         assert "memory" not in cpu.split("\n", 1)[1]
+
+
+# The queries Opus 4.6 sent in prom-range-query on 2026-12-20 (W6), every one answered empty by W5's mocks (#111).
+_RANGE_QUERIES_4_6_SENT = [
+    'pve_cpu_usage_ratio{name="jellyfin"}',
+    '1 - avg(rate(node_cpu_seconds_total{hostname="jellyfin", mode="idle"}[5m]))',
+]
+_INSTANT_CPU_QUERIES_4_6_SENT = [
+    'node_cpu_seconds_total{hostname="jellyfin", mode="idle", cpu="0"}',
+    'pve_cpu_usage_ratio{name="jellyfin"}',
+    'pve_cpu_usage_ratio{name=~".*jellyfin.*"}',
+    "pve_cpu_usage_ratio",
+]
+
+
+@pytest.mark.integration
+class TestPromRangeQueryAnswersTheVariantsModelsSend:
+    """prom-range-query's mocks answer every jellyfin CPU spelling, the guest metrics and node_exporter (W9)."""
+
+    @pytest.mark.parametrize("query", _RANGE_QUERIES_4_6_SENT)
+    async def test_a_range_query_gets_a_recent_rising_jellyfin_series(self, mock_settings: Any, query: str) -> None:
+        from src.agent.tools.prometheus import prometheus_range_query
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-range-query"])
+        with _install(*case.mocks):
+            result = await prometheus_range_query.ainvoke({"query": query})
+
+        assert "series count: 1" in result
+        assert "jellyfin" in result
+        assert "min: 0.1" in result  # about 0.15, give or take the jitter
+        assert "max: 0.4" in result  # about 0.45
+        assert datetime.now(UTC).strftime("%Y-%m-%d") in result
+
+    @pytest.mark.parametrize("query", _INSTANT_CPU_QUERIES_4_6_SENT)
+    async def test_an_instant_cpu_query_gets_jellyfin_s_current_value(self, mock_settings: Any, query: str) -> None:
+        from src.agent.tools.prometheus import prometheus_instant_query
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-range-query"])
+        with _install(*case.mocks):
+            result = await prometheus_instant_query.ainvoke({"query": query})
+            raw = _get(QUERY_URL, query=query).json()
+
+        assert "series count: 1" in result
+        assert "jellyfin" in result
+        assert "=> 0.42" in result
+        assert abs(raw["data"]["result"][0]["value"][0] - time.time()) < 60  # stamped now, not 2024
+
+    @pytest.mark.parametrize(("query", "expected"), [("pve_guest_info", 'type="qemu"'), ("pve_up", 'id="qemu/105"')])
+    async def test_the_guest_metrics_show_jellyfin_up(self, mock_settings: Any, query: str, expected: str) -> None:
+        from src.agent.tools.prometheus import prometheus_instant_query
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-range-query"])
+        with _install(*case.mocks):
+            result = await prometheus_instant_query.ainvoke({"query": query})
+
+        assert "series count: 1" in result
+        assert expected in result
+        assert "=> 1" in result
+
+    async def test_the_node_exporter_job_has_jellyfin_up(self, mock_settings: Any) -> None:
+        from src.agent.tools.prometheus_targets import scrape_targets
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-range-query"])
+        with _install(*case.mocks):
+            node = await scrape_targets.ainvoke({"job": "node_exporter"})
+            every = await scrape_targets.ainvoke({})
+
+        assert "0 down" in node
+        assert "instance=jellyfin:9100" in node
+        assert "health=up" in node
+        assert "s ago)" in node
+        assert "job=pve" in every
+        assert "job=prometheus" in every
+        assert "job=node_exporter" in every
+
+    async def test_an_unrelated_query_still_gets_an_empty_result(self, mock_settings: Any) -> None:
+        from src.agent.tools.prometheus import prometheus_instant_query, prometheus_range_query
+        from src.eval.loader import load_eval_cases
+
+        (case,) = load_eval_cases(case_ids=["prom-range-query"])
+        with _install(*case.mocks):
+            instant = await prometheus_instant_query.ainvoke({"query": 'up{job="nope"}'})
+            range_ = await prometheus_range_query.ainvoke({"query": 'up{job="nope"}'})
+            uptime = await prometheus_instant_query.ainvoke({"query": "pve_uptime_seconds"})  # not pve_up
+
+        for result in (instant, range_, uptime):
+            assert "Query returned no results" in result

@@ -7,7 +7,6 @@ import pytest
 from claude_agent_sdk.types import (
     AssistantMessage,
     ResultMessage,
-    StreamEvent,
     SystemMessage,
     TextBlock,
     ToolResultBlock,
@@ -23,6 +22,21 @@ from src.observability.sdk_metrics import (
     format_sdk_init_line,
     format_sdk_request_line,
     record_sdk_metrics,
+)
+from tests.sdk_stream_fixtures import (
+    GET_TIME,
+    End,
+    Start,
+    Step,
+    Text,
+    Thinking,
+    ToolUse,
+    build_stream,
+    parallel_tools_run,
+    rate_limit,
+    status,
+    stream_event,
+    tool_result,
 )
 from tests.test_tool_calls import LOGGER as TOOL_CALL_LOGGER
 from tests.test_tool_calls import fields, tool_call_records
@@ -249,7 +263,10 @@ class TestFormatLines:
 
 class TestSdkRequestTrace:
     def test_one_line_per_distinct_api_call(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Blocks of one API response share a message_id: one sdk_call line, with the last block's usage."""
+        """Blocks of one API response share a message_id: one sdk_call line, with the last block's usage.
+
+        No StreamEvent came (the invoke path), so no final output count exists: output is "-".
+        """
         clock = _Clock()
         trace = SdkRequestTrace(clock=clock)
         caplog.set_level(logging.INFO, logger=SDK_LOGGER)
@@ -261,7 +278,7 @@ class TestSdkRequestTrace:
             AssistantMessage(
                 content=[ToolUseBlock(id="t1", name="mcp__sre__x", input={})],
                 model="m",
-                usage={**_USAGE, "output_tokens": 40},
+                usage={**_USAGE, "cache_read_input_tokens": 1300},
                 message_id="a",
             )
         )
@@ -271,39 +288,31 @@ class TestSdkRequestTrace:
         trace.finish()
 
         assert _sdk_lines(caplog, "sdk_call ") == [
-            "sdk_call n=1 model=m input=3 cache_read=1200 cache_creation=45000 output=40 elapsed_ms=2500",
-            "sdk_call n=2 model=m input=3 cache_read=1200 cache_creation=45000 output=7 elapsed_ms=4000",
+            "sdk_call n=1 model=m input=3 cache_read=1300 cache_creation=45000 output=- elapsed_ms=2500",
+            "sdk_call n=2 model=m input=3 cache_read=1200 cache_creation=45000 output=- elapsed_ms=4000",
         ]
         assert _sdk_lines(caplog, "sdk_request ") == ["sdk_request calls=2 elapsed_ms=4250 first_message_ms=2000"]
 
     def test_stream_events_do_not_split_a_call(self, caplog: pytest.LogCaptureFixture) -> None:
-        """With include_partial_messages, StreamEvents arrive between the blocks of one response: still one call."""
+        """Real stream events frame and sit between the blocks of one response: still one call, output final."""
         clock = _Clock()
         trace = SdkRequestTrace(clock=clock)
         caplog.set_level(logging.INFO, logger=SDK_LOGGER)
+        steps: list[Step] = [
+            Start("msg_a", input_tokens=3, cache_read=1200, cache_creation=45000, start_output=7),
+            Text("Let me check.", ("Let me ", "check.")),
+            ToolUse("t1", GET_TIME),
+            End(40),
+        ]
 
-        def event(kind: str) -> StreamEvent:
-            return StreamEvent(uuid="u", session_id="s", event={"type": kind})
-
-        trace.observe(event("message_start"))
-        clock.now = 101.0
-        trace.observe(AssistantMessage(content=[TextBlock(text="hm")], model="m", usage=_USAGE, message_id="a"))
-        trace.observe(event("content_block_start"))
-        trace.observe(event("content_block_delta"))
-        clock.now = 102.0
-        trace.observe(
-            AssistantMessage(
-                content=[ToolUseBlock(id="t1", name="mcp__sre__x", input={})],
-                model="m",
-                usage={**_USAGE, "output_tokens": 40},
-                message_id="a",
-            )
-        )
-        trace.observe(event("message_stop"))
+        for msg in build_stream(steps):
+            if isinstance(msg, AssistantMessage):
+                clock.now += 1.0
+            trace.observe(msg)
         trace.finish()
 
         assert _sdk_lines(caplog, "sdk_call ") == [
-            "sdk_call n=1 model=m input=3 cache_read=1200 cache_creation=45000 output=40 elapsed_ms=2000",
+            "sdk_call n=1 model=claude-opus-4-6 input=3 cache_read=1200 cache_creation=45000 output=40 elapsed_ms=2000",
         ]
         assert _sdk_lines(caplog, "sdk_request ")[0].startswith("sdk_request calls=1 ")
 
@@ -347,6 +356,143 @@ class TestSdkRequestTrace:
         trace.observe(bad)
 
         assert any(r.levelno == logging.WARNING for r in caplog.records if r.name == SDK_LOGGER)
+
+
+def _one_call_with_interleaved_messages(end: End | None) -> list[Step]:
+    """One response (msg_a) as probe 1 saw it: a tool result, a status message and a RateLimitEvent between blocks."""
+    steps: list[Step] = [
+        Start("msg_a", input_tokens=3, cache_read=0, cache_creation=23548, start_output=14),
+        Thinking(),
+        ToolUse("toolu_time", GET_TIME),
+        tool_result("toolu_time", "now"),
+        status(),
+        ToolUse("toolu_search", "mcp__sre__prometheus_search_metrics"),
+    ]
+    if end is not None:
+        steps.append(end)
+    return [*steps, rate_limit(), tool_result("toolu_search", "node_load1")]
+
+
+def _trace(caplog: pytest.LogCaptureFixture, items: list[object]) -> tuple[list[str], list[str]]:
+    """Feed ``items`` to a fresh trace, finish it, and return its sdk_call and sdk_request lines."""
+    caplog.set_level(logging.INFO, logger=SDK_LOGGER)
+    trace = SdkRequestTrace(clock=_Clock())
+    for item in items:
+        trace.observe(item)
+    trace.finish()
+    return _sdk_lines(caplog, "sdk_call "), _sdk_lines(caplog, "sdk_request ")
+
+
+class TestRealStreamShape:
+    """The trace on streams shaped like the captured probes (tests/sdk_stream_fixtures.py), #108."""
+
+    @pytest.mark.parametrize("partial", [True, False], ids=["stream", "invoke"])
+    def test_tool_result_and_rate_limit_between_blocks_keep_one_call(
+        self, caplog: pytest.LogCaptureFixture, partial: bool
+    ) -> None:
+        """Only an AssistantMessage with another message id closes a call: tool results and events do not."""
+        calls, summary = _trace(caplog, build_stream(_one_call_with_interleaved_messages(End(139)), partial=partial))
+
+        assert len(calls) == 1, calls
+        assert summary[0].startswith("sdk_request calls=1 ")
+
+    def test_output_is_the_message_delta_count(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The blocks carry the start-of-message placeholder (14); message_delta's cumulative usage is final."""
+        calls, _ = _trace(caplog, build_stream(_one_call_with_interleaved_messages(End(139))))
+
+        assert calls == [
+            "sdk_call n=1 model=claude-opus-4-6 input=3 cache_read=0 cache_creation=23548 output=139 elapsed_ms=0"
+        ]
+
+    def test_message_delta_without_usage_falls_back_to_block_usage(self, caplog: pytest.LogCaptureFixture) -> None:
+        calls, _ = _trace(caplog, build_stream(_one_call_with_interleaved_messages(End(None))))
+
+        assert len(calls) == 1
+        assert " input=3 cache_read=0 cache_creation=23548 output=14 " in calls[0]
+
+    def test_no_message_delta_falls_back_to_block_usage(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A stream cut off before message_delta still logs the call, with the blocks' counts."""
+        calls, _ = _trace(caplog, build_stream(_one_call_with_interleaved_messages(None)))
+
+        assert len(calls) == 1
+        assert " input=3 cache_read=0 cache_creation=23548 output=14 " in calls[0]
+
+    def test_no_stream_events_logs_output_dash(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Without partial messages (invoke_sdk_agent) the only output count is the placeholder: never logged."""
+        calls, _ = _trace(caplog, build_stream(_one_call_with_interleaved_messages(End(139)), partial=False))
+
+        assert calls == [
+            "sdk_call n=1 model=claude-opus-4-6 input=3 cache_read=0 cache_creation=23548 output=- elapsed_ms=0"
+        ]
+
+    def test_two_message_ids_are_two_calls(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Probe 1: two API calls, final outputs 139 and 117 (the ResultMessage's 256)."""
+        calls, summary = _trace(caplog, build_stream(parallel_tools_run()))
+
+        assert calls == [
+            "sdk_call n=1 model=claude-opus-4-6 input=3 cache_read=0 cache_creation=23548 output=139 elapsed_ms=0",
+            "sdk_call n=2 model=claude-opus-4-6 input=1 cache_read=23548 cache_creation=419 output=117 elapsed_ms=0",
+        ]
+        assert summary[0].startswith("sdk_request calls=2 ")
+
+    def test_two_message_ids_without_stream_events(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Probe 3, the invoke path: still two calls, each with output=-."""
+        calls, summary = _trace(caplog, build_stream(parallel_tools_run(), partial=False))
+
+        assert len(calls) == 2, calls
+        assert all(" output=- " in line for line in calls)
+        assert summary[0].startswith("sdk_request calls=2 ")
+
+    def test_message_delta_merges_its_counts_over_the_blocks(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A message_delta that carries only output_tokens keeps the blocks' input and cache counts."""
+        items: list[object] = [
+            stream_event({"type": "message_start", "message": {"id": "msg_a", "usage": {"output_tokens": 1}}}),
+            AssistantMessage(content=[TextBlock(text="hi")], model="m", usage=_USAGE, message_id="msg_a"),
+            stream_event({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 90, "service_tier": "x"}}),
+        ]
+
+        calls, _ = _trace(caplog, items)
+
+        assert calls == ["sdk_call n=1 model=m input=3 cache_read=1200 cache_creation=45000 output=90 elapsed_ms=0"]
+
+    def test_one_calls_message_delta_does_not_reach_the_next(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Each message_delta belongs to the call its message_start named: a later cut-off call falls back."""
+        steps: list[Step] = [
+            Start("msg_a", start_output=14),
+            ToolUse("t1", GET_TIME),
+            End(139),
+            tool_result("t1"),
+            Start("msg_b", start_output=1),
+            Text("done"),
+        ]
+
+        calls, _ = _trace(caplog, build_stream(steps))
+
+        assert [line.split(" output=")[1].split()[0] for line in calls] == ["139", "1"]
+
+    def test_subagent_messages_do_not_open_or_close_a_call(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Messages with parent_tool_use_id belong to a subagent: they neither split the call nor set its output."""
+        parent = "toolu_task"
+        sub_items: list[object] = [
+            stream_event({"type": "message_start", "message": {"id": "msg_sub", "usage": {}}}, parent),
+            AssistantMessage(
+                content=[TextBlock(text="sub")],
+                model="m",
+                usage=_USAGE,
+                message_id="msg_sub",
+                parent_tool_use_id=parent,
+            ),
+            stream_event({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 5000}}, parent),
+        ]
+        main = build_stream([Start("msg_a", start_output=14), ToolUse("t1", GET_TIME), ToolUse("t2", GET_TIME)])
+        # The subagent's messages arrive between the two blocks of msg_a; msg_a's own message_delta comes last.
+        items = [*main[:5], *sub_items, *main[5:], *build_stream([Start("msg_a"), End(139)])[1:]]
+
+        calls, summary = _trace(caplog, items)
+
+        assert len(calls) == 1, calls
+        assert " output=139 " in calls[0]
+        assert summary[0].startswith("sdk_request calls=1 ")
 
 
 class TestDocsToolCalls:

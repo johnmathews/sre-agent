@@ -59,7 +59,6 @@ async def test_stream_emits_structured_auth_error(mock_settings: object) -> None
         patch("src.agent.sdk_agent.query", side_effect=failing_query),
         patch("src.agent.oauth_refresh.ensure_valid_token", new_callable=AsyncMock),
         patch("src.agent.sdk_agent._build_system_prompt", return_value="test prompt"),
-        patch("src.agent.sdk_agent.ClaudeAgentOptions", return_value=options),
         patch(
             "src.agent.agent_errors.get_token_health",
             return_value=("unhealthy", "refresh token rejected by Anthropic (invalid_grant)"),

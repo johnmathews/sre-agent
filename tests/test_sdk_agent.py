@@ -332,7 +332,6 @@ class TestStreamLabels:
             patch("src.agent.sdk_agent.query", side_effect=fake_query),
             patch("src.agent.oauth_refresh.ensure_valid_token", new_callable=AsyncMock),
             patch("src.agent.sdk_agent._build_system_prompt", return_value="test prompt"),
-            patch("src.agent.sdk_agent.ClaudeAgentOptions", return_value=options),
             patch("src.agent.sdk_agent.record_sdk_metrics"),
             patch("src.agent.sdk_agent._post_response_actions", return_value=""),
         ):
@@ -389,7 +388,6 @@ def _sdk_patches(query_fn: Any, options: MagicMock, token: AsyncMock | None = No
     stack.enter_context(patch("src.agent.sdk_agent.query", side_effect=query_fn))
     stack.enter_context(patch("src.agent.oauth_refresh.ensure_valid_token", token or AsyncMock()))
     stack.enter_context(patch("src.agent.sdk_agent._build_system_prompt", return_value="test prompt"))
-    stack.enter_context(patch("src.agent.sdk_agent.ClaudeAgentOptions", return_value=options))
     stack.enter_context(patch("src.agent.sdk_agent._post_response_actions", return_value=""))
     stack.enter_context(patch("src.agent.agent_errors.get_token_health", return_value=("healthy", None)))
     return stack

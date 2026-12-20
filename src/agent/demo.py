@@ -167,8 +167,8 @@ def build_demo_agent(settings: Settings) -> Any:
         options = build_sdk_options(view, model_override=view.demo_model, exclude=frozenset(DEMO_REFUSED), demo=True)
     home = tempfile.mkdtemp(prefix="sre-demo-home-")
     options.cwd = home
-    options.tools = []  # no built-in tool at all: only the demo's MCP tools (allowed_tools)
-    options.setting_sources = []  # no user or project settings
+    # No built-in tool and no user or project settings: isolated_options sets tools=[] and setting_sources=[] on
+    # every options object, and every request rebuilds the options through it (src/agent/sdk_isolation.py).
     options.env = demo_cli_env(
         {
             **options.env,

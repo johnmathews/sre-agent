@@ -9,6 +9,7 @@ the shape it had over REST. Method per tool: ``pool.query`` and ``pool.dataset.q
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from typing import TypedDict
 
@@ -709,10 +710,12 @@ TOOL_DESCRIPTION_SNAPSHOTS = (
     "Report ZFS snapshot counts, periodic snapshot tasks with their last run, and replication tasks on "
     "TrueNAS. Use this to answer questions like 'when did the tank/media snapshot task last run?', "
     "'how many snapshots does tank have?', 'is replication running?' or 'what snapshot schedules exist?'.\n\n"
-    "Always returns (fast): the snapshot count per pool; each periodic snapshot task's last run (state and "
+    "Returns the snapshot count per pool; each periodic snapshot task's last run (state and "
     "time), schedule, retention, recursive flag and the snapshot count of its dataset; and each replication "
     "task's state with its time. Give dataset (e.g. 'tank/media') to add that dataset's own count and its "
-    "pool's.\n\n"
+    "pool's. "
+    "Counts can take up to about 10 s when a pool's disks are asleep; a count that times out shows as "
+    "unavailable.\n\n"
     "Set list_snapshots=true together with dataset to also list that dataset's snapshots, newest first, "
     "up to limit. The listing takes about 20 s."
 )
@@ -809,7 +812,7 @@ truenas_list_shares.description = TOOL_DESCRIPTION_LIST_SHARES
 truenas_list_shares.handle_tool_error = True
 
 
-SNAPSHOT_COUNT_TIMEOUT_SECONDS = 30
+SNAPSHOT_COUNT_TIMEOUT_SECONDS = 10
 SNAPSHOT_LIST_TIMEOUT_SECONDS = 45
 
 SNAPSHOT_QUERY_METHODS: list[str] = ["pool.snapshot.query", "zfs.snapshot.query"]
@@ -840,17 +843,34 @@ async def _snapshot_count(client: TruenasClient, field: str, value: str) -> Snap
 
     Returns the count, or the reason it is unavailable (also logged).
     """
+    started = time.monotonic()
     try:
         raw = await _snapshot_query(
             client, [[field, "=", value]], {"count": True}, timeout=SNAPSHOT_COUNT_TIMEOUT_SECONDS
         )
     except TruenasError as e:
+        _log_snapshot_count(field, value, "error", started)
         logger.warning("TrueNAS snapshot count failed (%s=%s): %s", field, value, e)
+        if "timed out" in str(e):
+            return f"timed out after {SNAPSHOT_COUNT_TIMEOUT_SECONDS:g} s (the pool's disks may be waking from standby)"
         return str(e)
     if isinstance(raw, int) and not isinstance(raw, bool):
+        _log_snapshot_count(field, value, "ok", started)
         return raw
+    _log_snapshot_count(field, value, "error", started)
     logger.warning("TrueNAS snapshot count (%s=%s) returned %r, not an integer", field, value, raw)
     return f"unexpected TrueNAS response {str(raw)[:80]!r} (expected an integer)"
+
+
+def _log_snapshot_count(field: str, value: str, outcome: str, started: float) -> None:
+    """One INFO line per count, so a slow call names its slow count in Loki."""
+    logger.info(
+        "snapshot_count kind=%s name=%s outcome=%s duration_ms=%d",
+        field,
+        value,
+        outcome,
+        round((time.monotonic() - started) * 1000),
+    )
 
 
 async def _snapshot_listing(client: TruenasClient, dataset: str) -> list[TruenasSnapshotEntry] | str:

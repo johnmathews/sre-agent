@@ -149,12 +149,15 @@ modifying eval cases.
   - `tools/`: the tool modules
   - `retrieval/`: embeddings, `runbook_search`, and `index.py` (the runbook index: fingerprint, manifest, rebuild and the server's check loop)
   - `sdk_agent.py`: the Claude Agent SDK path, with `mcp_tools.py`, its in-process `sre` tool server
+  - `sdk_isolation.py`: `isolated_options`, the one builder of `ClaudeAgentOptions`, which keeps the agent's CLI off
+    the host's Claude Code setup (`docs/architecture.md`, "Agent CLI isolation")
   - `agent.py`: `build_agent`, the LangGraph path and the dispatch between the two
 - `src/api/` — FastAPI application (`main.py`). `mcp_server.py` builds `/mcp` from the registry, and `mcp_access.py`
   and `mcp_identity.py` check the Access JWT and name the client
 - `src/eval/` — Evaluation test cases (YAML) and runner
 - `src/observability/` — Prometheus metric definitions, `tool_calls.py` (the per-call `tool_call` line and tool
-  metrics on every surface), LangChain callback handler, SDK LLM metrics, logging setup
+  metrics on every surface), LangChain callback handler, SDK LLM metrics and the `sdk_init`, `sdk_call` and
+  `sdk_request` log lines, logging setup
 - `src/report/` — Weekly reliability report generator, email delivery, APScheduler cron scheduling
 - `src/upgrades/` — Upgrade Advisor: allowlist, WUD/registry/GitHub clients, review, store, deploy, verify, email; the
   approval endpoint is `src/api/upgrades.py`, the daily job is scheduled in `src/report/scheduler.py`

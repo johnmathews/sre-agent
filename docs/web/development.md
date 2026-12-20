@@ -148,6 +148,10 @@ at `lg:` (≥1024px):
   prose-heavy responses where the bubble's `max-w-[85%]` wastes
   horizontal real estate.
 
+The message column is `max-w-3xl` in conversation mode and `max-w-5xl` in
+document mode, and the composer's input row takes the same width, so its
+edges line up with the text above it (`view-mode.spec.ts`, "composer width").
+
 Logic lives in `src/composables/useViewMode.ts`. `effectiveViewMode` is
 what components should bind to — it clamps `document` back to
 `conversation` below `lg:` so a user who enables document mode on

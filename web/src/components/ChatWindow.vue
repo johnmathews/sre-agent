@@ -315,6 +315,7 @@ function handleKeydown(e: KeyboardEvent) {
       </div>
       <div
         v-else
+        data-testid="message-column"
         class="mx-auto flex min-w-0 flex-col gap-4"
         :class="effectiveViewMode === 'document' ? 'max-w-5xl' : 'max-w-3xl'"
       >
@@ -337,10 +338,12 @@ function handleKeydown(e: KeyboardEvent) {
       </div>
     </div>
 
-    <!-- Input area -->
+    <!-- Input area: as wide as the message column above it, in both view modes -->
     <div class="composer-area border-t border-gray-200 bg-gray-50 dark:border-gray-800 dark:bg-gray-900">
       <form
-        class="mx-auto flex max-w-3xl items-end gap-2"
+        data-testid="composer-form"
+        class="mx-auto flex items-end gap-2"
+        :class="effectiveViewMode === 'document' ? 'max-w-5xl' : 'max-w-3xl'"
         @submit.prevent="handleSubmit"
       >
         <textarea

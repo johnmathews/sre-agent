@@ -11,6 +11,7 @@ from langchain_core.tools import ToolException
 from src.agent.tools.containers import QUERIES, collect_containers, container_status
 
 PROM_QUERY_URL = "http://prometheus.test:9090/api/v1/query"
+MINECRAFT_GUEST_QUERY = 'pve_guest_info{name=~"(?i).*minecraft.*"}'
 
 type Series = list[tuple[dict[str, str], float]]
 type Reply = Series | httpx.Response | Exception
@@ -37,6 +38,20 @@ def _cadvisor(host: str, name: str) -> dict[str, str]:
     return {"job": "cadvisor", "instance": "192.0.2.20:8080", "hostname": host, "name": name}
 
 
+def _guest(name: str, vmid: int, kind: str = "lxc", node: str = "proxmox") -> dict[str, str]:
+    """A pve_guest_info series as prometheus-pve-exporter writes it."""
+    return {
+        "__name__": "pve_guest_info",
+        "job": "proxmox",
+        "instance": "192.0.2.30:9221",
+        "id": f"{kind}/{vmid}",
+        "name": name,
+        "node": node,
+        "type": kind,
+        "status": "running",
+    }
+
+
 def _vector(series: Series) -> httpx.Response:
     result = [{"metric": labels, "value": [time.time(), str(value)]} for labels, value in series]
     return httpx.Response(200, json={"status": "success", "data": {"resultType": "vector", "result": result}})
@@ -49,13 +64,22 @@ def _healthy_exporter() -> dict[str, Reply]:
     }
 
 
-def _route(replies: dict[str, Reply]) -> respx.Route:
-    """Answer each instant query by its QUERIES key; a key with no reply gets an empty vector."""
+def _route(replies: dict[str, Reply], other: dict[str, Reply] | None = None) -> respx.Route:
+    """Answer each instant query by its QUERIES key; a key with no reply gets an empty vector.
+
+    ``other`` answers any other query by its exact PromQL; a query in neither fails the test.
+    """
     by_query = {promql: key for key, promql in QUERIES.items()}
+    extra = other or {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        key = by_query[request.url.params["query"]]
-        reply = replies.get(key, [])
+        query = request.url.params["query"]
+        if query in by_query:
+            reply = replies.get(by_query[query], [])
+        elif query in extra:
+            reply = extra[query]
+        else:
+            raise AssertionError(f"unexpected query: {query}")
         if isinstance(reply, Exception):
             raise reply
         if isinstance(reply, httpx.Response):
@@ -202,10 +226,76 @@ class TestContainerStatus:
 
     @respx.mock
     async def test_no_name_match_on_known_host(self) -> None:
-        _route(_fleet())
+        _route(_fleet(), {'pve_guest_info{name=~"(?i).*nothing-called-this.*"}': []})
         text = await _run(host="media", name="nothing-called-this")
-        assert "No containers match" in text
+        lines = text.splitlines()
+        assert lines[0] == "No containers match host 'media' and name 'nothing-called-this'."
+        assert lines[1] == (
+            "No Proxmox guest name contains 'nothing-called-this' either; try truenas_apps or proxmox_list_guests."
+        )
+        assert lines[2] == "Covered hosts: infra vm, media vm, tubearchivist lxc."
         assert "Unknown host" not in text
+
+    @respx.mock
+    async def test_unmatched_name_names_the_proxmox_guest(self) -> None:
+        """F1: minecraft is LXC 118 on Proxmox with no Portainer agent; say so instead of only 'no match'."""
+        route = _route(_fleet(), {MINECRAFT_GUEST_QUERY: [(_guest("minecraft", 118), 1.0)]})
+
+        text = await _run(name="minecraft")
+
+        lines = text.splitlines()
+        assert lines[0] == "No containers match name 'minecraft'."
+        assert lines[1] == (
+            "Proxmox guest 'minecraft' (lxc 118 on node proxmox, running) exists but has no container-status "
+            "coverage: only hosts with a Portainer agent are covered."
+        )
+        assert lines[2] == "Covered hosts: infra vm, media vm, tubearchivist lxc."
+        assert lines[3].startswith("Exporter: up")
+        sent = [call.request.url.params["query"] for call in route.calls]
+        assert sent.count(MINECRAFT_GUEST_QUERY) == 1
+        assert len(sent) == len(QUERIES) + 1
+
+    @respx.mock
+    async def test_unmatched_name_without_guest_points_to_other_tools(self) -> None:
+        _route(_fleet(), {MINECRAFT_GUEST_QUERY: []})
+
+        lines = (await _run(name="minecraft")).splitlines()
+
+        assert lines[0] == "No containers match name 'minecraft'."
+        assert lines[1] == (
+            "No Proxmox guest name contains 'minecraft' either; try truenas_apps or proxmox_list_guests."
+        )
+        assert lines[2] == "Covered hosts: infra vm, media vm, tubearchivist lxc."
+
+    @respx.mock
+    async def test_guest_lookup_failure_is_visible_and_hosts_still_print(self) -> None:
+        _route(_fleet(), {MINECRAFT_GUEST_QUERY: httpx.Response(500, text="pve query exploded")})
+
+        lines = (await _run(name="minecraft")).splitlines()
+
+        assert lines[0] == "No containers match name 'minecraft'."
+        assert lines[1] == "Proxmox guest lookup failed: HTTP 500 - pve query exploded"
+        assert lines[2] == "Covered hosts: infra vm, media vm, tubearchivist lxc."
+
+    @respx.mock
+    async def test_no_guest_lookup_when_a_container_matches(self) -> None:
+        route = _route(_fleet())  # a pve_guest_info query would fail the test
+
+        text = await _run(name="jellyfin")
+
+        assert "media vm/jellyfin: running" in text
+        assert len(route.calls) == len(QUERIES)
+
+    @respx.mock
+    async def test_name_on_another_host_skips_guest_lookup(self) -> None:
+        """A guest line would claim 'no coverage' for a container that is covered, just on another host."""
+        route = _route(_fleet())
+
+        lines = (await _run(host="media", name="grafana")).splitlines()
+
+        assert lines[0] == "No containers match host 'media' and name 'grafana'."
+        assert lines[1] == "Name 'grafana' matches containers on other hosts: infra vm."
+        assert len(route.calls) == len(QUERIES)
 
     @respx.mock
     async def test_state_failure_raises_naming_every_failed_source(self) -> None:

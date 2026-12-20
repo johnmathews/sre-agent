@@ -114,7 +114,7 @@ when coverage rises, never lower it to get a change through. `make test-e2e` run
 
 The `mock_settings` fixture in `tests/conftest.py` provides fake config so tests never need a `.env` file. When adding new modules that import `get_settings`, add a corresponding patch to this fixture.
 
-The autouse `_no_dotenv` fixture blocks `.env` loading for all non-e2e tests by setting `Settings.model_config['env_file'] = None`. This ensures any test that forgets `mock_settings` fails locally with the same validation error as CI — not silently passes because `.env` exists on the developer machine.
+The autouse `_no_dotenv` fixture blocks `.env` loading for all non-e2e tests by setting `Settings.model_config['env_file'] = None`. This ensures any test that forgets `mock_settings` fails locally with the same validation error as CI — not silently passes because `.env` exists on the developer machine. The `pytest_configure` hook in the same file does the same once at startup (unless `--run-e2e`), because some modules read settings at import, which happens at collection, before any fixture runs (`runbook_search`'s description is built from `EXTRA_DOCS_DIRS` that way).
 
 ## User Shorthand
 

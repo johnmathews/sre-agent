@@ -19,6 +19,19 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Keep ``.env`` out of every non-e2e run from collection onwards.
+
+    Some modules read settings at import (``runbooks.py`` builds the ``runbook_search`` description from
+    ``source_dirs()``), and import happens at collection, before any fixture runs. So the block is set here, once the
+    options are parsed, and the settings cache is cleared so nothing read earlier survives.
+    """
+    if config.getoption("--run-e2e"):
+        return
+    Settings.model_config["env_file"] = None
+    get_settings.cache_clear()
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if config.getoption("--run-e2e"):
         return

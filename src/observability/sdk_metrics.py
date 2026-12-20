@@ -3,8 +3,8 @@
 Translates SDK message types into the same LLM counters used by the LangChain callback handler, keeping
 dashboards unified. ``sre`` tool calls are not counted here: the SDK tool server's handler
 (``src/agent/mcp_tools.py``) records each call it runs through ``observe_tool_call``, with its real duration.
-``SdkRequestTrace`` logs each request's per-API-call usage and observes the documentation MCP's tool calls, which no
-handler of ours runs.
+``SdkRequestTrace`` logs each request's CLI tool surface and per-API-call usage, and observes the documentation MCP's
+tool calls, which no handler of ours runs.
 """
 
 import logging
@@ -17,6 +17,7 @@ from claude_agent_sdk.types import (
     AssistantMessage,
     ResultMessage,
     StreamEvent,
+    SystemMessage,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -128,6 +129,30 @@ def format_sdk_call_line(n: int, model: str, usage: Mapping[str, Any] | None, el
     return f"sdk_call n={n} model={model} {counts} elapsed_ms={elapsed_ms}"
 
 
+def _count(value: Any) -> str:
+    return str(len(value)) if isinstance(value, list) else "-"
+
+
+def format_sdk_init_line(data: Mapping[str, Any]) -> str:
+    """``sdk_init tools=… mcp_servers=<name:status,…> skills=… plugins=…`` from the CLI's init message.
+
+    Counts and server names only (spaces in a name become ``_``), never paths, the session id or the auth source. A
+    field the CLI did not send shows as ``-``.
+    """
+    servers = data.get("mcp_servers")
+    if isinstance(servers, list):
+        listed = ",".join(
+            f"{str(server.get('name', '?')).replace(' ', '_')}:{server.get('status', '?')}"
+            for server in servers
+            if isinstance(server, dict)
+        )
+        servers_text = listed or "none"
+    else:
+        servers_text = "-"
+    tools, skills, plugins = (_count(data.get(key)) for key in ("tools", "skills", "plugins"))
+    return f"sdk_init tools={tools} mcp_servers={servers_text} skills={skills} plugins={plugins}"
+
+
 def format_sdk_request_line(calls: int, elapsed_ms: int, first_message_ms: int | None) -> str:
     """``sdk_request calls=… elapsed_ms=… first_message_ms=…``: ``-`` when no assistant message arrived."""
     first = "-" if first_message_ms is None else str(first_message_ms)
@@ -162,6 +187,9 @@ class _DocsUse:
 class SdkRequestTrace:
     """Logs what one SDK request spends, from the messages its ``query()`` yields.
 
+    - One ``sdk_init`` line from the CLI's init ``SystemMessage``: how many tools the model sees, the MCP servers
+      and their status, and the skill and plugin counts. It shows the CLI isolation (``src/agent/sdk_isolation.py``)
+      holding in production.
     - One ``sdk_call`` line per API call, from ``AssistantMessage.usage``. The CLI splits one API response into one
       ``AssistantMessage`` per content block, all with the same ``message_id``, so they are folded into one call: its
       usage is the last block's (the most complete ``output`` count) and ``elapsed_ms`` is when that block arrived,
@@ -199,6 +227,8 @@ class SdkRequestTrace:
             if isinstance(msg, AssistantMessage):
                 self._on_assistant(msg)
             else:
+                if isinstance(msg, SystemMessage) and msg.subtype == "init":
+                    logger.info(format_sdk_init_line(msg.data))
                 self._close_call()
                 if isinstance(msg, UserMessage) and isinstance(msg.content, list):
                     for block in msg.content:

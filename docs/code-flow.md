@@ -70,8 +70,9 @@ src/api/main.py::ask()
   -> invoke_agent(SREAgent, message, session_id)
     -> invoke_sdk_agent(agent.sdk_options, message, session_id)
       -> ensure_valid_token()  # refresh OAuth access token if expired
+      -> _rebuild_options(...)  # fresh system prompt; isolated_options keeps the CLI off the host's setup
       -> query(prompt=full_prompt, options=options)  # claude-agent-sdk
-           -> SdkRequestTrace.observe(msg)  # each message: sdk_call lines, docs MCP tool_call lines
+           -> SdkRequestTrace.observe(msg)  # each message: sdk_init line, sdk_call lines, docs MCP tool_call lines
       -> SdkRequestTrace.finish()           # last sdk_call line + one sdk_request line, also on failure
 ```
 

@@ -33,6 +33,7 @@ from src.agent.history import (
     save_turn,
 )
 from src.agent.mcp_tools import build_mcp_server
+from src.agent.sdk_isolation import isolated_options
 from src.agent.tool_registry import TOOL_SPECS, tool_label
 from src.config import Settings, demo_request, get_settings
 from src.observability.metrics import AGENT_ERRORS_TOTAL
@@ -171,13 +172,17 @@ def build_sdk_options(
         mcp_servers["docs"] = docs_server
         allowed_tools.append("mcp__docs__*")
 
-    options = ClaudeAgentOptions(
+    # isolated_options keeps the CLI off the host's Claude Code setup: settings, plugins, skills, other MCP servers,
+    # claude.ai connectors, CLAUDE.md and auto-memory (src/agent/sdk_isolation.py).
+    options = isolated_options(
         system_prompt=system_prompt,
         model=model,
         mcp_servers=mcp_servers,
         allowed_tools=allowed_tools,
         disallowed_tools=_BLOCKED_BUILTINS,
-        permission_mode="bypassPermissions",
+        # dontAsk makes allowed_tools a real allow-list: an unlisted tool is denied. bypassPermissions would approve any
+        # tool the CLI loaded, whatever allowed_tools says (Agent SDK docs, "Configure permissions").
+        permission_mode="dontAsk",
         max_turns=settings.demo_max_turns if demo else 25,
         # StreamEvents with the answer's text deltas, which stream_sdk_agent sends as answer_delta. Not for the demo:
         # it never shows the model's own text while it works (DEMO_STATUS_MESSAGE).
@@ -200,6 +205,26 @@ def build_sdk_options(
         },
     )
     return options
+
+
+def _rebuild_options(options: ClaudeAgentOptions, *, include_partial_messages: bool) -> ClaudeAgentOptions:
+    """The options for one request: ``options`` with a fresh system prompt, the demo's environment on a demo request,
+    and the CLI isolation applied again (``isolated_options`` sets the isolation fields, so they need no copying).
+
+    Every other field ``build_sdk_options`` sets must be copied here, or it is silently dropped.
+    """
+    return isolated_options(
+        system_prompt=_build_system_prompt(),
+        model=options.model,
+        mcp_servers=options.mcp_servers,
+        allowed_tools=options.allowed_tools,
+        disallowed_tools=options.disallowed_tools,
+        permission_mode=options.permission_mode,
+        max_turns=options.max_turns,
+        env=demo_cli_env(options.env) if demo_request.get() else options.env,
+        cwd=options.cwd,
+        include_partial_messages=include_partial_messages,
+    )
 
 
 def _post_response_actions(tool_names: list[str], question: str, response_text: str) -> str:
@@ -268,20 +293,8 @@ async def invoke_sdk_agent(
     settings = get_settings()
 
     # Rebuild system prompt with fresh timestamps each call. include_partial_messages is left out on purpose: this
-    # path returns only the final text, so it wants no StreamEvents.
-    options = ClaudeAgentOptions(
-        system_prompt=_build_system_prompt(),
-        model=options.model,
-        mcp_servers=options.mcp_servers,
-        allowed_tools=options.allowed_tools,
-        disallowed_tools=options.disallowed_tools,
-        permission_mode=options.permission_mode,
-        max_turns=options.max_turns,
-        env=demo_cli_env(options.env) if demo_request.get() else options.env,
-        tools=options.tools,
-        setting_sources=options.setting_sources,
-        cwd=options.cwd,
-    )
+    # path returns only the final text, so it wants no StreamEvents. isolated_options applies the CLI isolation again.
+    options = _rebuild_options(options, include_partial_messages=False)
 
     # Load conversation history and build prompt with context
     if settings.conversation_history_dir:
@@ -452,22 +465,8 @@ async def stream_sdk_agent(
             await ensure_valid_token()
     settings = get_settings()
 
-    # Rebuild system prompt with fresh timestamps. Every other field build_sdk_options sets must be copied here, or it
-    # is silently dropped (tests/test_sdk_agent.py checks).
-    options = ClaudeAgentOptions(
-        system_prompt=_build_system_prompt(),
-        model=options.model,
-        mcp_servers=options.mcp_servers,
-        allowed_tools=options.allowed_tools,
-        disallowed_tools=options.disallowed_tools,
-        permission_mode=options.permission_mode,
-        max_turns=options.max_turns,
-        env=demo_cli_env(options.env) if demo_request.get() else options.env,
-        tools=options.tools,
-        setting_sources=options.setting_sources,
-        cwd=options.cwd,
-        include_partial_messages=options.include_partial_messages,
-    )
+    # Rebuild system prompt with fresh timestamps (tests/test_sdk_agent.py checks every other field is kept).
+    options = _rebuild_options(options, include_partial_messages=options.include_partial_messages)
 
     # Load history
     if settings.conversation_history_dir:

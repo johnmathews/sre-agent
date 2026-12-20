@@ -34,6 +34,11 @@ Key architecture details:
 - The judge model is `JUDGE_MODELS` in `src/eval/judge.py`: `gpt-4o-mini` on `openai`, Claude Haiku 4.5 on
   `anthropic`. The anthropic judge asks through the Agent SDK with no tools, on the same Claude Code login as the
   agent, and `make eval` runs `check_judge` first, so a refused login stops the run (exit 2) before any case.
+- The judge and the eval agent start their CLI isolated from the machine's Claude Code setup (`isolated_options`,
+  `src/agent/sdk_isolation.py`; `docs/architecture.md`, "Agent CLI isolation"). Before that, a developer's
+  plugins, claude.ai connectors, user MCP servers and CLAUDE.md files loaded into every eval request: the judge's
+  prompt passed Haiku's 200k-token limit ("Prompt is too long"), and the eval agent could see and call those tools.
+  No env var workaround is needed for local runs.
 
 ## Improvement History
 
@@ -73,11 +78,11 @@ matching mock wins, so this case lists the tools' exact queries first and a bare
 answers every other query with an empty vector. The exporter's last-collection timestamp is 2100-01-01, so a fixed
 value never reads as STALE.
 
-Local runs: the Agent SDK's CLI loads the user's own Claude Code setup (plugins, claude.ai connectors, user MCP
-servers, CLAUDE.md files), whatever `tools=[]` and `mcp_servers={}` say. On a machine with many of them the judge's
-request passed Haiku's 200k-token limit ("Prompt is too long"). These runs set `ENABLE_CLAUDEAI_MCP_SERVERS=false`,
-`CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS=1` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`. User-scope MCP servers still load,
-and the eval agent can see them: check the called tools for an unexpected `mcp__` name.
+Local runs: the Agent SDK's CLI loaded the user's own Claude Code setup, and on a machine with many plugins and
+connectors the judge's request passed Haiku's 200k-token limit ("Prompt is too long"). These runs set
+`ENABLE_CLAUDEAI_MCP_SERVERS=false`, `CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS=1` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`
+as a stopgap. The judge and the eval agent now start their CLI isolated (see the bullet above), so the variables
+are no longer needed.
 
 ### 2026-12-05: the anthropic judge signs in like the agent (#78)
 

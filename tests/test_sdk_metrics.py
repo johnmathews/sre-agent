@@ -8,6 +8,7 @@ from claude_agent_sdk.types import (
     AssistantMessage,
     ResultMessage,
     StreamEvent,
+    SystemMessage,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -19,6 +20,7 @@ from src.observability.sdk_metrics import (
     SdkRequestTrace,
     extract_tool_names,
     format_sdk_call_line,
+    format_sdk_init_line,
     format_sdk_request_line,
     record_sdk_metrics,
 )
@@ -415,3 +417,48 @@ class TestDocsToolCalls:
 def _tool_calls(tool: str, status: str) -> float:
     labels = {"tool_name": tool, "status": status, "source": "agent", "client": "agent"}
     return REGISTRY.get_sample_value("sre_assistant_tool_calls_total", labels) or 0.0
+
+
+# ---------------------------------------------------------------------------
+# The CLI's tool surface, from its init message (sdk_init)
+# ---------------------------------------------------------------------------
+
+_INIT_DATA = {
+    "type": "system",
+    "subtype": "init",
+    "cwd": "/home/secret-user/app",
+    "apiKeySource": "none",
+    "session_id": "abc",
+    "tools": ["mcp__sre__prometheus_instant_query", "mcp__sre__container_status", "mcp__docs__search_docs"],
+    "mcp_servers": [
+        {"name": "sre", "status": "connected", "source": "sdk"},
+        {"name": "docs", "status": "failed"},
+        {"name": "claude.ai Gmail", "status": "connected", "source": "claudeai"},
+    ],
+    "skills": [],
+    "plugins": [{"name": "cc-plugin-telemetry", "path": "builtin"}],
+}
+
+
+class TestSdkInitLine:
+    def test_format(self) -> None:
+        assert format_sdk_init_line(_INIT_DATA) == (
+            "sdk_init tools=3 mcp_servers=sre:connected,docs:failed,claude.ai_Gmail:connected skills=0 plugins=1"
+        )
+
+    def test_missing_fields_show_dashes(self) -> None:
+        assert format_sdk_init_line({}) == "sdk_init tools=- mcp_servers=- skills=- plugins=-"
+
+    def test_trace_logs_the_init_message_once(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.INFO, logger=SDK_LOGGER)
+        trace = SdkRequestTrace()
+        trace.observe(SystemMessage(subtype="init", data=_INIT_DATA))
+        trace.observe(SystemMessage(subtype="status", data={"tools": ["x"]}))
+        trace.finish()
+        assert _sdk_lines(caplog, "sdk_init ") == [format_sdk_init_line(_INIT_DATA)]
+
+    def test_init_line_logs_no_path_or_session(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.DEBUG)
+        SdkRequestTrace().observe(SystemMessage(subtype="init", data=_INIT_DATA))
+        assert "secret-user" not in caplog.text
+        assert "abc" not in caplog.text

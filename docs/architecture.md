@@ -429,16 +429,54 @@ On the SDK path, `SdkRequestTrace` (`src/observability/sdk_metrics.py`) writes, 
 logger, one line per model API call and one per request, for `/ask`, `/ask/stream` and the CLI alike:
 
 ```
+sdk_init tools=31 mcp_servers=sre:connected,docs:connected skills=0 plugins=2
 sdk_call n=1 model=claude-opus-4-6 input=3 cache_read=12034 cache_creation=48211 output=212 elapsed_ms=8140
 sdk_request calls=3 elapsed_ms=64210 first_message_ms=8102
 ```
 
+- **`sdk_init`** comes from the CLI's init message, once per request: the number of tools the model sees, each MCP
+  server with its status (spaces in a name become `_`), and the skill and plugin counts. It shows the CLI isolation
+  holding (see "Agent CLI isolation" below): only `sre` and `docs`, no skills. The plugins counted are the CLI's own
+  built-ins.
 - **`sdk_call`** comes from `AssistantMessage.usage`. The CLI splits one API response into one `AssistantMessage` per
   content block, all with the same `message_id`; they count as one call, with the last block's usage. `elapsed_ms` is
   when that last block arrived, from the start of the request.
 - **`sdk_request`** is written when the query loop ends, also when it raises: the number of calls, the request's
   elapsed time and the time to the first assistant message (`-` when none came).
 - No message text is logged, only counts and times.
+
+### Agent CLI isolation
+
+The Agent SDK runs each request in a Claude Code CLI subprocess, and by default that CLI loads whatever Claude Code
+setup the machine has: user and project settings, installed plugins with their skills and MCP servers, user MCP
+servers, the signed-in account's claude.ai connectors, CLAUDE.md files and auto-memory. On a developer Mac that was
+425 tools (33 MCP servers, 99 skills, 25 plugins), and the first API call of a question wrote 259,138 cache tokens.
+The eval judge overflowed Haiku's 200k context the same way. It also put tools in reach that a read-only agent must
+not have, such as the claude.ai Gmail and Slack connectors, and the agent ran with
+`permission_mode="bypassPermissions"`, which approves any tool in the model's context: `allowed_tools` does not narrow
+it (Agent SDK docs, "Configure permissions"). The agent now runs with `permission_mode="dontAsk"`, which denies every
+tool not in `allowed_tools` (`mcp__sre__*`, plus `mcp__docs__*` when configured), as a second line behind the
+isolation below.
+
+So every `ClaudeAgentOptions` the app builds comes from `isolated_options` (`src/agent/sdk_isolation.py`):
+`build_sdk_options`, the per-request rebuild in `stream_sdk_agent` and `invoke_sdk_agent`, the demo (through
+`build_sdk_options`) and the eval judge. The isolation fields are not its parameters, so no caller can turn them off.
+
+| Off | How |
+| --- | --- |
+| Filesystem settings, and the plugins and hooks they enable | `setting_sources=[]` (`None` loads every source) |
+| MCP servers not passed in `mcp_servers` | `strict_mcp_config=True` |
+| claude.ai connectors (also not fetched at startup) | `strict_mcp_config`, plus `ENABLE_CLAUDEAI_MCP_SERVERS=false` |
+| Built-in tools (Bash, Read, Agent, …); MCP tools still load | `tools=[]` |
+| Skills and slash commands | `skills=[]` and `--disable-slash-commands` |
+| CLAUDE.md files | `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` (no option targets them) |
+| Auto-memory | `settings={"autoMemoryEnabled": false}` |
+
+The env vars are merged over the caller's env, which still blanks `ANTHROPIC_API_KEY` and the base URLs.
+`_BLOCKED_BUILTINS` stays as a deny list behind `tools=[]`. The CLI's own built-in plugins (`cc-plugin-*@builtin`)
+still load. After the change the same Mac's CLI listed 31 tools (`sre` only; `docs` too when configured), no skills
+and no claude.ai servers, and the first call of the question "is the minecraft server happy and working?" wrote
+10,920 cache tokens and read 12,401: 10.6 s for the whole answer.
 
 ### Metrics
 

@@ -1102,6 +1102,34 @@ class TestToolEnds:
         assert log == ["tool_start get_current_time", "stream over", "tool_end get_current_time"]
         types = [ev["type"] for ev in events]
         assert types.index("tool_end") < types.index("answer")
+        # The flushed end still names its tool, so the UI times it from its own start.
+        assert [ev.get("tool_id") for ev in events if ev["type"] in ("tool_start", "tool_end")] == [
+            "toolu_time",
+            "toolu_time",
+        ]
+
+    @pytest.mark.integration
+    async def test_tool_events_carry_the_tool_use_id(self, mock_settings: Any) -> None:
+        """#110: two parallel calls of one tool share a name, so the UI pairs start and end by the tool-use id."""
+        steps = [
+            Start("msg_a"),
+            ToolUse("toolu_one", GET_TIME),
+            ToolUse("toolu_two", GET_TIME),
+            End(11),
+            rate_limit(),
+            tool_result("toolu_two", "22:00"),
+            tool_result("toolu_one", "22:00"),
+            *_answer("msg_b", "It is 22:00."),
+        ]
+        events = await _run_steps(steps)
+
+        tool_events = [(ev["type"], ev["tool_name"], ev.get("tool_id")) for ev in events if "tool_name" in ev]
+        assert tool_events == [
+            ("tool_start", "get_current_time", "toolu_one"),
+            ("tool_start", "get_current_time", "toolu_two"),
+            ("tool_end", "get_current_time", "toolu_two"),
+            ("tool_end", "get_current_time", "toolu_one"),
+        ]
 
 
 # ---------------------------------------------------------------------------

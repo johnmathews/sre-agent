@@ -11,6 +11,8 @@
 //   - status      — transient status message
 //   - tool_start  — tool name that is about to run
 //   - tool_end    — tool name that just finished
+//     (both may carry `tool_id`, which pairs a start with its end when tools
+//     run in parallel)
 //   - answer_delta — the next chunk of the model's text, shown while it is written
 //   - answer_reset — drop the text streamed so far (a tool call followed it)
 //   - answer      — final answer text (may include a session_id); replaces
@@ -42,6 +44,12 @@ export interface StreamEvent {
   reason?: string
   /** Raw underlying cause — only on `error` events; shown in Details. */
   detail?: string
+  /**
+   * Pairs a `tool_start` with its `tool_end` (the SDK's tool-use id, or
+   * LangChain's run id). Two parallel calls of one tool share a name, so
+   * names cannot pair them. Absent from an older server.
+   */
+  tool_id?: string
 }
 
 export interface StreamRequest {

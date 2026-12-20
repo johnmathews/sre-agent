@@ -105,11 +105,17 @@ yields structured dicts as events:
 | ------------ | ----------------------------------- | --------------------------------------------- |
 | `status`     | Each phase; SDK path: model text that is not the streamed answer (see below) | "Thinking...", "Let me check..." |
 | `tool_start` | Tool execution begins               | Human-readable label + input summary          |
-| `tool_end`   | Tool execution completes; SDK path: when that tool's result arrives | Label + "done"  |
+| `tool_end`   | Tool execution completes; SDK path: when that tool's result arrives | The label (LangGraph path: label + " — done") |
 | `answer_delta` | SDK path: the model writes text   | The new chunk of text                         |
 | `answer_reset` | SDK path: a tool use starts after streamed text | Empty                             |
 | `answer`     | Final AI response (no tool_calls)   | Response text + session_id                    |
 | `error`      | Unrecoverable error                 | Error message                                 |
+
+`tool_start` and `tool_end` also carry `tool_name` (the short tool name) and `tool_id`, which is the same on one tool's
+start and end: the `ToolUseBlock` id on the SDK path, LangChain's `run_id` on the LangGraph path (the one id both its
+`on_tool_start` and `on_tool_end` events have; the tool-call id is only on the end's `ToolMessage`). The LangGraph path
+leaves `tool_id` out when an event has no `run_id`. Two parallel calls of one tool share a name and a label, so the UI
+pairs a start with its end by `tool_id` to time each tool ([web/api-integration.md](web/api-integration.md#tool-durations)).
 
 The web UI consumes these events via a `fetch()` + `ReadableStream` parser, rendering a live checklist of tool calls
 with progress indicators, the answer's text as it is written, then the final answer.
@@ -133,7 +139,8 @@ no model text, as it shows none while it works. The LangGraph path sends no delt
 `ToolResultBlock` with that `tool_use_id` (an error result too); that tool's `tool_end` goes out then, in the order the
 results arrive. No other message ends a tool. This matters for parallel calls: the CLI sends one `AssistantMessage` per
 block and runs a tool as soon as its block is complete, so tool B's block, a `RateLimitEvent` or a status
-`SystemMessage` can arrive before tool A has run. A tool that never gets a result ends after the stream.
+`SystemMessage` can arrive before tool A has run. A tool that never gets a result ends after the stream, with its
+`tool_id` too.
 
 ### Structured error events
 

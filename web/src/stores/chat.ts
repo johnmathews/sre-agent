@@ -49,7 +49,10 @@ export interface SessionStreamState {
   streamingText: string
   completedTools: CompletedTool[]
   abortController: AbortController | null
-  toolStartTime: number // Date.now() when current tool started
+  /** Date.now() at each running tool's start, by `tool_id`, so parallel tools are timed apart (#110). */
+  toolStartTimes: Record<string, number>
+  /** Date.now() at the last start without a `tool_id` (an older server): one timer, as before. */
+  toolStartTime: number
 }
 
 function newSessionId(): string {
@@ -65,6 +68,7 @@ function createEmptySession(): SessionStreamState {
     streamingText: '',
     completedTools: [],
     abortController: null,
+    toolStartTimes: {},
     toolStartTime: 0,
   }
 }
@@ -223,6 +227,7 @@ export const useChatStore = defineStore('chat', () => {
     s.currentStatus = ''
     s.streamingText = ''
     s.completedTools = []
+    s.toolStartTimes = {}
     s.toolStartTime = 0
     triggerRef(sessions)
 
@@ -379,13 +384,23 @@ export const useChatStore = defineStore('chat', () => {
         return
       case 'tool_start':
         s.currentStatus = event.content
-        s.toolStartTime = Date.now()
+        if (event.tool_id) s.toolStartTimes[event.tool_id] = Date.now()
+        else s.toolStartTime = Date.now()
         return
       case 'tool_end': {
-        const duration = s.toolStartTime > 0 ? Date.now() - s.toolStartTime : 0
+        // Each tool is timed from its own start, paired by tool_id: parallel
+        // calls of one tool share a name. Without an id, the single timer.
+        let started: number
+        if (event.tool_id) {
+          started = s.toolStartTimes[event.tool_id] ?? 0
+          delete s.toolStartTimes[event.tool_id]
+        } else {
+          started = s.toolStartTime
+          s.toolStartTime = 0
+        }
+        const duration = started > 0 ? Date.now() - started : 0
         s.completedTools.push({ name: event.content, duration })
         s.currentStatus = ''
-        s.toolStartTime = 0
         return
       }
       case 'answer_delta':

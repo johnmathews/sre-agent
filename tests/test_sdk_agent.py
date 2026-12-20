@@ -1,11 +1,20 @@
 """Tests for the Claude Agent SDK agent path."""
 
 import asyncio
+import logging
+import re
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolUseBlock
+from claude_agent_sdk.types import (
+    AssistantMessage,
+    ResultMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 from prometheus_client import REGISTRY
 
 from src.agent.sdk_agent import (
@@ -20,6 +29,8 @@ from src.agent.sdk_agent import (
     stream_sdk_agent,
 )
 from src.agent.tool_registry import TOOL_SPECS, input_schema
+from tests.test_tool_calls import LOGGER as TOOL_CALL_LOGGER
+from tests.test_tool_calls import fields, tool_call_records
 
 AGENT_SPECS = [s for s in TOOL_SPECS if "agent" in s.surfaces]
 
@@ -453,3 +464,118 @@ class TestSdkLlmCallStatus:
                 await invoke_sdk_agent(options, "hi")
 
         assert _llm_calls("error") - errors == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Per-call usage lines and docs MCP tool_call lines from the agent loop (W1)
+# ---------------------------------------------------------------------------
+
+_SDK_LOGGER = "src.observability.sdk_metrics"
+
+
+def _usage(cache_creation: int, output: int) -> dict[str, int]:
+    return {
+        "input_tokens": 4,
+        "cache_read_input_tokens": 1000,
+        "cache_creation_input_tokens": cache_creation,
+        "output_tokens": output,
+    }
+
+
+async def _docs_run_query(**kwargs: object):  # type: ignore[no-untyped-def]
+    """Three API calls: text + a docs tool use (one response, two blocks), an sre tool use, the answer."""
+    yield AssistantMessage(
+        content=[TextBlock(text="Let me look")], model="claude-test", usage=_usage(50000, 3), message_id="msg_1"
+    )
+    yield AssistantMessage(
+        content=[ToolUseBlock(id="tu_docs", name="mcp__docs__search_docs", input={"query": "minecraft"})],
+        model="claude-test",
+        usage=_usage(50000, 30),
+        message_id="msg_1",
+    )
+    yield UserMessage(content=[ToolResultBlock(tool_use_id="tu_docs", content=[{"type": "text", "text": "abcdef"}])])
+    yield AssistantMessage(
+        content=[ToolUseBlock(id="tu_sre", name="mcp__sre__container_status", input={"name": "minecraft"})],
+        model="claude-test",
+        usage=_usage(800, 20),
+        message_id="msg_2",
+    )
+    yield UserMessage(content=[ToolResultBlock(tool_use_id="tu_sre", content="No containers")])
+    yield AssistantMessage(
+        content=[TextBlock(text="The final answer")], model="claude-test", usage=_usage(300, 150), message_id="msg_3"
+    )
+    yield ResultMessage(
+        subtype="success",
+        duration_ms=10,
+        duration_api_ms=5,
+        is_error=False,
+        num_turns=3,
+        session_id="test",
+        result="The final answer",
+    )
+
+
+def _docs_calls() -> float:
+    labels = {"tool_name": "search_docs", "status": "success", "source": "agent", "client": "agent"}
+    return REGISTRY.get_sample_value("sre_assistant_tool_calls_total", labels) or 0.0
+
+
+async def _run(path: str, options: MagicMock) -> None:
+    if path == "stream":
+        _ = [ev async for ev in stream_sdk_agent(options, "is minecraft ok?")]
+    else:
+        _ = await invoke_sdk_agent(options, "is minecraft ok?")
+
+
+class TestSdkCallLines:
+    @pytest.mark.integration
+    @pytest.mark.parametrize("path", ["stream", "invoke"])
+    async def test_one_sdk_call_line_per_api_call(
+        self, mock_settings: Any, path: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Each distinct API call (message_id) writes one sdk_call line with its four token counts."""
+        caplog.set_level(logging.INFO, logger=_SDK_LOGGER)
+        with _sdk_patches(_docs_run_query, _options()):
+            await _run(path, _options())
+
+        lines = [r.getMessage() for r in caplog.records if r.name == _SDK_LOGGER]
+        calls = [line for line in lines if line.startswith("sdk_call ")]
+        pattern = r"sdk_call n={} model=claude-test input=4 cache_read=1000 cache_creation={} output={} elapsed_ms=\d+$"
+        assert len(calls) == 3
+        assert re.match(pattern.format(1, 50000, 30), calls[0]), calls[0]
+        assert re.match(pattern.format(2, 800, 20), calls[1]), calls[1]
+        assert re.match(pattern.format(3, 300, 150), calls[2]), calls[2]
+        [summary] = [line for line in lines if line.startswith("sdk_request ")]
+        assert re.match(r"sdk_request calls=3 elapsed_ms=\d+ first_message_ms=\d+$", summary), summary
+        assert "Let me look" not in caplog.text
+        assert "The final answer" not in caplog.text
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("path", ["stream", "invoke"])
+    async def test_docs_tool_use_writes_tool_call_line(
+        self, mock_settings: Any, path: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A docs MCP tool use gets the standard tool_call line and counter; the sre tool is left to its handler."""
+        caplog.set_level(logging.INFO, logger=TOOL_CALL_LOGGER)
+        before = _docs_calls()
+        with _sdk_patches(_docs_run_query, _options()):
+            await _run(path, _options())
+
+        [record] = tool_call_records(caplog)
+        got = fields(record)
+        expected = ("search_docs", "agent", "agent", "success")
+        assert (got["tool"], got["source"], got["client"], got["outcome"]) == expected
+        assert got["result_chars"] == "6"
+        assert _docs_calls() - before == 1.0
+
+    @pytest.mark.integration
+    async def test_failed_stream_still_writes_summary(
+        self, mock_settings: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger=_SDK_LOGGER)
+        with _sdk_patches(_failing_query, _options()):
+            _ = [ev async for ev in stream_sdk_agent(_options(), "hi")]
+
+        summaries = [r.getMessage() for r in caplog.records if r.getMessage().startswith("sdk_request ")]
+        assert len(summaries) == 1
+        assert summaries[0].startswith("sdk_request calls=0 ")

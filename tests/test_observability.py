@@ -73,6 +73,17 @@ class TestMetricDefinitions:
     def test_component_healthy_is_gauge(self) -> None:
         assert COMPONENT_HEALTHY._type == "gauge"
 
+    def test_request_duration_buckets_reach_five_minutes(self) -> None:
+        """Agent answers often take over a minute, so the buckets go past 60 s to 300 s (F9)."""
+        REQUEST_DURATION.labels(endpoint="/bucket-test").observe(100.0)
+
+        assert _sample("sre_assistant_request_duration_seconds_bucket", {"endpoint": "/bucket-test", "le": "60.0"}) == 0
+        for le in ("120.0", "180.0", "300.0"):
+            labels = {"endpoint": "/bucket-test", "le": le}
+            assert _sample("sre_assistant_request_duration_seconds_bucket", labels) == 1.0
+        labels = {"endpoint": "/bucket-test", "le": "90.0"}
+        assert _sample("sre_assistant_request_duration_seconds_bucket", labels) == 0.0
+
 
 # ---------------------------------------------------------------------------
 # Callback handler tests

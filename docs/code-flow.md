@@ -71,7 +71,12 @@ src/api/main.py::ask()
     -> invoke_sdk_agent(agent.sdk_options, message, session_id)
       -> ensure_valid_token()  # refresh OAuth access token if expired
       -> query(prompt=full_prompt, options=options)  # claude-agent-sdk
+           -> SdkRequestTrace.observe(msg)  # each message: sdk_call lines, docs MCP tool_call lines
+      -> SdkRequestTrace.finish()           # last sdk_call line + one sdk_request line, also on failure
 ```
+
+`stream_sdk_agent()` runs the same trace in its loop. The lines are described in
+[architecture.md](architecture.md#sdk-call-and-request-lines).
 
 The same `ensure_valid_token()` also runs from a background task, `oauth_refresh.keep_fresh()`, which the FastAPI
 lifespan starts when `LLM_PROVIDER=anthropic`. It runs every `CLAUDE_CREDENTIALS_CHECK_INTERVAL_S` (default 900 s),
@@ -360,11 +365,12 @@ requests are fully instrumented.
 ### Tool call level (every surface)
 
 `observe_tool_call` (`src/observability/tool_calls.py`) is the only writer of the tool metrics and the `tool_call` log
-line. Three callers feed it:
+line. Four callers feed it:
 
 ```
 /mcp            ToolCallObserver.on_call_tool  (FastMCP middleware, src/api/mcp_server.py)   source=mcp, client=<label>
 SDK agent       the sre server's tool handler  (src/agent/mcp_tools.py)                     source=agent, client=agent
+SDK agent       SdkRequestTrace, docs MCP only  (src/observability/sdk_metrics.py)           source=agent, client=agent
 LangGraph agent MetricsCallbackHandler          (src/observability/callbacks.py)             source=agent, client=agent
 
 observe_tool_call(tool, source, client, outcome, error_class, error, duration_s, result_chars, arguments, identity_ref)
@@ -373,6 +379,10 @@ observe_tool_call(tool, source, client, outcome, error_class, error, duration_s,
   -> TOOL_RESULT_CHARS.labels(tool_name, source).observe(result_chars)         # successful calls only
   -> one "tool_call ..." line (INFO; ERROR with the traceback for outcome "internal")
 ```
+
+`SdkRequestTrace` times each `mcp__docs__*` tool use from its `ToolUseBlock` (in an `AssistantMessage`) to the
+`ToolResultBlock` with the same `tool_use_id` (in the next `UserMessage`). It skips `mcp__sre__*` uses, which their
+handler already observes.
 
 On `/mcp`, `McpAccessCheck` also counts each HTTP request in `sre_assistant_mcp_http_requests_total{client, access}`
 before the transport runs.

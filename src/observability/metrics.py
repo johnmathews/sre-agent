@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 # Histogram bucket definitions
 # ---------------------------------------------------------------------------
 
-REQUEST_DURATION_BUCKETS = (0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0)
+REQUEST_DURATION_BUCKETS = (0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 90.0, 120.0, 180.0, 300.0)
 TOOL_DURATION_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0)
 TOOL_RESULT_CHARS_BUCKETS = (500, 2_000, 8_000, 32_000, 128_000, 512_000)
 

@@ -103,9 +103,9 @@ yields structured dicts as events:
 
 | Event type   | When emitted                        | Content                                      |
 | ------------ | ----------------------------------- | --------------------------------------------- |
-| `status`     | Start of processing                 | "Thinking..."                                 |
+| `status`     | Each phase; SDK path: model text that is not the streamed answer (see below) | "Thinking...", "Let me check..." |
 | `tool_start` | Tool execution begins               | Human-readable label + input summary          |
-| `tool_end`   | Tool execution completes            | Label + "done"                                |
+| `tool_end`   | Tool execution completes; SDK path: when that tool's result arrives | Label + "done"  |
 | `answer_delta` | SDK path: the model writes text   | The new chunk of text                         |
 | `answer_reset` | SDK path: a tool use starts after streamed text | Empty                             |
 | `answer`     | Final AI response (no tool_calls)   | Response text + session_id                    |
@@ -118,13 +118,22 @@ with progress indicators, the answer's text as it is written, then the final ans
 `content_block_delta` with a `text_delta` into an `answer_delta` event. Whether a text block is the answer or a preamble
 to a tool call ("Let me check...") is known only once it ends, so every text block streams. When a `content_block_start`
 of a `tool_use` block arrives after streamed text, an `answer_reset` withdraws it; the `ToolUseBlock` in the finished
-`AssistantMessage` sends one too if no such event came. The preamble still shows as a `status` line, from its finished
-`TextBlock`, as before. `StreamEvent`s are not whole messages: they do not close pending tools (the events that end a
-response arrive before its tools run, so `tool_end` still waits for the next whole message) and stay out of the
-message list that metrics and post-response actions read. The closing `answer` carries the full text (the result
-message's, plus any incident suggestion) and is the source of truth: the UI replaces the streamed text with it. Events
-from a subagent (`parent_tool_use_id` set) are skipped, and the demo streams no model text, as it shows none while it
-works. The LangGraph path sends no deltas. The UI side is in [web/api-integration.md](web/api-integration.md#streamed-answer-text).
+`AssistantMessage` sends one too if no such event came. Right after each `answer_reset` comes a `status` with the
+withdrawn text's first line (up to 120 characters), so the preamble still shows as a status line, after it leaves the
+answer bubble. A finished `TextBlock` becomes a `status` only when its text was not streamed: the streamed answer is
+never repeated as a status line. Runs that stream no text (the demo, or partial messages off) get a `status` from
+each finished `TextBlock` as before; the demo's is always `DEMO_STATUS_MESSAGE`. `StreamEvent`s are not whole
+messages: they end no tool and stay out of the message list that metrics and post-response actions read. The closing
+`answer` carries the full text (the result message's, plus any incident suggestion) and is the source of truth: the UI
+replaces the streamed text with it. Events from a subagent (`parent_tool_use_id` set) are skipped, and the demo streams
+no model text, as it shows none while it works. The LangGraph path sends no deltas. The UI side is in
+[web/api-integration.md](web/api-integration.md#streamed-answer-text).
+
+**Tool ends (SDK path).** Each `ToolUseBlock` is pending under its tool-use id until a `UserMessage` carries a
+`ToolResultBlock` with that `tool_use_id` (an error result too); that tool's `tool_end` goes out then, in the order the
+results arrive. No other message ends a tool. This matters for parallel calls: the CLI sends one `AssistantMessage` per
+block and runs a tool as soon as its block is complete, so tool B's block, a `RateLimitEvent` or a status
+`SystemMessage` can arrive before tool A has run. A tool that never gets a result ends after the stream.
 
 ### Structured error events
 

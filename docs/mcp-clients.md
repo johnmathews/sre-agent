@@ -311,8 +311,8 @@ call against the schema before the tool runs. Results are plain text, with no ou
   as `1h30m`), an RFC3339 timestamp (no zone means UTC) or Unix epoch seconds.
 - `prometheus_range_query` covers at most 90 days (the Prometheus retention), at most 11,000 points, and a step of at
   most one day. Without `step` it picks one that gives about 250 points per series.
-- Most tools give each upstream request 15 s. `truenas_snapshots` allows 30 s for each count and 45 s for the
-  listing.
+- Most tools give each upstream request 15 s. `truenas_snapshots` allows 10 s for each count (a pool whose disks
+  are asleep may need most of it) and 45 s for the listing.
 
 **Errors.** A failed call returns an MCP result with `isError: true` and one line of text. The HTTP status stays 200.
 

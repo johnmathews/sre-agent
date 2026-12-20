@@ -497,7 +497,7 @@ Report ZFS snapshot counts, periodic snapshot tasks with their last run, and rep
   - With `dataset`: that dataset's own count and its pool's.
   - With `list_snapshots=true`: the dataset's snapshots, newest first by creation time, with "showing newest N of M".
   - A count or listing that fails prints "unavailable: <reason>" and the rest still prints.
-- **Speed:** Counts and last-run times are fast. The listing takes about 20 s (45 s timeout), so it runs only when asked.
+- **Speed:** Last-run times are fast. A count can take up to about 10 s when the pool's disks are asleep (10 s timeout each); a count that times out prints "unavailable" and names standby. Each count logs `snapshot_count kind=<pool|dataset> name=<name> outcome=<ok|error> duration_ms=<n>`, so a slow call names its slow count in Loki. The listing takes about 20 s (45 s timeout), so it runs only when asked.
 - **How it queries:** one session runs `pool.snapshottask.query`, `replication.query` and `pool.query`, then the
   counts: `pool.snapshot.query` with the filter `[["pool", "=", <p>]]` or `[["dataset", "=", <d>]]` and the option
   `{"count": true}`, which returns an integer. The listing is `pool.snapshot.query` with the dataset filter and

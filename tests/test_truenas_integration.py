@@ -494,7 +494,33 @@ class TestTruenasSnapshots:
 
         result = await truenas_snapshots.ainvoke({})
 
-        assert "pool tank: unavailable: TrueNAS request timed out after 0.05s (pool.snapshot.query)" in result
+        assert "pool tank: unavailable: timed out after 0.05 s (the pool's disks may be waking from standby)" in result
+
+    def test_count_timeout_is_ten_seconds(self) -> None:
+        from src.agent.tools.truenas import SNAPSHOT_COUNT_TIMEOUT_SECONDS
+
+        assert SNAPSHOT_COUNT_TIMEOUT_SECONDS == 10
+
+    def test_description_does_not_promise_speed(self) -> None:
+        assert "Always returns (fast)" not in truenas_snapshots.description
+        assert "10 s" in truenas_snapshots.description
+        assert "unavailable" in truenas_snapshots.description
+
+    async def test_each_count_logs_its_duration(
+        self, truenas: Install, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("src.agent.tools.truenas.SNAPSHOT_COUNT_TIMEOUT_SECONDS", 0.05)
+        truenas(_snapshot_answers({("pool", "tank"): Silence(), ("pool", "backup"): 12}, pools=["tank", "backup"]))
+
+        with caplog.at_level("INFO", logger="src.agent.tools.truenas"):
+            await truenas_snapshots.ainvoke({})
+
+        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("snapshot_count ")]
+        assert len(lines) == 2
+        slow = next(line for line in lines if "name=tank" in line)
+        fast = next(line for line in lines if "name=backup" in line)
+        assert "kind=pool" in slow and "outcome=error" in slow and "duration_ms=" in slow
+        assert "kind=pool" in fast and "outcome=ok" in fast and "duration_ms=" in fast
 
     async def test_count_that_is_not_an_integer_is_visible(self, truenas: Install) -> None:
         truenas(_snapshot_answers({("pool", "tank"): []}))

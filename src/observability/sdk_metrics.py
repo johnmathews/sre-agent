@@ -1,20 +1,26 @@
 """Metrics extraction for the Claude Agent SDK path.
 
 Translates SDK message types into the same LLM counters used by the LangChain callback handler, keeping
-dashboards unified. Tool calls are not counted here: the SDK tool server's handler (``src/agent/mcp_tools.py``)
-records each call it runs through ``observe_tool_call``, with its real duration.
+dashboards unified. ``sre`` tool calls are not counted here: the SDK tool server's handler
+(``src/agent/mcp_tools.py``) records each call it runs through ``observe_tool_call``, with its real duration.
+``SdkRequestTrace`` logs each request's per-API-call usage and observes the documentation MCP's tool calls, which no
+handler of ours runs.
 """
 
 import logging
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolUseBlock
+from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolResultBlock, ToolUseBlock, UserMessage
 
 from src.observability.metrics import (
     LLM_CALLS_TOTAL,
     LLM_ESTIMATED_COST,
     LLM_TOKEN_USAGE,
 )
+from src.observability.tool_calls import Outcome, observe_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -91,3 +97,166 @@ def extract_tool_names(messages: list[SdkMessage]) -> list[str]:
                         name = name[len("mcp__sre__") :]
                     tool_names.append(name)
     return tool_names
+
+
+# ---------------------------------------------------------------------------
+# Per-call usage and documentation-MCP tool calls, one request at a time
+# ---------------------------------------------------------------------------
+
+_DOCS_PREFIX = "mcp__docs__"
+_USAGE_KEYS = (
+    ("input", "input_tokens"),
+    ("cache_read", "cache_read_input_tokens"),
+    ("cache_creation", "cache_creation_input_tokens"),
+    ("output", "output_tokens"),
+)
+
+
+def format_sdk_call_line(n: int, model: str, usage: Mapping[str, Any] | None, elapsed_ms: int) -> str:
+    """``sdk_call n=… model=… input=… cache_read=… cache_creation=… output=… elapsed_ms=…`` for one API call.
+
+    A key missing from ``usage`` counts as 0; no usage at all shows each count as ``-``.
+    """
+    counts = " ".join(f"{label}={'-' if usage is None else int(usage.get(key) or 0)}" for label, key in _USAGE_KEYS)
+    return f"sdk_call n={n} model={model} {counts} elapsed_ms={elapsed_ms}"
+
+
+def format_sdk_request_line(calls: int, elapsed_ms: int, first_message_ms: int | None) -> str:
+    """``sdk_request calls=… elapsed_ms=… first_message_ms=…``: ``-`` when no assistant message arrived."""
+    first = "-" if first_message_ms is None else str(first_message_ms)
+    return f"sdk_request calls={calls} elapsed_ms={elapsed_ms} first_message_ms={first}"
+
+
+def tool_result_chars(content: str | list[dict[str, Any]] | None) -> int:
+    """The length of a tool result's text: a string, or the ``text`` of each text block in a list."""
+    if isinstance(content, str):
+        return len(content)
+    if not content:
+        return 0
+    return sum(len(block.get("text") or "") for block in content if block.get("type") == "text")
+
+
+@dataclass
+class _Call:
+    """One API call: every ``AssistantMessage`` with the same ``message_id``."""
+
+    model: str
+    usage: dict[str, Any] | None
+    last_ms: int
+
+
+@dataclass
+class _DocsUse:
+    name: str
+    arguments: dict[str, Any]
+    started: float
+
+
+class SdkRequestTrace:
+    """Logs what one SDK request spends, from the messages its ``query()`` yields.
+
+    - One ``sdk_call`` line per API call, from ``AssistantMessage.usage``. The CLI splits one API response into one
+      ``AssistantMessage`` per content block, all with the same ``message_id``, so they are folded into one call: its
+      usage is the last block's (the most complete ``output`` count) and ``elapsed_ms`` is when that block arrived,
+      counted from the trace's creation. A message with no ``message_id`` is a call of its own. A call's line is
+      written when a message from another call arrives, or at ``finish()``.
+    - One ``sdk_request`` line at ``finish()``: the number of calls, the elapsed time and the time to the first
+      assistant message.
+    - The standard ``tool_call`` line and tool metrics (``observe_tool_call``) for each documentation-MCP tool use
+      (``mcp__docs__*``), timed from its ``ToolUseBlock`` to the ``ToolResultBlock`` with the same id. The ``sre``
+      server's tools are not observed here: its handler (``src/agent/mcp_tools.py``) already does.
+
+    Never logs message text. Neither method raises: observation must not break the agent loop.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._start = clock()
+        self._calls = 0
+        self._first_ms: int | None = None
+        self._open_id: str | None = None
+        self._open: _Call | None = None
+        self._docs: dict[str, _DocsUse] = {}
+        self._finished = False
+
+    def _ms(self) -> int:
+        return round((self._clock() - self._start) * 1000)
+
+    def observe(self, msg: SdkMessage) -> None:
+        """Take one message from the SDK stream, in order."""
+        try:
+            if isinstance(msg, AssistantMessage):
+                self._on_assistant(msg)
+            else:
+                self._close_call()
+                if isinstance(msg, UserMessage) and isinstance(msg.content, list):
+                    for block in msg.content:
+                        if isinstance(block, ToolResultBlock):
+                            self._on_tool_result(block)
+        except Exception:
+            logger.warning("Failed to trace an SDK message", exc_info=True)
+
+    def finish(self) -> None:
+        """Write the last call's line, a line for each docs call left unanswered, and the request's summary line.
+
+        Only the first call does anything.
+        """
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self._close_call()
+            for use in self._docs.values():
+                self._observe_docs(use, "error", "no tool result before the run ended", 0)
+            self._docs.clear()
+            logger.info(format_sdk_request_line(self._calls, self._ms(), self._first_ms))
+        except Exception:
+            logger.warning("Failed to finish the SDK request trace", exc_info=True)
+
+    def _on_assistant(self, msg: AssistantMessage) -> None:
+        now_ms = self._ms()
+        if self._first_ms is None:
+            self._first_ms = now_ms
+        if self._open is not None and msg.message_id is not None and msg.message_id == self._open_id:
+            if msg.usage is not None:
+                self._open.usage = msg.usage
+            self._open.last_ms = now_ms
+        else:
+            self._close_call()
+            self._open_id = msg.message_id
+            self._open = _Call(model=msg.model, usage=msg.usage, last_ms=now_ms)
+        for block in msg.content:
+            if isinstance(block, ToolUseBlock) and block.name.startswith(_DOCS_PREFIX):
+                name = block.name[len(_DOCS_PREFIX) :]
+                self._docs[block.id] = _DocsUse(name=name, arguments=dict(block.input or {}), started=self._clock())
+
+    def _close_call(self) -> None:
+        if self._open is None:
+            return
+        self._calls += 1
+        logger.info(format_sdk_call_line(self._calls, self._open.model, self._open.usage, self._open.last_ms))
+        self._open = None
+        self._open_id = None
+
+    def _on_tool_result(self, block: ToolResultBlock) -> None:
+        use = self._docs.pop(block.tool_use_id, None)
+        if use is None:
+            return
+        chars = tool_result_chars(block.content)
+        if block.is_error:
+            self._observe_docs(use, "error", "the documentation MCP returned an error result", chars)
+        else:
+            self._observe_docs(use, "success", None, chars)
+
+    def _observe_docs(self, use: _DocsUse, outcome: Outcome, error: str | None, chars: int) -> None:
+        observe_tool_call(
+            tool=use.name,
+            source="agent",
+            client="agent",
+            outcome=outcome,
+            error_class="ToolResultError" if error is not None else None,
+            error=error,
+            duration_s=self._clock() - use.started,
+            result_chars=chars,
+            arguments=use.arguments,
+        )

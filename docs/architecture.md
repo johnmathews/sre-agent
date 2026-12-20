@@ -409,12 +409,36 @@ of the result and classifies an exception before re-raising it, so the client st
 server's handler (`src/agent/mcp_tools.py`) and the LangGraph callback (`src/observability/callbacks.py`) write the
 same line with `source=agent client=agent`.
 
+The documentation MCP's tools (`mcp__docs__*`) run in the Claude Code CLI, not in a handler of ours, so the SDK
+agent loop writes their line (`SdkRequestTrace` in `src/observability/sdk_metrics.py`), with the short name
+(`tool=search_docs`) and `source=agent client=agent`. `duration_ms` runs from the `ToolUseBlock` to the
+`ToolResultBlock` with the same id, and `outcome` is `error` when that result has `is_error` (with a fixed `error`
+text, never the result's) and otherwise `success`. A docs call with no result when the run ends is logged as `error`.
+The `sre` tools are not logged by the loop, so no call writes two lines.
+
 **Limit:** on the SDK path the `mcp` library behind `create_sdk_mcp_server` validates arguments against the tool's
 `inputSchema` before the handler runs. A call with an out-of-range value, a wrong type or an unknown argument name is
 refused there and writes no line. `/mcp` validates inside the tool, so its `invalid_args` calls are all logged.
 
 Metric labels stay bounded: `tool_name` is `unknown` for an `unknown_tool` call (the name the client sent appears only
 in the log line), and `client` holds only fixed values.
+
+### SDK call and request lines
+
+On the SDK path, `SdkRequestTrace` (`src/observability/sdk_metrics.py`) writes, on the `src.observability.sdk_metrics`
+logger, one line per model API call and one per request, for `/ask`, `/ask/stream` and the CLI alike:
+
+```
+sdk_call n=1 model=claude-opus-4-6 input=3 cache_read=12034 cache_creation=48211 output=212 elapsed_ms=8140
+sdk_request calls=3 elapsed_ms=64210 first_message_ms=8102
+```
+
+- **`sdk_call`** comes from `AssistantMessage.usage`. The CLI splits one API response into one `AssistantMessage` per
+  content block, all with the same `message_id`; they count as one call, with the last block's usage. `elapsed_ms` is
+  when that last block arrived, from the start of the request.
+- **`sdk_request`** is written when the query loop ends, also when it raises: the number of calls, the request's
+  elapsed time and the time to the first assistant message (`-` when none came).
+- No message text is logged, only counts and times.
 
 ### Metrics
 
@@ -460,7 +484,7 @@ Four layers:
    `sre_assistant_claude_credentials_healthy`, is registered by the lifespan only on the anthropic path, because an
    unlabelled gauge exports 0 from the moment it exists and would read as "login needs renewing" where no login is
    in use. Histogram buckets are tuned for expected latencies:
-   request duration `[0.5s–60s]`, tool duration `[0.1s–15s]`, tool result size `[500–512k]` characters.
+   request duration `[0.5s–300s]`, tool duration `[0.1s–15s]`, tool result size `[500–512k]` characters.
 
 2. **LangChain callback handler** (`src/observability/callbacks.py`) — `MetricsCallbackHandler(BaseCallbackHandler)`
    transparently captures tool calls and LLM usage inside LangGraph's execution loop. A fresh instance is created per
@@ -469,8 +493,9 @@ Four layers:
    tool server and `/mcp`. A tool with `handle_tool_error=True` turns its `ToolException` into a `ToolMessage` with
    `status="error"` and LangGraph reports it through `on_tool_end`, so the handler records that call as outcome
    `error`, `error_class=ToolException`, with the message text as `error`. On the SDK path,
-   `src/observability/sdk_metrics.py` records only LLM calls, tokens and cost; the SDK tool server's handler measures
-   each tool call itself. Key design choices:
+   `src/observability/sdk_metrics.py` records LLM calls, tokens and cost, writes the `sdk_call` and `sdk_request`
+   lines and observes the documentation MCP's tool calls; the SDK tool server's handler measures each `sre` tool call
+   itself. Key design choices:
    - **No tool code changes** — the handler hooks into LangGraph's callback system, so every tool on the LangGraph
      path is instrumented, a new one included, without touching its code
    - **Works inside the agent loop** — LangGraph may call multiple tools in sequence before returning; the callback sees
@@ -484,8 +509,8 @@ Four layers:
    startup
 
 4. **Tool call observers** — `observe_tool_call` (`src/observability/tool_calls.py`) is the only writer of the tool
-   metrics and the `tool_call` line. `/mcp` calls it from `ToolCallObserver`, the SDK tool server from its handler and
-   the LangGraph path from the callback handler above. `McpAccessCheck` counts every HTTP request to `/mcp` in
+   metrics and the `tool_call` line. `/mcp` calls it from `ToolCallObserver`, the SDK tool server from its handler, the
+   SDK agent loop for documentation-MCP tools and the LangGraph path from the callback handler above. `McpAccessCheck` counts every HTTP request to `/mcp` in
    `sre_assistant_mcp_http_requests_total`. `/mcp` traffic has no request-level metric: its latency is the tool call
    duration.
 
@@ -506,7 +531,8 @@ Each SLI counts failures on every path, so each one can go red:
   logs a WARNING.
 - **Availability (> 99.5%):** the average of `sre_assistant_component_healthy`, which `/health` sets for every
   component it checks, `mcp_server` included (see [MCP Server Endpoint](#mcp-server-endpoint)).
-- **Latency p95:** recorded with no target.
+- **Latency p95:** recorded with no target. The request-duration buckets reach 300 s, since agent answers often take
+  over a minute.
 
 ### Grafana Dashboard
 

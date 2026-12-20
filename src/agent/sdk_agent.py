@@ -35,7 +35,12 @@ from src.agent.mcp_tools import build_mcp_server
 from src.agent.tool_registry import TOOL_SPECS, tool_label
 from src.config import Settings, demo_request, get_settings
 from src.observability.metrics import AGENT_ERRORS_TOTAL
-from src.observability.sdk_metrics import extract_tool_names, record_sdk_llm_error, record_sdk_metrics
+from src.observability.sdk_metrics import (
+    SdkRequestTrace,
+    extract_tool_names,
+    record_sdk_llm_error,
+    record_sdk_metrics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +257,7 @@ async def invoke_sdk_agent(
     """
     from src.agent.oauth_refresh import ensure_valid_token
 
+    trace = SdkRequestTrace()  # per-call usage lines and docs MCP tool_call lines
     if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
         with _llm_error_if_interrupted():
             await ensure_valid_token()
@@ -287,16 +293,20 @@ async def invoke_sdk_agent(
     # An exception or a cancellation skips record_sdk_metrics below, so the context manager makes the request's one
     # LLM count.
     with _llm_error_if_interrupted():
-        async for msg in query(prompt=full_prompt, options=options):
-            all_messages.append(msg)
-            if isinstance(msg, AssistantMessage):
-                for block in msg.content:
-                    if isinstance(block, TextBlock) and block.text:
-                        last_text_block = block.text
-            elif isinstance(msg, ResultMessage):
-                result_msg = msg
-                if msg.is_error:
-                    logger.warning("SDK query returned error: %s", msg.result)
+        try:
+            async for msg in query(prompt=full_prompt, options=options):
+                all_messages.append(msg)
+                trace.observe(msg)
+                if isinstance(msg, AssistantMessage):
+                    for block in msg.content:
+                        if isinstance(block, TextBlock) and block.text:
+                            last_text_block = block.text
+                elif isinstance(msg, ResultMessage):
+                    result_msg = msg
+                    if msg.is_error:
+                        logger.warning("SDK query returned error: %s", msg.result)
+        finally:
+            trace.finish()
 
     # Prefer ResultMessage.result (the final synthesized answer) over
     # intermediate AssistantMessage text blocks (which may be "thinking" text
@@ -408,6 +418,7 @@ async def stream_sdk_agent(
     """
     from src.agent.oauth_refresh import ensure_valid_token
 
+    trace = SdkRequestTrace()  # per-call usage lines and docs MCP tool_call lines
     yield {"type": "status", "content": "Initializing..."}
     if not demo_request.get():  # the demo's CLI uses the demo key, never production's login
         with _llm_error_if_interrupted():
@@ -452,6 +463,7 @@ async def stream_sdk_agent(
                 pending_tools = []
 
             all_messages.append(msg)
+            trace.observe(msg)
             if isinstance(msg, AssistantMessage):
                 for block in msg.content:
                     if isinstance(block, ToolUseBlock):
@@ -491,6 +503,8 @@ async def stream_sdk_agent(
             "detail": err.detail,
         }
         return
+    finally:
+        trace.finish()
 
     for name in pending_tools:
         yield {"type": "tool_end", "content": tool_label(name), "tool_name": name}

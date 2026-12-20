@@ -4,10 +4,25 @@ import logging
 from unittest.mock import patch
 
 import pytest
-from claude_agent_sdk.types import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+from claude_agent_sdk.types import (
+    AssistantMessage,
+    ResultMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 from prometheus_client import REGISTRY
 
-from src.observability.sdk_metrics import extract_tool_names, record_sdk_metrics
+from src.observability.sdk_metrics import (
+    SdkRequestTrace,
+    extract_tool_names,
+    format_sdk_call_line,
+    format_sdk_request_line,
+    record_sdk_metrics,
+)
+from tests.test_tool_calls import LOGGER as TOOL_CALL_LOGGER
+from tests.test_tool_calls import fields, tool_call_records
 
 
 def _llm_calls(status: str) -> float:
@@ -180,3 +195,191 @@ class TestSdkLlmStatus:
         [record] = [r for r in caplog.records if r.name == "src.observability.sdk_metrics"]
         assert record.levelno == logging.WARNING
         assert record.exc_info is not None
+
+
+# ---------------------------------------------------------------------------
+# Per-call usage lines and the request summary (SdkRequestTrace)
+# ---------------------------------------------------------------------------
+
+SDK_LOGGER = "src.observability.sdk_metrics"
+_USAGE = {"input_tokens": 3, "cache_read_input_tokens": 1200, "cache_creation_input_tokens": 45000, "output_tokens": 7}
+
+
+class _Clock:
+    """A monotonic clock the test moves by hand, in seconds."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _sdk_lines(caplog: pytest.LogCaptureFixture, prefix: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == SDK_LOGGER and r.getMessage().startswith(prefix)]
+
+
+class TestFormatLines:
+    def test_call_line_has_the_four_token_counts(self) -> None:
+        line = format_sdk_call_line(2, "claude-opus-4-6", _USAGE, 1534)
+
+        assert line == (
+            "sdk_call n=2 model=claude-opus-4-6 input=3 cache_read=1200 cache_creation=45000 output=7 elapsed_ms=1534"
+        )
+
+    def test_call_line_without_usage_shows_dashes(self) -> None:
+        line = format_sdk_call_line(1, "claude-opus-4-6", None, 10)
+
+        assert "input=- cache_read=- cache_creation=- output=- " in line
+
+    def test_call_line_missing_key_is_zero(self) -> None:
+        line = format_sdk_call_line(1, "m", {"input_tokens": 5}, 10)
+
+        assert "input=5 cache_read=0 cache_creation=0 output=0 " in line
+
+    def test_request_line(self) -> None:
+        assert format_sdk_request_line(3, 64012, 5210) == "sdk_request calls=3 elapsed_ms=64012 first_message_ms=5210"
+
+    def test_request_line_without_assistant_message(self) -> None:
+        assert format_sdk_request_line(0, 900, None) == "sdk_request calls=0 elapsed_ms=900 first_message_ms=-"
+
+
+class TestSdkRequestTrace:
+    def test_one_line_per_distinct_api_call(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Blocks of one API response share a message_id: one sdk_call line, with the last block's usage."""
+        clock = _Clock()
+        trace = SdkRequestTrace(clock=clock)
+        caplog.set_level(logging.INFO, logger=SDK_LOGGER)
+
+        clock.now = 102.0
+        trace.observe(AssistantMessage(content=[TextBlock(text="hm")], model="m", usage=_USAGE, message_id="a"))
+        clock.now = 102.5
+        trace.observe(
+            AssistantMessage(
+                content=[ToolUseBlock(id="t1", name="mcp__sre__x", input={})],
+                model="m",
+                usage={**_USAGE, "output_tokens": 40},
+                message_id="a",
+            )
+        )
+        clock.now = 104.0
+        trace.observe(AssistantMessage(content=[TextBlock(text="done")], model="m", usage=_USAGE, message_id="b"))
+        clock.now = 104.25
+        trace.finish()
+
+        assert _sdk_lines(caplog, "sdk_call ") == [
+            "sdk_call n=1 model=m input=3 cache_read=1200 cache_creation=45000 output=40 elapsed_ms=2500",
+            "sdk_call n=2 model=m input=3 cache_read=1200 cache_creation=45000 output=7 elapsed_ms=4000",
+        ]
+        assert _sdk_lines(caplog, "sdk_request ") == ["sdk_request calls=2 elapsed_ms=4250 first_message_ms=2000"]
+
+    def test_messages_without_id_are_separate_calls(self, caplog: pytest.LogCaptureFixture) -> None:
+        trace = SdkRequestTrace(clock=_Clock())
+        caplog.set_level(logging.INFO, logger=SDK_LOGGER)
+
+        trace.observe(AssistantMessage(content=[], model="m", usage=_USAGE))
+        trace.observe(AssistantMessage(content=[], model="m", usage=_USAGE))
+        trace.finish()
+
+        assert len(_sdk_lines(caplog, "sdk_call ")) == 2
+        assert _sdk_lines(caplog, "sdk_request ")[0].startswith("sdk_request calls=2 ")
+
+    def test_never_logs_message_text(self, caplog: pytest.LogCaptureFixture) -> None:
+        trace = SdkRequestTrace(clock=_Clock())
+        caplog.set_level(logging.DEBUG)
+
+        trace.observe(
+            AssistantMessage(content=[TextBlock(text="secret answer")], model="m", usage=_USAGE, message_id="a")
+        )
+        trace.observe(UserMessage(content=[ToolResultBlock(tool_use_id="zz", content="secret result")]))
+        trace.finish()
+
+        assert "secret" not in caplog.text
+
+    def test_finish_twice_logs_once(self, caplog: pytest.LogCaptureFixture) -> None:
+        trace = SdkRequestTrace(clock=_Clock())
+        caplog.set_level(logging.INFO, logger=SDK_LOGGER)
+
+        trace.finish()
+        trace.finish()
+
+        assert len(_sdk_lines(caplog, "sdk_request ")) == 1
+
+    def test_observe_never_raises(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A malformed message is logged as a warning, never breaks the agent loop."""
+        trace = SdkRequestTrace(clock=_Clock())
+        bad = AssistantMessage(content=None, model="m", message_id="a")  # type: ignore[arg-type]
+
+        trace.observe(bad)
+
+        assert any(r.levelno == logging.WARNING for r in caplog.records if r.name == SDK_LOGGER)
+
+
+class TestDocsToolCalls:
+    """Documentation-MCP tool uses get the standard tool_call line; sre tools are logged by their own handler."""
+
+    def test_docs_tool_writes_tool_call_line_and_metrics(self, caplog: pytest.LogCaptureFixture) -> None:
+        clock = _Clock()
+        trace = SdkRequestTrace(clock=clock)
+        caplog.set_level(logging.INFO, logger=TOOL_CALL_LOGGER)
+        before = _tool_calls("search_docs", "success")
+
+        use = ToolUseBlock(id="tu1", name="mcp__docs__search_docs", input={"query": "minecraft"})
+        trace.observe(AssistantMessage(content=[use], model="m", message_id="a"))
+        clock.now = 100.75
+        result = ToolResultBlock(tool_use_id="tu1", content=[{"type": "text", "text": "abcde"}, {"type": "image"}])
+        trace.observe(UserMessage(content=[result]))
+
+        [record] = tool_call_records(caplog)
+        got = fields(record)
+        assert got["tool"] == "search_docs"
+        assert got["source"] == "agent"
+        assert got["client"] == "agent"
+        assert got["outcome"] == "success"
+        assert got["duration_ms"] == "750"
+        assert got["result_chars"] == "5"
+        assert got["args"] == "query='minecraft'"
+        assert "abcde" not in record.getMessage()
+        assert _tool_calls("search_docs", "success") - before == 1.0
+
+    def test_docs_tool_error_result(self, caplog: pytest.LogCaptureFixture) -> None:
+        trace = SdkRequestTrace(clock=_Clock())
+        caplog.set_level(logging.INFO, logger=TOOL_CALL_LOGGER)
+        before = _tool_calls("get_document", "error")
+
+        use = ToolUseBlock(id="tu1", name="mcp__docs__get_document", input={"path": "a.md"})
+        trace.observe(AssistantMessage(content=[use], model="m", message_id="a"))
+        trace.observe(UserMessage(content=[ToolResultBlock(tool_use_id="tu1", content="not found", is_error=True)]))
+
+        [record] = tool_call_records(caplog)
+        assert fields(record)["outcome"] == "error"
+        assert _tool_calls("get_document", "error") - before == 1.0
+
+    def test_sre_tool_is_not_logged_here(self, caplog: pytest.LogCaptureFixture) -> None:
+        trace = SdkRequestTrace(clock=_Clock())
+        caplog.set_level(logging.INFO, logger=TOOL_CALL_LOGGER)
+
+        use = ToolUseBlock(id="tu1", name="mcp__sre__container_status", input={})
+        trace.observe(AssistantMessage(content=[use], model="m", message_id="a"))
+        trace.observe(UserMessage(content=[ToolResultBlock(tool_use_id="tu1", content="ok")]))
+        trace.finish()
+
+        assert tool_call_records(caplog) == []
+
+    def test_docs_tool_without_result_is_an_error_at_finish(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A docs call the run never answered still writes its line when the request ends."""
+        trace = SdkRequestTrace(clock=_Clock())
+        caplog.set_level(logging.INFO, logger=TOOL_CALL_LOGGER)
+
+        use = ToolUseBlock(id="tu1", name="mcp__docs__search_docs", input={})
+        trace.observe(AssistantMessage(content=[use], model="m", message_id="a"))
+        trace.finish()
+
+        [record] = tool_call_records(caplog)
+        assert fields(record)["outcome"] == "error"
+        assert fields(record)["tool"] == "search_docs"
+
+
+def _tool_calls(tool: str, status: str) -> float:
+    labels = {"tool_name": tool, "status": status, "source": "agent", "client": "agent"}
+    return REGISTRY.get_sample_value("sre_assistant_tool_calls_total", labels) or 0.0

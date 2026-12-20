@@ -38,6 +38,8 @@ from src.agent.tool_registry import TOOL_SPECS, tool_label
 from src.config import Settings, demo_request, get_settings
 from src.observability.metrics import AGENT_ERRORS_TOTAL
 from src.observability.sdk_metrics import (
+    DOCS_PREFIX,
+    SRE_PREFIX,
     SdkRequestTrace,
     extract_tool_names,
     record_sdk_llm_error,
@@ -73,10 +75,6 @@ _BLOCKED_BUILTINS = [
     "ToolSearch",
 ]
 
-# Tool name prefix added by the SDK for MCP server tools
-_MCP_PREFIX = "mcp__sre__"
-_DOCS_PREFIX = "mcp__docs__"
-
 # Guard against CLI-side inactivity timer not being reset by MCP responses
 # (anthropics/claude-agent-sdk-typescript#114).  Set to 1 hour so the CLI
 # never closes stdin during long multi-tool agent loops.
@@ -94,7 +92,7 @@ def _prefix_tool_names(prompt: str) -> str:
     A name already prefixed is left alone: the ``_`` before it is a word character, so the
     pattern's word boundary does not match there.
     """
-    return _TOOL_NAME_PATTERN.sub(lambda m: _MCP_PREFIX + m.group(0), prompt)
+    return _TOOL_NAME_PATTERN.sub(lambda m: SRE_PREFIX + m.group(0), prompt)
 
 
 def _get_memory_context() -> str:
@@ -159,7 +157,7 @@ def build_sdk_options(
     mcp_server = build_mcp_server(settings, exclude=exclude, demo=demo)
 
     mcp_servers: dict[str, McpServerConfig] = {"sre": mcp_server}
-    allowed_tools = [f"{_MCP_PREFIX}*"]
+    allowed_tools = [f"{SRE_PREFIX}*"]
 
     if settings.documentation_mcp_url and not demo:
         docs_server: McpHttpServerConfig = {
@@ -383,10 +381,10 @@ async def invoke_sdk_agent(
 
 def _tool_display_name(name: str) -> str:
     """Strip MCP prefixes for display purposes."""
-    if name.startswith(_MCP_PREFIX):
-        return name[len(_MCP_PREFIX) :]
-    if name.startswith(_DOCS_PREFIX):
-        return name[len(_DOCS_PREFIX) :]
+    if name.startswith(SRE_PREFIX):
+        return name[len(SRE_PREFIX) :]
+    if name.startswith(DOCS_PREFIX):
+        return name[len(DOCS_PREFIX) :]
     return name
 
 

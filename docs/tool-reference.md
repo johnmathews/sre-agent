@@ -167,7 +167,8 @@ Report Docker container state across hosts from the container-status exporter, w
 - **Input:**
   - `host` (optional, at most 64 characters: letters, digits, space and `. _ -`): matched through `host_key`, so
     `media`, `media vm` and `Media VM` name the same host.
-  - `name` (optional, at most 128 characters): a case-insensitive substring of the container name.
+  - `name` (optional, at most 128 characters, no control characters): a case-insensitive substring of the container
+    name.
   - `only_problems` (default `false`): list only containers that are not running, are unhealthy, restarted in the
     last 24 hours or run an outdated image.
 - **Data:** nine concurrent instant queries: `container_state`, `container_health`, `container_restart_count`,
@@ -184,12 +185,12 @@ Report Docker container state across hosts from the container-status exporter, w
   `host/name: state[, health], restarts N (+M in 24h), started <UTC> (<age>), image <ref> (<version>)`, prefixed with
   `PROBLEM (reasons)` when it has any; an outdated image reads `(<current> -> <available> available)`. At most 150 containers print, with `showing 150 of M`. A source that fails prints
   `<source>: unavailable: <reason>` and the other sources still render. An unknown `host` lists the known hosts.
-- **A name that matches no container:** only hosts with a Portainer agent are covered, so a service can run outside
-  the exporter's view (the Minecraft server is Proxmox LXC 118, with no agent). When `name` matches no container on
+- **A name that matches no container:** only hosts with a running Portainer agent report, so a service can run outside
+  the exporter's view (a Proxmox guest without an agent, for example). When `name` matches no container on
   any covered host, the tool runs one more instant query, `pve_guest_info{name=~"(?i).*<name>.*"}` (the name
   regex-escaped), and prints, under `No containers match name '<name>'.`:
   - for a matching guest: `Proxmox guest 'minecraft' (lxc 118 on node proxmox, running, tags docker, games) exists
-    but has no container-status coverage: only hosts with a Portainer agent are covered.` (type, id, node, status and
+    but is not among the hosts container_status reports (only hosts with a running Portainer agent report).` (type, id, node, status and
     the Proxmox tags come from the series' labels; several guests share one line, at most 10 print). A guest whose name is a covered host says
     so and names the `host=` filter that lists its containers.
   - for no matching guest: `No Proxmox guest name contains '<name>' either; try truenas_apps or

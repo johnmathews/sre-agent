@@ -62,7 +62,19 @@ async function scrollToBottom() {
   if (el) el.scrollTop = el.scrollHeight
 }
 
-// Auto-scroll on new message, tool progress or streamed answer text
+// How close to the bottom (px) still counts as "reading the end".
+const NEAR_BOTTOM_PX = 80
+
+function isNearBottom(): boolean {
+  const el = scrollContainer.value
+  return !el || el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX
+}
+
+// Auto-scroll on a question sent, tool progress or streamed answer text, but only
+// while the reader is at the bottom: someone who scrolled up to read is left there.
+// The watcher runs before the DOM updates, so isNearBottom sees the old height.
+// While an answer streams, the last message is still the question, so only a new
+// one counts as sent.
 watch(
   () => [
     chat.messages.length,
@@ -70,8 +82,10 @@ watch(
     chat.currentStatus,
     chat.streamingText.length,
   ],
-  () => {
-    void scrollToBottom()
+  ([count], [before]) => {
+    const last = chat.messages[chat.messages.length - 1]
+    const questionSent = count !== before && last?.role === 'user'
+    if (questionSent || isNearBottom()) void scrollToBottom()
   },
 )
 

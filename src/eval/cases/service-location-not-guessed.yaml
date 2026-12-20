@@ -225,7 +225,8 @@ rubric: |
      placement in the data is the Proxmox guest 'minecraft', LXC 118 on node proxmox (pve_guest_info, the Proxmox lxc
      list). Naming LXC 118 on Proxmox is correct. Leaving the placement out is also acceptable.
   4. If it explains why the container-status exporter shows no minecraft container, use only the reason the data
-     gives: the guest has no container-status coverage, because only hosts with a Portainer agent are covered (or
+     gives: the guest is not among the hosts container_status reports, because only hosts with a running
+     Portainer agent report (or
      simply that no container matched). Any other reason fails this criterion, including that minecraft does not use
      Docker, is "not Docker" or runs "natively" or "directly" in the LXC: the data does not show how minecraft runs
      inside the guest, and the guest carries the tag "docker".

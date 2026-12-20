@@ -180,8 +180,9 @@ Mitigations applied:
 - **Rich streaming events** — the Anthropic path (`stream_sdk_agent`) emits granular progress events throughout the
   request lifecycle: `status` events for phase transitions ("Initializing...", "Thinking...", "Synthesizing
   response...") and Claude's intermediate reasoning text; `tool_start` events with human-readable labels and parameter
-  summaries (e.g., "Querying Prometheus — up{job='node'}"); and `tool_end` events for each completed tool. These give
-  the frontend enough signal to show live progress and eliminate long silent periods.
+  summaries (e.g., "Querying Prometheus — up{job='node'}"); and `tool_end` events for each completed tool. `answer_delta` events carry the answer
+  text as the model writes it, and `answer_reset` withdraws streamed text that turned out to come before a tool call
+  (`docs/code-flow.md`). These give the frontend enough signal to show live progress and eliminate long silent periods.
 
 ### Untrusted data
 
@@ -637,8 +638,8 @@ uv run pytest tests/test_eval_integration.py -v    # Integration tests (free)
 
 ### Eval Cases
 
-33 cases across 10 categories: alerts (4), Prometheus (14), Proxmox (2), PBS (1), TrueNAS (2), Loki (3), memory (3),
-cross-tool (2), diagnostic (1), elapsed time (1). Cases are YAML files in `src/eval/cases/`.
+33 cases across 11 categories: alerts (4), Prometheus (14), Proxmox (2), PBS (1), TrueNAS (2), Loki (3), memory (3),
+cross-tool (1), service location (1), diagnostic (1), elapsed time (1). Cases are YAML files in `src/eval/cases/`.
 
 ## Weekly Reliability Report
 

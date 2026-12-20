@@ -108,6 +108,31 @@ test.describe('answer text streams while it is written', () => {
     await expect(page.getByRole('button', { name: 'Send' })).toBeVisible()
   })
 
+  test('streamed text does not pull a reader who scrolled up back to the bottom', async ({
+    page,
+  }) => {
+    await mockBackend(page)
+    await installControlledStream(page)
+    await page.goto('/')
+    await send(page, 'is minecraft ok?')
+    await waitForStream(page)
+
+    const longText = Array.from({ length: 80 }, (_, i) => `Line ${i} of the answer.`).join('\n\n')
+    await push(page, [{ type: 'answer_delta', content: longText }])
+    await expect(page.getByTestId('streaming-answer')).toContainText('Line 79 of the answer.')
+
+    const area = page.locator('.chat-scroll-area')
+    // At the bottom, new text follows.
+    await expect
+      .poll(() => area.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeLessThan(5)
+
+    await area.evaluate((el) => (el.scrollTop = 0))
+    await push(page, [{ type: 'answer_delta', content: '\n\nOne more line.' }])
+    await expect(page.getByTestId('streaming-answer')).toContainText('One more line.')
+    await expect.poll(() => area.evaluate((el) => el.scrollTop)).toBe(0)
+  })
+
   test('answer_reset withdraws text written before a tool call', async ({ page }) => {
     await mockBackend(page)
     await installControlledStream(page)

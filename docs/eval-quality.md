@@ -22,6 +22,10 @@ Key architecture details:
 - Every `get_settings()` call during a case returns the case's fake `Settings` (one patch on
   `src.config._load_settings`), so no tool reads the real `.env`.
 - Unmocked URLs return **503** via `router.route().mock(return_value=httpx.Response(503, ...))`.
+- `_install_mocks()` turns `case.mocks` into respx routes. Most mocks return a fixed body; four options make a
+  mock answer from the request instead (`params`, `relative_times`, `filter_by_match`, `{{now}}`, in "Mock
+  guidelines" below). `src/eval/models.py` refuses a mock that uses one on the wrong body, and a mock key it does
+  not know, so a misspelt option fails to load instead of being ignored.
 - TrueNAS speaks JSON-RPC over `wss://` (#38), which respx cannot see. Every case runs with its own `FakeTruenas`
   (`src/agent/tools/truenas_fake.py`) answering the case's `truenas:` map of method → result; `auth.login_ex`
   succeeds, and a method the case does not list gets TrueNAS's "Method does not exist" error, the JSON-RPC
@@ -41,6 +45,50 @@ Key architecture details:
   No env var workaround is needed for local runs.
 
 ## Improvement History
+
+### 2026-12-20: realistic mocks for prom-range-query and prom-search-metrics (#111)
+
+The Opus 5.5 against 4.6 comparison (`journal/261220-opus-5-5-eval-comparison.md`) failed these two cases on 5.5
+in both runs and passed them on 4.6. The mock data caused it, not 503s:
+
+- `prom-range-query`: the bare `/api/v1/query_range` mock returned jellyfin's CPU series for **any** query, stamped
+  from 2024-01-15, while `get_current_time` said December 2026. Every instant query got an empty vector, and
+  `/api/v1/targets` returned the 503 catch-all. 5.5 ran two range queries, which the mock answered alike, and
+  answered "The data I got back doesn't line up". The judge quoted "old timestamps". 4.6 accepted the data.
+- `prom-search-metrics`: the label-values mock returned the same four names for any search term.
+  `prometheus_search_metrics` filters inside Prometheus through `match[]`, so 5.5 searched six times, decided "the
+  search looks broken" and called the forbidden `prometheus_instant_query`, which got the 503 catch-all. In the
+  re-run the judge then failed its true report of those 503s as fabricated: the judge's mock summary does not
+  mention the catch-all.
+
+Mock rule 4 (an exact `?query=` URL beats the bare URL) could not have helped: the range tool always sends `start`,
+`end` and `step`, so an exact URL never matches a range query. The runner gained four mock options (mock rules 4–7):
+`params` (match on some query parameters only), `relative_times` (fit matrix and vector timestamps to the request),
+`filter_by_match` (filter label values by `match[]`) and `{{now}}`. Unit tests cover each one in
+`tests/test_eval_integration.py::TestMockOptions`.
+
+The cases now:
+
+- `prom-range-query` keys the range and instant mocks on the jellyfin CPU query, in both quote styles; the range
+  series fits the request's window and still rises from 15% to 42% over the hour, with a 45% peak, so the rubric is
+  unchanged. Any other query gets an empty result. A filtering label-values mock lists the metric names the
+  case can answer, and a `/api/v1/targets` mock shows the `pve` and `prometheus` jobs up, scraped `{{now}}`.
+- `prom-search-metrics` filters a list of 44 metric names (node_exporter, cadvisor, pve, process and Go runtime),
+  21 with `memory` in the name and 23 with `mem`, so "memory", "mem" and "Swap" each find a different, plausible
+  set. The match is case-sensitive, as in Prometheus: "swap" finds only `container_memory_swap`. Metadata covers
+  the node, pve and container memory metrics only, and leaves out the `unit` field the tool does not read, so the
+  judge's summary of it stays under its 2,000-character cut.
+- `prometheus_instant_query` moved from `must_not_call` to `may_call` in `prom-search-metrics`. `must_not_call`
+  names a tool whose use shows the wrong approach: another data source (`grafana_get_alerts` here; Prometheus in
+  `loki-log-volume` and `truenas-pool-health`, whose answers live in Loki and TrueNAS). An instant query reads the
+  same Prometheus and is a sound way to check a search result or list names (`count by (__name__) (...)`), so
+  forbidding it failed a sensible approach on the tool score. `must_call` still requires the search. The case has no
+  `/api/v1/query` mock: a checking query cannot be predicted, and one body for every query is the flaw this entry
+  removes. A model that checks gets the 503 catch-all; the re-run will show whether that matters.
+- The judge's data summary now ends with the catch-all's answer (`HTTP 503 {"error": "unmocked"}`), for every
+  case, so a true report of an unmocked failure no longer reads as fabricated.
+
+No paid run in this change. The comparison is to be run again on these mocks, separately.
 
 ### 2026-12-20: service-location-not-guessed, and a grounding rule in the prompt
 
@@ -225,10 +273,34 @@ Lessons learned from debugging these failures:
    `truenas_pool_status` calls `pool.query` and `pool.dataset.query`, `truenas_list_shares` calls
    `sharing.nfs.query` and `sharing.smb.query` (and `smb.status` with `include_sessions`). The tools' own calls
    are in `src/agent/tools/truenas.py`. The case also needs `required_services: [truenas]`.
-4. **Answer each Prometheus query on its own** when the tools send several to `/api/v1/query`: a mock URL with
-   `?query=<exact PromQL>` matches only that query, and the first matching mock wins, so list the exact queries
-   first and the bare URL last (`service-location-not-guessed` does this).
-5. **Remember the 503 catch-all.** Any unmocked URL returns 503. If the agent tries to call
+4. **Answer each Prometheus query on its own with `params:`**, never with one body for every query. A mock with
+   `params: {query: "<exact PromQL>"}` matches a request that carries those parameters with those values and
+   ignores the rest, so it works on `/api/v1/query_range`, where the tool always adds `start`, `end` and `step`,
+   and on an instant query with `time`. A URL with `?query=...` in it matches only a request with exactly those
+   parameters and nothing else: it never matches a range query (#111). The runner installs `params` mocks before
+   the others, whatever order the case lists them in. A case that keys a URL on `params` must also list the bare
+   URL with the same method (the loader refuses it otherwise): that mock answers every other query, so give it an
+   empty result (`result: []`). The match is exact text, so list each spelling the agent is likely to send, for
+   example both quote styles of `{hostname='jellyfin'}` (`prom-range-query` does this). The older
+   `?query=` URLs in `service-location-not-guessed` still work, because its tools send `query` alone.
+5. **Make time series fit the request's window with `relative_times: true`.** On a matrix body each series'
+   values are spread over the request's own `start` to `end`, one point per `step`, interpolated linearly
+   between the listed values and moved by up to 4% of their value (seeded, so a repeated request gets the same
+   series), so the line does not read as ruler-straight. The first and last points keep their listed values. The
+   listed timestamps only give the values' relative positions, so write them as offsets (`[0, "0.15"]`,
+   `[900, "0.22"]`). On a vector body each sample is stamped with the request's `time`, or the current time.
+   Without it a fixed timestamp can be years before `get_current_time`, and a model may refuse the data, as
+   Opus 5.5 did in `prom-range-query` (#111). A request with no usable `start`, `end` and `step` gets
+   Prometheus's 400 `bad_data` error, and so does one over 11,000 points.
+6. **Filter metric searches with `filter_by_match: true`** on an `/api/v1/label/__name__/values` mock. The body
+   lists every metric name the fake Prometheus has. The response holds only the names matched by the request's
+   `match[]` `__name__` matcher (`=~` matches the whole name, as in Prometheus), so `prometheus_search_metrics`
+   finds different names for different terms. A `match[]` without a `__name__` matcher gets a 400, and no
+   `match[]` returns every name. A fixed list that answers every term the same way makes the search look broken
+   (#111).
+7. **Use `{{now}}` for a time that must look current**, such as a scrape target's `lastScrape`: every string in
+   a mock body that contains it gets the request time in RFC3339 UTC (`2026-12-20T21:04:05Z`).
+8. **Remember the 503 catch-all.** Any unmocked URL returns 503. If the agent tries to call
    tools from services not in `required_services`, those HTTP calls also return 503. The agent
    may interpret multiple 503s as a systemic connectivity issue.
 

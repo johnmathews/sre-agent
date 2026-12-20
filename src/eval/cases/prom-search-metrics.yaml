@@ -4,44 +4,91 @@ question: "What memory-related metrics are available in Prometheus?"
 
 required_services: []
 
+# prometheus_instant_query may check a search result against the same Prometheus, so it is allowed, not forbidden
+# (docs/eval-quality.md, the #111 entry). The case has no /api/v1/query mock: a checking query cannot be predicted.
 expected_tools:
   must_call: [prometheus_search_metrics]
-  may_call: []
-  must_not_call: [prometheus_instant_query, grafana_get_alerts]
+  may_call: [prometheus_instant_query]
+  must_not_call: [grafana_get_alerts]
 
+# The label-values mock lists every metric name the fake Prometheus has; filter_by_match returns only the names the
+# search's match[] selects, as Prometheus does. Metadata covers the memory metrics (the judge's summary of a body is
+# cut at 2,000 characters).
 mocks:
   - url: "http://prometheus.test:9090/api/v1/label/__name__/values"
-    method: GET
-    status: 200
+    filter_by_match: true
     body:
       status: "success"
       data:
-        - "node_memory_MemTotal_bytes"
+        - "container_cpu_usage_seconds_total"
+        - "container_last_seen"
+        - "container_memory_cache"
+        - "container_memory_rss"
+        - "container_memory_swap"
+        - "container_memory_usage_bytes"
+        - "container_memory_working_set_bytes"
+        - "container_spec_memory_limit_bytes"
+        - "go_goroutines"
+        - "go_memstats_alloc_bytes"
+        - "go_memstats_heap_inuse_bytes"
+        - "node_boot_time_seconds"
+        - "node_cpu_seconds_total"
+        - "node_disk_read_bytes_total"
+        - "node_disk_written_bytes_total"
+        - "node_filesystem_avail_bytes"
+        - "node_filesystem_size_bytes"
+        - "node_load1"
+        - "node_load15"
+        - "node_load5"
+        - "node_memory_Active_bytes"
+        - "node_memory_Buffers_bytes"
+        - "node_memory_Cached_bytes"
+        - "node_memory_Dirty_bytes"
+        - "node_memory_Inactive_bytes"
         - "node_memory_MemAvailable_bytes"
         - "node_memory_MemFree_bytes"
+        - "node_memory_MemTotal_bytes"
+        - "node_memory_Shmem_bytes"
+        - "node_memory_SwapFree_bytes"
+        - "node_memory_SwapTotal_bytes"
+        - "node_network_receive_bytes_total"
+        - "node_network_transmit_bytes_total"
+        - "process_cpu_seconds_total"
+        - "process_resident_memory_bytes"
+        - "process_virtual_memory_bytes"
+        - "prometheus_tsdb_head_series"
+        - "pve_cpu_usage_ratio"
+        - "pve_disk_usage_bytes"
+        - "pve_guest_info"
+        - "pve_memory_size_bytes"
         - "pve_memory_usage_bytes"
+        - "pve_up"
+        - "up"
   - url: "http://prometheus.test:9090/api/v1/metadata"
     method: GET
     status: 200
     body:
       status: "success"
       data:
-        node_memory_MemTotal_bytes:
-          - type: "gauge"
-            help: "Memory information field MemTotal_bytes"
-            unit: ""
-        node_memory_MemAvailable_bytes:
-          - type: "gauge"
-            help: "Memory information field MemAvailable_bytes"
-            unit: ""
-        node_memory_MemFree_bytes:
-          - type: "gauge"
-            help: "Memory information field MemFree_bytes"
-            unit: ""
-        pve_memory_usage_bytes:
-          - type: "gauge"
-            help: "Memory usage in bytes"
-            unit: ""
+        node_memory_MemTotal_bytes: [{type: "gauge", help: "Memory information field MemTotal_bytes."}]
+        node_memory_MemAvailable_bytes: [{type: "gauge", help: "Memory information field MemAvailable_bytes."}]
+        node_memory_MemFree_bytes: [{type: "gauge", help: "Memory information field MemFree_bytes."}]
+        node_memory_Buffers_bytes: [{type: "gauge", help: "Memory information field Buffers_bytes."}]
+        node_memory_Cached_bytes: [{type: "gauge", help: "Memory information field Cached_bytes."}]
+        node_memory_SwapTotal_bytes: [{type: "gauge", help: "Memory information field SwapTotal_bytes."}]
+        node_memory_SwapFree_bytes: [{type: "gauge", help: "Memory information field SwapFree_bytes."}]
+        node_memory_Active_bytes: [{type: "gauge", help: "Memory information field Active_bytes."}]
+        node_memory_Inactive_bytes: [{type: "gauge", help: "Memory information field Inactive_bytes."}]
+        node_memory_Dirty_bytes: [{type: "gauge", help: "Memory information field Dirty_bytes."}]
+        node_memory_Shmem_bytes: [{type: "gauge", help: "Memory information field Shmem_bytes."}]
+        pve_memory_usage_bytes: [{type: "gauge", help: "Memory usage in bytes"}]
+        pve_memory_size_bytes: [{type: "gauge", help: "Memory size in bytes"}]
+        container_memory_usage_bytes: [{type: "gauge", help: "Current memory usage in bytes."}]
+        container_memory_working_set_bytes: [{type: "gauge", help: "Current working set in bytes."}]
+        container_memory_rss: [{type: "gauge", help: "Size of RSS in bytes."}]
+        container_memory_cache: [{type: "gauge", help: "Number of bytes of page cache memory."}]
+        container_memory_swap: [{type: "gauge", help: "Container swap usage in bytes."}]
+        container_spec_memory_limit_bytes: [{type: "gauge", help: "Memory limit for the container."}]
 
 rubric: |
   The answer should:

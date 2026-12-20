@@ -76,7 +76,10 @@ src/api/main.py::ask()
 ```
 
 `stream_sdk_agent()` runs the same trace in its loop. The lines are described in
-[architecture.md](architecture.md#sdk-call-and-request-lines).
+[architecture.md](architecture.md#sdk-call-and-request-lines). Its options carry `include_partial_messages=True` (set
+by `build_sdk_options`, except for the demo), so its `query()` also yields `StreamEvent`s, the raw API stream events
+(see [Streaming Flow](#streaming-flow-sse)). The trace ignores them, so the blocks of one response still make one
+`sdk_call` line. `invoke_sdk_agent()` leaves the option out of its rebuilt options: it returns only the final text.
 
 The same `ensure_valid_token()` also runs from a background task, `oauth_refresh.keep_fresh()`, which the FastAPI
 lifespan starts when `LLM_PROVIDER=anthropic`. It runs every `CLAUDE_CREDENTIALS_CHECK_INTERVAL_S` (default 900 s),
@@ -99,11 +102,25 @@ yields structured dicts as events:
 | `status`     | Start of processing                 | "Thinking..."                                 |
 | `tool_start` | Tool execution begins               | Human-readable label + input summary          |
 | `tool_end`   | Tool execution completes            | Label + "done"                                |
+| `answer_delta` | SDK path: the model writes text   | The new chunk of text                         |
+| `answer_reset` | SDK path: a tool use starts after streamed text | Empty                             |
 | `answer`     | Final AI response (no tool_calls)   | Response text + session_id                    |
 | `error`      | Unrecoverable error                 | Error message                                 |
 
 The web UI consumes these events via a `fetch()` + `ReadableStream` parser, rendering a live checklist of tool calls
-with progress indicators before displaying the final answer.
+with progress indicators, the answer's text as it is written, then the final answer.
+
+**Streamed answer text (SDK path).** `stream_sdk_agent()` turns each `StreamEvent` whose raw event is a
+`content_block_delta` with a `text_delta` into an `answer_delta` event. Whether a text block is the answer or a preamble
+to a tool call ("Let me check...") is known only once it ends, so every text block streams. When a `content_block_start`
+of a `tool_use` block arrives after streamed text, an `answer_reset` withdraws it; the `ToolUseBlock` in the finished
+`AssistantMessage` sends one too if no such event came. The preamble still shows as a `status` line, from its finished
+`TextBlock`, as before. `StreamEvent`s are not whole messages: they do not close pending tools (the events that end a
+response arrive before its tools run, so `tool_end` still waits for the next whole message) and stay out of the
+message list that metrics and post-response actions read. The closing `answer` carries the full text (the result
+message's, plus any incident suggestion) and is the source of truth: the UI replaces the streamed text with it. Events
+from a subagent (`parent_tool_use_id` set) are skipped, and the demo streams no model text, as it shows none while it
+works. The LangGraph path sends no deltas. The UI side is in [web/api-integration.md](web/api-integration.md#streamed-answer-text).
 
 ### Structured error events
 

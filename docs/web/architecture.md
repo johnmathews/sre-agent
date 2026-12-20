@@ -65,8 +65,9 @@ Each Pinia store owns a slice:
 
 - **`useChatStore`** — all conversation streaming state, keyed by session ID.
   Internally uses a `Map<sessionId, SessionStreamState>` where each entry holds
-  `messages`, `isStreaming`, `currentStatus`, `completedTools`, `streamError`,
-  and an `AbortController`. An `activeSessionId` ref determines which session
+  `messages`, `isStreaming`, `currentStatus`, `streamingText` (the answer so
+  far, from `answer_delta`), `completedTools`, `toolStartTime` and an
+  `AbortController`. An `activeSessionId` ref determines which session
   is displayed; computed properties expose the active session's state for
   backward-compatible component access. Multiple conversations can stream
   simultaneously — switching conversations does not abort background streams.
@@ -99,6 +100,8 @@ data: {"type": "status", "content": "Initializing..."}\n\n
 data: {"type": "status", "content": "Thinking..."}\n\n
 data: {"type": "tool_start", "content": "Querying Prometheus — up{job='node'}"}\n\n
 data: {"type": "tool_end", "content": "Querying Prometheus — up{job='node'}"}\n\n
+data: {"type": "answer_delta", "content": "CPU is at "}\n\n
+data: {"type": "answer_delta", "content": "73%..."}\n\n
 data: {"type": "status", "content": "Synthesizing response..."}\n\n
 data: {"type": "answer", "content": "CPU is at 73%..."}\n\n
 ```
@@ -107,6 +110,10 @@ The Anthropic backend path emits richer status events throughout the request
 lifecycle: `"Initializing..."` during token refresh, `"Thinking..."` at
 startup, intermediate reasoning text, tool start/end events with parameter
 summaries, and `"Synthesizing response..."` during final answer generation.
+It also streams the answer's text as `answer_delta` events while the model
+writes it, with `answer_reset` withdrawing text that turned out to precede a
+tool call; the closing `answer` replaces the streamed text
+([api-integration.md](api-integration.md#streamed-answer-text)).
 `completedTools` entries are `{ name, duration }` objects, enabling the
 `ToolProgress` component to show elapsed times.
 

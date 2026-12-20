@@ -13,7 +13,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolResultBlock, ToolUseBlock, UserMessage
+from claude_agent_sdk.types import (
+    AssistantMessage,
+    ResultMessage,
+    StreamEvent,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 
 from src.observability.metrics import (
     LLM_CALLS_TOTAL,
@@ -159,7 +166,9 @@ class SdkRequestTrace:
       ``AssistantMessage`` per content block, all with the same ``message_id``, so they are folded into one call: its
       usage is the last block's (the most complete ``output`` count) and ``elapsed_ms`` is when that block arrived,
       counted from the trace's creation. A message with no ``message_id`` is a call of its own. A call's line is
-      written when a message from another call arrives, or at ``finish()``.
+      written when a message from another call arrives, or at ``finish()``. A ``StreamEvent`` (the partial-message
+      events ``include_partial_messages`` adds, which arrive between the blocks of one response) is ignored: it
+      neither opens nor closes a call.
     - One ``sdk_request`` line at ``finish()``: the number of calls, the elapsed time and the time to the first
       assistant message.
     - The standard ``tool_call`` line and tool metrics (``observe_tool_call``) for each documentation-MCP tool use
@@ -185,6 +194,8 @@ class SdkRequestTrace:
     def observe(self, msg: SdkMessage) -> None:
         """Take one message from the SDK stream, in order."""
         try:
+            if isinstance(msg, StreamEvent):
+                return
             if isinstance(msg, AssistantMessage):
                 self._on_assistant(msg)
             else:

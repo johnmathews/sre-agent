@@ -9,6 +9,11 @@
 //   3. "Stream ended without an answer" detection — a clean close with no
 //      `answer` event is treated as transient (retry once).
 //
+// `answer_delta` events are progress, not an answer: a stream that drops
+// after deltas but before `answer` still goes through recovery and retry.
+// Before a retry, an `answer_reset` drops the dead attempt's partial text so
+// the new attempt's deltas do not append to it.
+//
 // The triage that motivated this layer: an iOS network handoff killed the
 // streaming `fetch()` mid-response. The server had already persisted the
 // answer; the client showed Safari's opaque "Load failed". This layer
@@ -57,10 +62,12 @@ export async function* streamWithRecovery(
     attempt += 1
     let yieldedAnswer = false
     let yieldedError = false
+    let yieldedDelta = false
     try {
       for await (const event of streamAsk(req, signal)) {
         yield event
         if (event.type === 'answer') yieldedAnswer = true
+        if (event.type === 'answer_delta') yieldedDelta = true
         // The agent emitted a clean error event — terminal, but the upstream
         // chat store is responsible for surfacing it as an ErrorBubble. Don't
         // confuse this with a mid-stream failure.
@@ -104,6 +111,7 @@ export async function* streamWithRecovery(
 
       // Network or 5xx: one retry with backoff.
       if (attempt < maxAttempts) {
+        if (yieldedDelta) yield { type: 'answer_reset', content: '' }
         onStatus?.('reconnecting')
         await delay(RETRY_BACKOFF_MS, signal)
         continue

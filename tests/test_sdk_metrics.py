@@ -7,6 +7,7 @@ import pytest
 from claude_agent_sdk.types import (
     AssistantMessage,
     ResultMessage,
+    StreamEvent,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -272,6 +273,37 @@ class TestSdkRequestTrace:
             "sdk_call n=2 model=m input=3 cache_read=1200 cache_creation=45000 output=7 elapsed_ms=4000",
         ]
         assert _sdk_lines(caplog, "sdk_request ") == ["sdk_request calls=2 elapsed_ms=4250 first_message_ms=2000"]
+
+    def test_stream_events_do_not_split_a_call(self, caplog: pytest.LogCaptureFixture) -> None:
+        """With include_partial_messages, StreamEvents arrive between the blocks of one response: still one call."""
+        clock = _Clock()
+        trace = SdkRequestTrace(clock=clock)
+        caplog.set_level(logging.INFO, logger=SDK_LOGGER)
+
+        def event(kind: str) -> StreamEvent:
+            return StreamEvent(uuid="u", session_id="s", event={"type": kind})
+
+        trace.observe(event("message_start"))
+        clock.now = 101.0
+        trace.observe(AssistantMessage(content=[TextBlock(text="hm")], model="m", usage=_USAGE, message_id="a"))
+        trace.observe(event("content_block_start"))
+        trace.observe(event("content_block_delta"))
+        clock.now = 102.0
+        trace.observe(
+            AssistantMessage(
+                content=[ToolUseBlock(id="t1", name="mcp__sre__x", input={})],
+                model="m",
+                usage={**_USAGE, "output_tokens": 40},
+                message_id="a",
+            )
+        )
+        trace.observe(event("message_stop"))
+        trace.finish()
+
+        assert _sdk_lines(caplog, "sdk_call ") == [
+            "sdk_call n=1 model=m input=3 cache_read=1200 cache_creation=45000 output=40 elapsed_ms=2000",
+        ]
+        assert _sdk_lines(caplog, "sdk_request ")[0].startswith("sdk_request calls=1 ")
 
     def test_messages_without_id_are_separate_calls(self, caplog: pytest.LogCaptureFixture) -> None:
         trace = SdkRequestTrace(clock=_Clock())

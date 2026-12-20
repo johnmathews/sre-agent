@@ -20,6 +20,7 @@ from claude_agent_sdk.types import (
     McpServerConfig,
     Message,
     ResultMessage,
+    StreamEvent,
     TextBlock,
     ToolUseBlock,
 )
@@ -178,6 +179,9 @@ def build_sdk_options(
         disallowed_tools=_BLOCKED_BUILTINS,
         permission_mode="bypassPermissions",
         max_turns=settings.demo_max_turns if demo else 25,
+        # StreamEvents with the answer's text deltas, which stream_sdk_agent sends as answer_delta. Not for the demo:
+        # it never shows the model's own text while it works (DEMO_STATUS_MESSAGE).
+        include_partial_messages=not demo,
         # Strip ANTHROPIC_API_KEY from the CLI subprocess environment.
         # The app's Settings validator requires this env var, but the CLI
         # must NOT see it: the CLI treats ANTHROPIC_API_KEY as an X-Api-Key
@@ -263,7 +267,8 @@ async def invoke_sdk_agent(
             await ensure_valid_token()
     settings = get_settings()
 
-    # Rebuild system prompt with fresh timestamps each call
+    # Rebuild system prompt with fresh timestamps each call. include_partial_messages is left out on purpose: this
+    # path returns only the final text, so it wants no StreamEvents.
     options = ClaudeAgentOptions(
         system_prompt=_build_system_prompt(),
         model=options.model,
@@ -401,6 +406,23 @@ def _summarize_sdk_tool_input(tool_input: dict[str, Any] | None) -> str:
     return ""
 
 
+def _text_delta(event: dict[str, Any]) -> str:
+    """The text of a raw ``content_block_delta`` stream event carrying a ``text_delta``, else empty."""
+    if event.get("type") != "content_block_delta":
+        return ""
+    delta = event.get("delta")
+    if not isinstance(delta, dict) or delta.get("type") != "text_delta":
+        return ""
+    text = delta.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _starts_tool_use(event: dict[str, Any]) -> bool:
+    """Whether a raw stream event starts a ``tool_use`` content block."""
+    block = event.get("content_block")
+    return event.get("type") == "content_block_start" and isinstance(block, dict) and block.get("type") == "tool_use"
+
+
 async def stream_sdk_agent(
     options: ClaudeAgentOptions,
     message: str,
@@ -409,12 +431,17 @@ async def stream_sdk_agent(
     """Stream SDK agent events as dicts suitable for SSE.
 
     Yields dicts with keys:
-      - type: "status" | "tool_start" | "tool_end" | "answer" | "error"
-      - content: human-readable text
+      - type: "status" | "tool_start" | "tool_end" | "answer_delta" | "answer_reset" | "answer" | "error"
+      - content: human-readable text; on "answer_delta" the next chunk of the model's text, on "answer_reset" empty
       - tool_name (on "tool_start" / "tool_end"): short tool name
       - session_id (only on "answer"): the session ID
       - reason (only on "error"): machine-readable failure code
       - detail (only on "error"): raw underlying cause, for a details view
+
+    Text streams as ``answer_delta`` while the model writes it, for every text block: whether a tool call follows is
+    known only once the block ends. When a tool use starts after streamed text, ``answer_reset`` withdraws that text
+    (it was "Let me check...", which stays a status line). The closing ``answer`` carries the full text and is the
+    source of truth; a client replaces the streamed text with it. The demo streams no model text.
     """
     from src.agent.oauth_refresh import ensure_valid_token
 
@@ -425,7 +452,8 @@ async def stream_sdk_agent(
             await ensure_valid_token()
     settings = get_settings()
 
-    # Rebuild system prompt with fresh timestamps
+    # Rebuild system prompt with fresh timestamps. Every other field build_sdk_options sets must be copied here, or it
+    # is silently dropped (tests/test_sdk_agent.py checks).
     options = ClaudeAgentOptions(
         system_prompt=_build_system_prompt(),
         model=options.model,
@@ -438,6 +466,7 @@ async def stream_sdk_agent(
         tools=options.tools,
         setting_sources=options.setting_sources,
         cwd=options.cwd,
+        include_partial_messages=options.include_partial_messages,
     )
 
     # Load history
@@ -453,9 +482,26 @@ async def stream_sdk_agent(
     result_msg: ResultMessage | None = None
     last_text_block = ""
     pending_tools: list[str] = []
+    stream_text = not demo_request.get()  # the demo's model text may carry an API error: never streamed
+    streamed = False  # answer_delta text sent since the last answer_reset
 
     try:
         async for msg in query(prompt=full_prompt, options=options):
+            trace.observe(msg)
+            if isinstance(msg, StreamEvent):
+                # A partial-message event, not a whole message: it ends no pending tool (the events after a tool
+                # use arrive before the tool runs) and stays out of all_messages.
+                if not stream_text or msg.parent_tool_use_id is not None:
+                    continue
+                text = _text_delta(msg.event)
+                if text:
+                    streamed = True
+                    yield {"type": "answer_delta", "content": text}
+                elif streamed and _starts_tool_use(msg.event):
+                    streamed = False
+                    yield {"type": "answer_reset", "content": ""}
+                continue
+
             if pending_tools:
                 for name in pending_tools:
                     end_label = tool_label(name)
@@ -463,10 +509,12 @@ async def stream_sdk_agent(
                 pending_tools = []
 
             all_messages.append(msg)
-            trace.observe(msg)
             if isinstance(msg, AssistantMessage):
                 for block in msg.content:
                     if isinstance(block, ToolUseBlock):
+                        if streamed:  # no content_block_start came for this tool use
+                            streamed = False
+                            yield {"type": "answer_reset", "content": ""}
                         short_name = _tool_display_name(block.name)
                         label = tool_label(short_name)
                         summary = _summarize_sdk_tool_input(block.input if hasattr(block, "input") else None)

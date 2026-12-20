@@ -71,6 +71,8 @@ export interface SseEvent {
   session_id?: string
   reason?: string
   detail?: string
+  tool_name?: string
+  tool_id?: string
 }
 
 /** Build an SSE body from a list of events. */

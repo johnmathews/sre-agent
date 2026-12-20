@@ -461,6 +461,8 @@ async def stream_sdk_agent(
       - type: "status" | "tool_start" | "tool_end" | "answer_delta" | "answer_reset" | "answer" | "error"
       - content: human-readable text; on "answer_delta" the next chunk of the model's text, on "answer_reset" empty
       - tool_name (on "tool_start" / "tool_end"): short tool name
+      - tool_id (on "tool_start" / "tool_end"): the tool-use id, the same on one tool's start and end, so a client
+        pairs them when tools run in parallel (two calls of one tool share a name, #110)
       - session_id (only on "answer"): the session ID
       - reason (only on "error"): machine-readable failure code
       - detail (only on "error"): raw underlying cause, for a details view
@@ -527,8 +529,9 @@ async def stream_sdk_agent(
                 # A tool ends on its own result, in the order the results arrive; nothing else ends one (#110).
                 for result_block in msg.content:
                     if isinstance(result_block, ToolResultBlock) and result_block.tool_use_id in pending_tools:
-                        name = pending_tools.pop(result_block.tool_use_id)
-                        yield {"type": "tool_end", "content": tool_label(name), "tool_name": name}
+                        tool_id = result_block.tool_use_id
+                        name = pending_tools.pop(tool_id)
+                        yield {"type": "tool_end", "content": tool_label(name), "tool_name": name, "tool_id": tool_id}
             elif isinstance(msg, AssistantMessage):
                 for block in msg.content:
                     if isinstance(block, ToolUseBlock):
@@ -541,7 +544,7 @@ async def stream_sdk_agent(
                         summary = _summarize_sdk_tool_input(block.input if hasattr(block, "input") else None)
                         if summary:
                             label = f"{label} — {summary}"
-                        yield {"type": "tool_start", "content": label, "tool_name": short_name}
+                        yield {"type": "tool_start", "content": label, "tool_name": short_name, "tool_id": block.id}
                         pending_tools[block.id] = short_name
                     elif isinstance(block, TextBlock) and block.text:
                         last_text_block = block.text
@@ -577,8 +580,8 @@ async def stream_sdk_agent(
     finally:
         trace.finish()
 
-    for name in pending_tools.values():  # tools that never got a result
-        yield {"type": "tool_end", "content": tool_label(name), "tool_name": name}
+    for tool_id, name in pending_tools.items():  # tools that never got a result
+        yield {"type": "tool_end", "content": tool_label(name), "tool_name": name, "tool_id": tool_id}
 
     yield {"type": "status", "content": "Synthesizing response..."}
 

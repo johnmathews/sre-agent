@@ -399,6 +399,8 @@ async def stream_agent(
         ("answer_delta" and "answer_reset" come from the SDK path only; see stream_sdk_agent)
       - content: human-readable text
       - tool_name (optional): raw tool name for tool events
+      - tool_id (optional, on tool events): the same on one tool's start and end (SDK: the tool-use id; LangGraph:
+        the run id), so a client pairs them when tools run in parallel (#110)
       - session_id (only on "answer"): the effective session ID
       - reason (only on "error"): machine-readable failure code
       - detail (only on "error"): raw underlying cause, for a details view
@@ -460,6 +462,10 @@ async def _stream_langgraph_agent(
             event_type: str = event.get("event", "")
             event_name: str = event.get("name", "")
             data: dict[str, Any] = event.get("data", {})
+            # The run id is the one id on both a tool's start and its end; the tool-call id is only on the end's
+            # ToolMessage. Left out when absent, so the UI falls back to its single timer.
+            run_id = event.get("run_id")
+            tool_id: dict[str, str] = {"tool_id": str(run_id)} if run_id else {}
 
             if event_type == "on_tool_start":
                 label = tool_label(event_name)
@@ -469,6 +475,7 @@ async def _stream_langgraph_agent(
                     "type": "tool_start",
                     "content": content,
                     "tool_name": event_name,
+                    **tool_id,
                 }
 
             elif event_type == "on_tool_end":
@@ -477,6 +484,7 @@ async def _stream_langgraph_agent(
                     "type": "tool_end",
                     "content": f"{label} — done",
                     "tool_name": event_name,
+                    **tool_id,
                 }
 
     except Exception as exc:

@@ -393,6 +393,33 @@ class TestToolLabels:
         assert starts == [(s.name, s.label) for s in specs]
         assert ends == [(s.name, f"{s.label} — done") for s in specs]
 
+    @pytest.mark.integration
+    async def test_tool_events_carry_the_run_id(self, mock_settings: object) -> None:
+        """#110: start and end of one tool run share LangChain's run id, the one id both events have.
+
+        The tool-call id is only on the end event's ToolMessage, so it cannot pair a start.
+        """
+        mock_agent = AsyncMock()
+
+        async def fake_stream(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+            for run_id in ("run-a", "run-b"):
+                yield {"event": "on_tool_start", "name": "get_current_time", "run_id": run_id, "data": {"input": {}}}
+            for run_id in ("run-b", "run-a"):
+                yield {"event": "on_tool_end", "name": "get_current_time", "run_id": run_id, "data": {"output": "ok"}}
+
+        mock_agent.astream_events = fake_stream
+        mock_agent.aget_state = AsyncMock(return_value=AsyncMock(values={"messages": [AIMessage(content="ok")]}))
+
+        events = [e async for e in _stream_langgraph_agent(mock_agent, "q", session_id="s1")]
+
+        tool_events = [(e["type"], e.get("tool_id")) for e in events if e["type"] in ("tool_start", "tool_end")]
+        assert tool_events == [
+            ("tool_start", "run-a"),
+            ("tool_start", "run-b"),
+            ("tool_end", "run-b"),
+            ("tool_end", "run-a"),
+        ]
+
 
 class TestSummarizeToolInput:
     """_summarize_tool_input produces concise descriptions."""
@@ -502,6 +529,9 @@ class TestStreamAgent:
 
         tool_end = next(e for e in events if e["type"] == "tool_end")
         assert tool_end["tool_name"] == "prometheus_instant_query"
+        # Pin: an event without a run id gives no tool_id; the UI then times it with its single timer.
+        assert "tool_id" not in tool_start
+        assert "tool_id" not in tool_end
 
         # Answer comes from checkpoint, not stream events
         answer = next(e for e in events if e["type"] == "answer")

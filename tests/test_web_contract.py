@@ -76,6 +76,19 @@ def _server_event_types() -> set[str]:
     return types
 
 
+def _server_event_keys() -> set[str]:
+    """Every key of those event literals: the fields an /ask/stream event can carry."""
+    keys: set[str] = set()
+    for path in STREAM_SOURCES:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Dict):
+                continue
+            literal = {k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+            if {"type", "content"} <= literal:
+                keys |= literal
+    return keys
+
+
 # UI interface -> (module, server type, direction). Resolved lazily: importing src.api.main reads settings.
 _MAPPING: dict[str, tuple[str, str, str]] = {
     "StreamRequest": ("src.api.main", "AskRequest", "request"),
@@ -136,6 +149,19 @@ def test_stream_event_types_match_ui() -> None:
     server = _server_event_types()
     assert server, "found no stream events in the server; has the stream code moved?"
     assert server == ui, f"server only: {sorted(server - ui)}; UI only: {sorted(ui - server)}"
+
+
+def test_stream_event_fields_the_ui_reads_are_sent() -> None:
+    """Each field the UI's StreamEvent declares is one the server's events carry (tool_id included, #110).
+
+    Only `type` and `content` are on every event, so the UI must treat every other field as optional.
+    """
+    ui_fields = _ts_interfaces(_ts_sources())["StreamEvent"]
+    server = _server_event_keys()
+    unknown = sorted(set(ui_fields) - server)
+    assert not unknown, f"StreamEvent declares {unknown}, which no server event carries"
+    loose = sorted(name for name, optional in ui_fields.items() if not optional and name not in {"type", "content"})
+    assert not loose, f"StreamEvent treats {loose} as always present, but only some events carry them"
 
 
 def test_error_reasons_the_ui_checks_exist_on_the_server() -> None:

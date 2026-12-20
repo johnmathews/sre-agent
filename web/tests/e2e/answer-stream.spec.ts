@@ -212,3 +212,62 @@ test.describe('answer text streams while it is written', () => {
     await expect(page.getByRole('alert')).toHaveCount(0)
   })
 })
+
+// #110: tools run in parallel, and two calls of one tool share a name and a
+// label, so each tool's duration must come from its own start, paired by
+// `tool_id`. The page clock makes the durations exact.
+test.describe('tool durations', () => {
+  const label = 'Checking the time'
+
+  /** The completed-tool rows for `label`, in the order the tools ended. */
+  function doneRows(page: Page) {
+    return page.locator('li').filter({ has: page.locator('code', { hasText: label }) })
+  }
+
+  test('parallel calls of one tool each show their own duration', async ({ page }) => {
+    await page.clock.install()
+    await mockBackend(page)
+    await installControlledStream(page)
+    await page.goto('/')
+    await send(page, 'what time is it?')
+    await waitForStream(page)
+
+    const tool = { content: label, tool_name: 'get_current_time' }
+    await push(page, [{ type: 'tool_start', ...tool, tool_id: 'toolu_a' }])
+    await page.clock.runFor(1_000)
+    await push(page, [{ type: 'tool_start', ...tool, tool_id: 'toolu_b' }])
+    await page.clock.runFor(2_000)
+    await push(page, [{ type: 'tool_end', ...tool, tool_id: 'toolu_a' }]) // A ran 3 s
+    await expect(doneRows(page)).toHaveCount(1)
+    await page.clock.runFor(3_000)
+    await push(page, [{ type: 'tool_end', ...tool, tool_id: 'toolu_b' }]) // B ran 5 s
+
+    await expect(doneRows(page)).toHaveCount(2)
+    await expect(doneRows(page).nth(0)).toContainText('(3s)')
+    await expect(doneRows(page).nth(1)).toContainText('(5s)')
+
+    await push(page, [{ type: 'answer', content: 'It is 22:00.', session_id: 'mc000004' }])
+    await page.evaluate(() => window.__sse!.close())
+    await expect(page.getByText('It is 22:00.')).toBeVisible()
+  })
+
+  test('a tool event without tool_id still gets a duration (older server)', async ({ page }) => {
+    await page.clock.install()
+    await mockBackend(page)
+    await installControlledStream(page)
+    await page.goto('/')
+    await send(page, 'what time is it?')
+    await waitForStream(page)
+
+    await push(page, [{ type: 'tool_start', content: label }])
+    await page.clock.runFor(2_000)
+    await push(page, [{ type: 'tool_end', content: label }])
+
+    await expect(doneRows(page)).toHaveCount(1)
+    await expect(doneRows(page).nth(0)).toContainText('(2s)')
+
+    await push(page, [{ type: 'answer', content: 'It is 22:00.', session_id: 'mc000005' }])
+    await page.evaluate(() => window.__sse!.close())
+    await expect(page.getByText('It is 22:00.')).toBeVisible()
+  })
+})

@@ -64,8 +64,8 @@ The chat interaction is Server-Sent Events. The protocol on the wire:
 Content-Type: text/event-stream
 
 data: {"type": "status", "content": "Thinking..."}\n\n
-data: {"type": "tool_start", "content": "prometheus_query"}\n\n
-data: {"type": "tool_end", "content": "prometheus_query"}\n\n
+data: {"type": "tool_start", "content": "Querying Prometheus", "tool_name": "prometheus_instant_query", "tool_id": "toolu_01"}\n\n
+data: {"type": "tool_end", "content": "Querying Prometheus", "tool_name": "prometheus_instant_query", "tool_id": "toolu_01"}\n\n
 data: {"type": "answer_delta", "content": "CPU is "}\n\n
 data: {"type": "answer_delta", "content": "at 73%..."}\n\n
 data: {"type": "answer", "content": "CPU is at 73%...", "session_id": "abc12345"}\n\n
@@ -80,8 +80,8 @@ server holds the connection open until it finishes or errors.
 |--------------|--------------------------------------|------------------------------------|
 | `heartbeat`  | empty                                | ignored (keep-alive)               |
 | `status`     | transient status line                | shown in `ToolProgress` as ⏳      |
-| `tool_start` | tool name                            | shown in `ToolProgress` as ⏳      |
-| `tool_end`   | tool name                            | appended to completed list (✓)     |
+| `tool_start` | tool label (may carry `tool_id`)     | shown in `ToolProgress` as ⏳; starts that tool's timer |
+| `tool_end`   | tool label (may carry `tool_id`)     | appended to completed list (✓) with that tool's duration |
 | `answer_delta` | the next chunk of the model's text | appended to the streamed answer bubble |
 | `answer_reset` | empty                              | streamed answer bubble cleared     |
 | `answer`     | final answer text (may include `session_id`) | terminal: replaces the streamed text, appended to messages |
@@ -117,6 +117,27 @@ parallel tool calls each tool ends on its own result ("Tool ends" in
 - The LangGraph (OpenAI) path and the public demo send no deltas; the UI
   shows the answer when `answer` arrives, as before. An older UI ignores the
   two new types and shows the answer at the end.
+
+### Tool durations
+
+`tool_start` and `tool_end` carry `tool_id`, the same on one tool's start and
+its end (the SDK's tool-use id, or LangChain's run id on the LangGraph path;
+[code-flow.md](../code-flow.md#streaming-flow-sse)). Tools can run in
+parallel, and two calls of one tool share a name and a label, so only the id
+pairs a start with its end (#110).
+
+- The store keeps each running tool's start time in `toolStartTimes`, keyed
+  on `tool_id`. A `tool_end` takes its own start from there, so each
+  completed row shows that tool's own duration. Rows go in the order the
+  tools end.
+- An event without `tool_id` (an older server, or a LangGraph event with no
+  run id) uses one timer, as before: a start sets it, an end reads and clears
+  it.
+- The ⏳ row still shows the latest `tool_start` label, and any `tool_end`
+  clears it, so while parallel tools run it may show nothing until the next
+  event.
+- The server sends `tool_name` (the short tool name) on both events too; the
+  UI does not read it.
 
 ### Error event fields
 

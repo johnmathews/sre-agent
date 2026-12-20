@@ -18,7 +18,7 @@ Key architecture details:
   Agent SDK (`anthropic`, the path production runs). On the SDK path the tool server runs in the eval process, so the
   case's HTTP mocks answer its tools, and the called tools come from the `ToolUseBlock`s. Until #51 (2026-12-05)
   every case failed with `AttributeError: 'SREAgent' object has no attribute 'ainvoke'`, which is why no run is
-  recorded after 2026-03-01. The SDK path has a mocked test only; no paid run has used it yet.
+  recorded after 2026-03-01. The first paid runs on the SDK path were `service-location-not-guessed` (2026-12-20).
 - Every `get_settings()` call during a case returns the case's fake `Settings` (one patch on
   `src.config._load_settings`), so no tool reads the real `.env`.
 - Unmocked URLs return **503** via `router.route().mock(return_value=httpx.Response(503, ...))`.
@@ -36,6 +36,48 @@ Key architecture details:
   agent, and `make eval` runs `check_judge` first, so a refused login stops the run (exit 2) before any case.
 
 ## Improvement History
+
+### 2026-12-20: service-location-not-guessed, and a grounding rule in the prompt
+
+In production the agent said the Minecraft server "runs as a TrueNAS app" after `container_status` found no
+container: it is Proxmox LXC 118, and no TrueNAS lookup came before the claim. The new case asks "is the minecraft
+server happy and working?" with Gatus healthy, container-status series on two other hosts, a `pve_guest_info` series
+for LXC 118 (read by `container_status` after an empty name match), and TrueNAS apps without minecraft. Its rubric
+fails any placement or reason the data does not show, including "not Docker": the guest carries the tag `docker`.
+
+`system_prompt.md` §Guidelines gained "State only what a tool showed" (placement, what a service is, its setup and
+why a source has no data for it come from a tool result; an empty result is reported as empty with the next lookup;
+anything else is labelled an assumption or left out), and "Be an SRE, not a parrot" now analyses what the tools
+returned. `demo_system_prompt.md` has the same rule without the container sentence.
+
+Runs on `claude-opus-4-6`, Haiku 4.5 judge:
+
+| Prompt | Runs | Passed | What the failing answers said |
+| --- | --- | --- | --- |
+| Before the rule | 2 | 0 | "The server runs as a Proxmox LXC container (not Docker), so it doesn't have per-container metrics" |
+| Rule | 3 | 2 | "runs as a standalone LXC container (not inside Docker), so it doesn't show up in the Docker container-status exporter" |
+| Rule plus the `container_status` sentence | 2 | 1 | "runs as a standalone LXC container (not Docker), which is why it doesn't appear in Docker container monitoring" |
+| Rule, sentence, and `container_status` printing the guest's Proxmox tags (`tags docker, games`) | 2 | 2 | none |
+
+No run said TrueNAS, and every run named LXC 118 from the tool output. The guess that is left is "not Docker", and
+only on the short path (`service_health` and `container_status`, nothing else). Answers that also read the guest's
+config passed. The first baseline run's judge failed (below) and is not counted. `container_status` now prints the
+guest's Proxmox tags after an empty name match, so the `docker` tag sits next to the "no coverage" line; with it both
+runs passed. Two runs is a small sample: watch this case.
+
+The judge first passed a "not Docker" answer as "a valid reason supported by the data", so criterion 4 names that
+reason as a failure.
+
+Mocks: a URL with `?query=...` matches only that exact query (respx compares every parameter), and the first
+matching mock wins, so this case lists the tools' exact queries first and a bare `/api/v1/query` mock last, which
+answers every other query with an empty vector. The exporter's last-collection timestamp is 2100-01-01, so a fixed
+value never reads as STALE.
+
+Local runs: the Agent SDK's CLI loads the user's own Claude Code setup (plugins, claude.ai connectors, user MCP
+servers, CLAUDE.md files), whatever `tools=[]` and `mcp_servers={}` say. On a machine with many of them the judge's
+request passed Haiku's 200k-token limit ("Prompt is too long"). These runs set `ENABLE_CLAUDEAI_MCP_SERVERS=false`,
+`CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS=1` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`. User-scope MCP servers still load,
+and the eval agent can see them: check the called tools for an unexpected `mcp__` name.
 
 ### 2026-12-05: the anthropic judge signs in like the agent (#78)
 
@@ -117,6 +159,11 @@ likely to find a match.
 
 These cases may still fail intermittently due to LLM variance:
 
+### service-location-not-guessed
+On the short path (`service_health`, then `container_status`) the agent said minecraft runs "not in Docker"
+because the exporter does not cover its LXC (3 of 7 runs on 2026-12-20, before `container_status` printed the guest's
+tags; 0 of 2 after). See the history entry of that date.
+
 ### memory-baseline-check
 The 3 metric name variants improve hit rate but aren't guaranteed. The tool's example in
 `CheckBaselineInput` was changed from `node_cpu_seconds_total` to `node_cpu_usage_ratio` (matching
@@ -173,7 +220,10 @@ Lessons learned from debugging these failures:
    `truenas_pool_status` calls `pool.query` and `pool.dataset.query`, `truenas_list_shares` calls
    `sharing.nfs.query` and `sharing.smb.query` (and `smb.status` with `include_sessions`). The tools' own calls
    are in `src/agent/tools/truenas.py`. The case also needs `required_services: [truenas]`.
-4. **Remember the 503 catch-all.** Any unmocked URL returns 503. If the agent tries to call
+4. **Answer each Prometheus query on its own** when the tools send several to `/api/v1/query`: a mock URL with
+   `?query=<exact PromQL>` matches only that query, and the first matching mock wins, so list the exact queries
+   first and the bare URL last (`service-location-not-guessed` does this).
+5. **Remember the 503 catch-all.** Any unmocked URL returns 503. If the agent tries to call
    tools from services not in `required_services`, those HTTP calls also return 503. The agent
    may interpret multiple 503s as a systemic connectivity issue.
 

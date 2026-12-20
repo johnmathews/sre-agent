@@ -485,7 +485,7 @@ writes at most three "needs you" lines, and every number comes from the data. De
 
 ## Evaluation Framework
 
-`make eval` runs 32 YAML cases (`src/eval/cases/`) through the agent with a real LLM against mocked infrastructure
+`make eval` runs 33 YAML cases (`src/eval/cases/`) through the agent with a real LLM against mocked infrastructure
 APIs. It scores tool selection deterministically and answer quality with an LLM judge on a different model.
 [docs/eval-quality.md](docs/eval-quality.md) records known judge limits and how to write cases.
 

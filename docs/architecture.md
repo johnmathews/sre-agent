@@ -591,7 +591,7 @@ YAML eval case
 ### Running
 
 ```bash
-make eval                                          # Run all 32 cases (costs tokens)
+make eval                                          # Run all 33 cases (costs tokens)
 make eval ARGS="--case alert-explain-high-cpu"     # Single case
 uv run pytest tests/test_eval.py -v                # Unit tests (free)
 uv run pytest tests/test_eval_integration.py -v    # Integration tests (free)
@@ -599,8 +599,8 @@ uv run pytest tests/test_eval_integration.py -v    # Integration tests (free)
 
 ### Eval Cases
 
-32 cases across 10 categories: alerts (4), Prometheus (14), Proxmox (2), PBS (1), TrueNAS (2), Loki (3), memory (3),
-cross-tool (1), diagnostic (1), elapsed time (1). Cases are YAML files in `src/eval/cases/`.
+33 cases across 10 categories: alerts (4), Prometheus (14), Proxmox (2), PBS (1), TrueNAS (2), Loki (3), memory (3),
+cross-tool (2), diagnostic (1), elapsed time (1). Cases are YAML files in `src/eval/cases/`.
 
 ## Weekly Reliability Report
 

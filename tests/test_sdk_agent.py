@@ -149,11 +149,14 @@ class TestBuildSdkOptions:
             for tool in _BLOCKED_BUILTINS:
                 assert tool in options.disallowed_tools
 
-    def test_permission_mode_bypass(self) -> None:
+    def test_permission_mode_makes_allowed_tools_an_allow_list(self) -> None:
+        # bypassPermissions approves any loaded tool whatever allowed_tools says; dontAsk denies every unlisted one.
         with patch("src.agent.sdk_agent.build_mcp_server") as mock_mcp:
             mock_mcp.return_value = MagicMock()
-            options = build_sdk_options()
-            assert options.permission_mode == "bypassPermissions"
+            for demo in (False, True):
+                options = build_sdk_options(demo=demo)
+                assert options.permission_mode == "dontAsk"
+                assert options.allowed_tools[0] == "mcp__sre__*"
 
     def test_max_turns_set(self) -> None:
         with patch("src.agent.sdk_agent.build_mcp_server") as mock_mcp:
@@ -746,6 +749,9 @@ class TestPartialMessageOptions:
             if f.name != "system_prompt" and getattr(built, f.name) != getattr(defaults, f.name)
         ]
         assert "include_partial_messages" in set_fields
+        # The CLI isolation (src/agent/sdk_isolation.py) is part of what the rebuild must keep.
+        for isolation_field in ("setting_sources", "strict_mcp_config", "tools", "skills", "settings", "extra_args"):
+            assert isolation_field in set_fields
         dropped = [name for name in set_fields if getattr(got, name) != getattr(built, name)]
         assert not dropped, f"stream_sdk_agent drops {dropped}"
         assert got.system_prompt == "fresh prompt"
@@ -842,3 +848,80 @@ class TestAnswerDeltas:
         assert " output=9 " in calls[0]
         assert " output=20 " in calls[1]
         assert "Let me" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# CLI isolation: every ClaudeAgentOptions the app builds starts the CLI without the host's Claude Code setup
+# ---------------------------------------------------------------------------
+
+
+def _assert_isolated(options: Any) -> None:
+    """The isolation src/agent/sdk_isolation.py applies, as the options carry it."""
+    import json
+
+    assert options.setting_sources == [], "filesystem settings must be off"
+    assert options.strict_mcp_config is True, "only the MCP servers passed may load"
+    assert options.tools == [], "no built-in tool"
+    assert options.skills == [], "no skill"
+    assert "disable-slash-commands" in options.extra_args
+    assert options.extra_args["disable-slash-commands"] is None
+    assert json.loads(options.settings) == {"autoMemoryEnabled": False}
+    assert options.env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"
+    assert options.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert options.env["ANTHROPIC_API_KEY"] == ""
+
+
+class TestCliIsolation:
+    """A builder that forgets the isolation lets the CLI load the host's plugins, skills, connectors and CLAUDE.md
+    (425 tools and a 259k-token first call on a developer Mac)."""
+
+    @staticmethod
+    async def _build(builder: str) -> Any:
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        from src.eval.judge import _claude_options
+
+        bare = ClaudeAgentOptions(model="m", env={"ANTHROPIC_API_KEY": ""})
+        with patch("src.agent.sdk_agent.build_mcp_server", return_value=MagicMock()):
+            if builder == "build_sdk_options":
+                return build_sdk_options()
+            if builder == "build_sdk_options_demo":
+                return build_sdk_options(demo=True)
+            if builder == "stream_rebuild":
+                return await TestPartialMessageOptions._options_reaching_query("stream", bare)
+            if builder == "invoke_rebuild":
+                return await TestPartialMessageOptions._options_reaching_query("invoke", bare)
+            if builder == "eval_judge":
+                return _claude_options("claude-haiku-4-5-20251001")
+        raise AssertionError(builder)
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize(
+        "builder", ["build_sdk_options", "build_sdk_options_demo", "stream_rebuild", "invoke_rebuild", "eval_judge"]
+    )
+    async def test_every_builder_isolates_the_cli(self, builder: str, mock_settings: Any) -> None:
+        _assert_isolated(await self._build(builder))
+
+    def test_isolated_options_keeps_the_callers_env(self) -> None:
+        from src.agent.sdk_isolation import isolated_options
+
+        env = isolated_options(model="m", env={"ANTHROPIC_API_KEY": "", "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT": "9"}).env
+        assert env["CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"] == "9"
+        assert env["ANTHROPIC_API_KEY"] == ""
+        assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+
+    def test_cli_command_carries_the_isolation_flags(self, mock_settings: Any) -> None:
+        """The SDK turns the options into these CLI flags (claude_agent_sdk 0.2.189); a renamed option shows here."""
+        import dataclasses
+
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+        server = {"type": "sdk", "name": "sre", "instance": object()}
+        with patch("src.agent.sdk_agent.build_mcp_server", return_value=server):
+            options = dataclasses.replace(build_sdk_options(), cli_path="claude")
+        cmd = SubprocessCLITransport(prompt="hi", options=options)._build_command()
+        assert "--setting-sources=" in cmd
+        assert "--strict-mcp-config" in cmd
+        assert cmd[cmd.index("--tools") + 1] == ""
+        assert "--disable-slash-commands" in cmd
+        assert cmd[cmd.index("--settings") + 1] == '{"autoMemoryEnabled": false}'

@@ -14,6 +14,7 @@ from claude_agent_sdk.types import AssistantMessage, Message, ResultMessage, Tex
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
+from src.agent.sdk_isolation import isolated_options
 from src.eval.models import JudgeScore
 
 logger = logging.getLogger(__name__)
@@ -71,12 +72,13 @@ and does not contain fabricated data contradicting the available data.
 
 
 def _claude_options(model: str) -> ClaudeAgentOptions:
-    """One turn, no built-in tools and no MCP servers. ``ANTHROPIC_API_KEY`` is emptied for the CLI, as for the agent
-    (``src/agent/sdk_agent.py``), because the CLI would send it as an ``X-Api-Key``."""
-    return ClaudeAgentOptions(
+    """One turn, no built-in tools and no MCP servers, with the CLI isolated from the host's Claude Code setup
+    (``src/agent/sdk_isolation.py``): without it a developer's plugins and connectors overflowed Haiku's context.
+    ``ANTHROPIC_API_KEY`` is emptied for the CLI, as for the agent (``src/agent/sdk_agent.py``), because the CLI
+    would send it as an ``X-Api-Key``."""
+    return isolated_options(
         system_prompt=_CLAUDE_JUDGE_SYSTEM,
         model=model,
-        tools=[],
         mcp_servers={},
         max_turns=1,
         env={"ANTHROPIC_API_KEY": ""},

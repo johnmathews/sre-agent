@@ -317,8 +317,8 @@ Lessons learned from debugging these failures:
    mocks before the others, and among them the first in the case's order that matches answers, so list a narrower
    regex before a wider one. A case that keys a URL on `params` must also list the bare URL with the same method
    (the loader refuses it otherwise): that mock answers every other query, so give it an empty result
-   (`result: []`). The older `?query=` URLs in `service-location-not-guessed` still work, because its tools send
-   `query` alone.
+   (`result: []`). A mock with `params` cannot also have a query string in its `url`. The older `?query=` URLs in
+   `service-location-not-guessed` still work, because its tools send `query` alone.
 5. **Make time series fit the request's window with `relative_times: true`.** On a matrix body each series'
    values are spread over the request's own `start` to `end`, one point per `step`, interpolated linearly
    between the listed values and moved by up to 4% of their value (seeded, so a repeated request gets the same
@@ -327,11 +327,12 @@ Lessons learned from debugging these failures:
    `[900, "0.22"]`). On a vector body each sample is stamped with the request's `time`, or the current time.
    Without it a fixed timestamp can be years before `get_current_time`, and a model may refuse the data, as
    Opus 5.5 did in `prom-range-query` (#111). A request with no usable `start`, `end` and `step` gets
-   Prometheus's 400 `bad_data` error, and so does one over 11,000 points.
+   Prometheus's 400 `bad_data` error, and so does one over 11,000 points. The body must be a matrix or a vector,
+   and the option cannot be combined with `filter_by_match`.
 6. **Filter metric searches with `filter_by_match: true`** on an `/api/v1/label/__name__/values` mock. The body
    lists every metric name the fake Prometheus has. The response holds only the names matched by the request's
    `match[]` `__name__` matcher (`=~` matches the whole name, as in Prometheus), so `prometheus_search_metrics`
-   finds different names for different terms. A `match[]` without a `__name__` matcher gets a 400, and no
+   finds different names for different terms. The body must be a list of names. A `match[]` without a `__name__` matcher gets a 400, and no
    `match[]` returns every name. A fixed list that answers every term the same way makes the search look broken
    (#111).
 7. **Use `{{now}}` for a time that must look current**, such as a scrape target's `lastScrape`: every string in

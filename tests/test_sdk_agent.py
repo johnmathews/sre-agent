@@ -881,6 +881,32 @@ class TestAnswerDeltas:
         assert _shown_text(events) == "It is 22:00."
 
     @pytest.mark.integration
+    async def test_text_after_the_last_tool_use_is_withdrawn_when_the_next_call_starts(
+        self, mock_settings: Any
+    ) -> None:
+        """Text a response writes after its tool use is not the answer: the next API call's start withdraws it."""
+        steps = [
+            init(),
+            Start("msg_a"),
+            ToolUse("toolu_time", GET_TIME),
+            Text("I'll also look at the load."),
+            End(11),
+            tool_result("toolu_time", "22:00"),
+            Start("msg_b"),
+            Text("Let me check the load."),
+            ToolUse("toolu_load", SEARCH_METRICS, {"search_term": "load"}),
+            End(12),
+            tool_result("toolu_load", "node_load1"),
+            *_answer("msg_c", "Load is low."),
+        ]
+        events = await _run_steps(steps)
+
+        types = [ev["type"] for ev in events]
+        assert types.count("answer_reset") == 2
+        assert _model_statuses(events) == ["I'll also look at the load.", "Let me check the load."]
+        assert _shown_text(events) == "Load is low."
+
+    @pytest.mark.integration
     async def test_without_streamed_text_every_text_block_is_a_status(self, mock_settings: Any) -> None:
         """Pin: with no partial messages nothing streams, so each finished TextBlock is a status, as before #112."""
         events = await _run_steps(_preamble_run(), partial=False)

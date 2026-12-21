@@ -441,6 +441,11 @@ def _starts_tool_use(event: dict[str, Any]) -> bool:
     return event.get("type") == "content_block_start" and isinstance(block, dict) and block.get("type") == "tool_use"
 
 
+def _starts_message(event: dict[str, Any]) -> bool:
+    """Whether a raw stream event starts a new API response (``message_start``)."""
+    return event.get("type") == "message_start"
+
+
 def _withdraw(streamed_text: str) -> list[dict[str, str]]:
     """``answer_reset`` for streamed text that preceded a tool use, then its first line as a ``status`` (#112)."""
     events = [{"type": "answer_reset", "content": ""}]
@@ -518,7 +523,9 @@ async def stream_sdk_agent(
                 if text:
                     streamed_text += text
                     yield {"type": "answer_delta", "content": text}
-                elif streamed_text and _starts_tool_use(msg.event):
+                elif streamed_text and (_starts_tool_use(msg.event) or _starts_message(msg.event)):
+                    # A tool use, or a new API call after text that followed the last one's tool use: either way
+                    # the text streamed so far was not the answer.
                     for ev in _withdraw(streamed_text):
                         yield ev
                     streamed_text = ""

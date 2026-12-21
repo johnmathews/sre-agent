@@ -319,9 +319,9 @@ class SdkRequestTrace:
         final = self._streamed.pop(self._open_id, None) if self._open_id is not None else None
         if final:
             usage = {**(usage or {}), **final}
-        line = format_sdk_call_line(
-            self._calls, self._open.model, usage, self._open.last_ms, output_known=final is not None
-        )
+        # Only message_delta knows the final output count; without it the blocks carry message_start's placeholder.
+        output_known = bool(final) and "output_tokens" in (final or {})
+        line = format_sdk_call_line(self._calls, self._open.model, usage, self._open.last_ms, output_known=output_known)
         logger.info(line)
         self._open = None
         self._open_id = None

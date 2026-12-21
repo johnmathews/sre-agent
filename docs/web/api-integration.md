@@ -93,8 +93,8 @@ The Anthropic (SDK) path streams the model's text as it is written, so the
 answer starts to show long before the run ends. The server cannot tell
 whether a text block is the answer or a preamble to a tool call ("Let me
 check the exporter…") until the block ends, so it streams every text block as
-`answer_delta` and sends `answer_reset` when a tool use starts after streamed
-text. Right after the reset comes a `status` with the withdrawn text's first
+`answer_delta` and sends `answer_reset` when a tool use, or the next API call,
+starts after streamed text. Right after the reset comes a `status` with the withdrawn text's first
 line, so the preamble shows as a status line once it leaves the bubble. The
 streamed answer itself is never repeated as a `status`.
 

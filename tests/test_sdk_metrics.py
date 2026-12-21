@@ -405,17 +405,18 @@ class TestRealStreamShape:
         ]
 
     def test_message_delta_without_usage_falls_back_to_block_usage(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The blocks' input counts stand; their output count is message_start's placeholder, so it is not logged."""
         calls, _ = _trace(caplog, build_stream(_one_call_with_interleaved_messages(End(None))))
 
         assert len(calls) == 1
-        assert " input=3 cache_read=0 cache_creation=23548 output=14 " in calls[0]
+        assert " input=3 cache_read=0 cache_creation=23548 output=- " in calls[0]
 
     def test_no_message_delta_falls_back_to_block_usage(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A stream cut off before message_delta still logs the call, with the blocks' counts."""
+        """A stream cut off before message_delta still logs the call, with the blocks' input counts and output=-."""
         calls, _ = _trace(caplog, build_stream(_one_call_with_interleaved_messages(None)))
 
         assert len(calls) == 1
-        assert " input=3 cache_read=0 cache_creation=23548 output=14 " in calls[0]
+        assert " input=3 cache_read=0 cache_creation=23548 output=- " in calls[0]
 
     def test_no_stream_events_logs_output_dash(self, caplog: pytest.LogCaptureFixture) -> None:
         """Without partial messages (invoke_sdk_agent) the only output count is the placeholder: never logged."""
@@ -456,7 +457,7 @@ class TestRealStreamShape:
         assert calls == ["sdk_call n=1 model=m input=3 cache_read=1200 cache_creation=45000 output=90 elapsed_ms=0"]
 
     def test_one_calls_message_delta_does_not_reach_the_next(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Each message_delta belongs to the call its message_start named: a later cut-off call falls back."""
+        """Each message_delta belongs to the call its message_start named: a later cut-off call logs output=-."""
         steps: list[Step] = [
             Start("msg_a", start_output=14),
             ToolUse("t1", GET_TIME),
@@ -468,7 +469,7 @@ class TestRealStreamShape:
 
         calls, _ = _trace(caplog, build_stream(steps))
 
-        assert [line.split(" output=")[1].split()[0] for line in calls] == ["139", "1"]
+        assert [line.split(" output=")[1].split()[0] for line in calls] == ["139", "-"]
 
     def test_subagent_messages_do_not_open_or_close_a_call(self, caplog: pytest.LogCaptureFixture) -> None:
         """Messages with parent_tool_use_id belong to a subagent: they neither split the call nor set its output."""

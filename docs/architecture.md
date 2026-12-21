@@ -447,7 +447,8 @@ sdk_request calls=3 elapsed_ms=64210 first_message_ms=8102
   - `input`, `cache_read` and `cache_creation` come from the blocks' `usage`.
   - `output` is the final count, from the call's `message_delta` stream event, whose `usage` is cumulative. The blocks
     carry only the start-of-message value (often 1 to 14 tokens). A stream cut off before `message_delta`, or a
-    `message_delta` without usage, falls back to the last block's count.
+    `message_delta` without usage, keeps the blocks' input counts and shows `output=-`: the blocks' output count is
+    that placeholder, not a final count.
   - Without stream events no final count exists, so the line shows `output=-`. That is `invoke_sdk_agent()` (the
     `/ask` route and the CLI), which leaves `include_partial_messages` out, and the demo. The request's total output is
     still counted, from the `ResultMessage`, in `sre_assistant_llm_token_usage{type="completion"}`.

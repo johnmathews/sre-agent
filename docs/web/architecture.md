@@ -66,8 +66,10 @@ Each Pinia store owns a slice:
 - **`useChatStore`** — all conversation streaming state, keyed by session ID.
   Internally uses a `Map<sessionId, SessionStreamState>` where each entry holds
   `messages`, `isStreaming`, `currentStatus`, `streamingText` (the answer so
-  far, from `answer_delta`), `completedTools`, `toolStartTime` and an
-  `AbortController`. An `activeSessionId` ref determines which session
+  far, from `answer_delta`), `completedTools`, `toolStartTimes` (each running
+  tool's start, by `tool_id`), `toolStartTime` (the timer for events without
+  a `tool_id`) and an `AbortController` (see
+  [Tool durations](api-integration.md#tool-durations)). An `activeSessionId` ref determines which session
   is displayed; computed properties expose the active session's state for
   backward-compatible component access. Multiple conversations can stream
   simultaneously — switching conversations does not abort background streams.
@@ -98,8 +100,8 @@ sends events like:
 ```
 data: {"type": "status", "content": "Initializing..."}\n\n
 data: {"type": "status", "content": "Thinking..."}\n\n
-data: {"type": "tool_start", "content": "Querying Prometheus — up{job='node'}"}\n\n
-data: {"type": "tool_end", "content": "Querying Prometheus — up{job='node'}"}\n\n
+data: {"type": "tool_start", "content": "Querying Prometheus — up{job='node'}", "tool_name": "prometheus_instant_query", "tool_id": "toolu_01"}\n\n
+data: {"type": "tool_end", "content": "Querying Prometheus — up{job='node'}", "tool_name": "prometheus_instant_query", "tool_id": "toolu_01"}\n\n
 data: {"type": "answer_delta", "content": "CPU is at "}\n\n
 data: {"type": "answer_delta", "content": "73%..."}\n\n
 data: {"type": "status", "content": "Synthesizing response..."}\n\n

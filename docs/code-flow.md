@@ -107,7 +107,7 @@ yields structured dicts as events:
 | `tool_start` | Tool execution begins               | Human-readable label + input summary          |
 | `tool_end`   | Tool execution completes; SDK path: when that tool's result arrives | The label (LangGraph path: label + " — done") |
 | `answer_delta` | SDK path: the model writes text   | The new chunk of text                         |
-| `answer_reset` | SDK path: a tool use starts after streamed text | Empty                             |
+| `answer_reset` | SDK path: a tool use, or the next API call, starts after streamed text | Empty      |
 | `answer`     | Final AI response (no tool_calls)   | Response text + session_id                    |
 | `error`      | Unrecoverable error                 | Error message                                 |
 
@@ -124,7 +124,8 @@ with progress indicators, the answer's text as it is written, then the final ans
 `content_block_delta` with a `text_delta` into an `answer_delta` event. Whether a text block is the answer or a preamble
 to a tool call ("Let me check...") is known only once it ends, so every text block streams. When a `content_block_start`
 of a `tool_use` block arrives after streamed text, an `answer_reset` withdraws it; the `ToolUseBlock` in the finished
-`AssistantMessage` sends one too if no such event came. Right after each `answer_reset` comes a `status` with the
+`AssistantMessage` sends one too if no such event came. A `message_start` after streamed text withdraws it as well:
+text a response wrote after its tool use is not the answer, and the next API call would otherwise append to it. Right after each `answer_reset` comes a `status` with the
 withdrawn text's first line (up to 120 characters), so the preamble still shows as a status line, after it leaves the
 answer bubble. A finished `TextBlock` becomes a `status` only when its text was not streamed: the streamed answer is
 never repeated as a status line. Runs that stream no text (the demo, or partial messages off) get a `status` from
